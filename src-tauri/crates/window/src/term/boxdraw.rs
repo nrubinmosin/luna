@@ -7,6 +7,7 @@
 
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
+#[cfg_attr(test, derive(Debug))]
 pub enum Prim {
     /// A filled rectangle, at `alpha` of the cell's foreground.
     Rect(Bounds<Pixels>, f32),

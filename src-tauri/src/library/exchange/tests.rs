@@ -29,6 +29,11 @@ fn read(f: &Fixture) -> String {
     fs::read_to_string(f.dirs.instructions_file("one")).unwrap()
 }
 
+/// The diff of an edit that runs nothing.
+fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool) -> Result<Review> {
+    host::diff(key, a, b, moved, &Default::default())
+}
+
 fn author() -> Proposal {
     Proposal { session: "session-1".into(), label: "Reviewer".into(), why: "Reason\nA\u{202e}B\u{0007}".into() }
 }
@@ -201,6 +206,237 @@ fn first_seed_preserves_existing_guest_content_and_reject_waits_for_matching_ack
     assert_eq!(deliver(&g, snapshot(&pc), vec![wrong]), Some(edit));
     assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
     assert_eq!(read(&g), "original");
+}
+
+const DAY: Duration = Duration::from_millis(LOOK);
+
+/// Makes everything kept there 400 days old.
+fn age_archives(f: &Fixture) {
+    for entry in fs::read_dir(f.dirs.data.join("library-conflicts")).unwrap().flatten() {
+        let mut open = fs::File::options();
+        #[cfg(windows)]
+        {
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for a folder.
+            use std::os::windows::fs::OpenOptionsExt;
+            open.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(entry.path()).unwrap().set_modified(std::time::SystemTime::now() - 400 * DAY).unwrap();
+    }
+}
+
+fn archives(f: &Fixture) -> Vec<String> {
+    let names = fs::read_dir(f.dirs.data.join("library-conflicts")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.filter(|n| n.strip_suffix(".json").is_some_and(|s| hex(s, 64)) || n.starts_with("Review")).collect();
+    names.sort();
+    names
+}
+
+/// What a look a day from `days.start` to before `days.end` removes.
+fn looks(expire: fn(&Vault, std::time::SystemTime) -> Result<Vec<String>>, vault: &Vault, days: std::ops::Range<u32>) -> Vec<String> {
+    let start = std::time::UNIX_EPOCH + 20_000 * DAY;
+    let mut gone: Vec<_> = days.flat_map(|day| expire(vault, start + day * DAY).unwrap()).collect();
+    gone.sort();
+    gone
+}
+
+/// Each side's kept versions go 30 days after their edit was decided, and
+/// never while the edit waits, however long that is.
+#[test]
+fn kept_versions_go_thirty_days_after_their_edit_was_settled() {
+    let pc = fixture("expiry-pc");
+    pc.instructions("one", "original");
+    let g = fixture("expiry-guest");
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "guest");
+    let edit = guest_save(&g);
+    let (v, gv) = (Vault::open(&pc.dirs).unwrap(), Vault::open(&g.dirs).unwrap());
+    let submitted = format!("{}.json", edit.op.submitted);
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, edit.clone());
+    q.commit(&v).unwrap();
+    // The same version was decided on once before.
+    v.archive(edit.bytes.as_ref()).unwrap();
+    age_archives(&g);
+    age_archives(&pc);
+    looks(guest::expire, &gv, 0..100);
+    looks(expire, &v, 0..100);
+    assert!(archives(&g).contains(&submitted) && archives(&pc).contains(&submitted), "the edit still waits");
+    assert!(rows(&q, &v, &pc)[0]["conflict"].is_boolean(), "and can be read");
+
+    // Decided on This PC, then heard of by the environment. Neither look may
+    // lean on a file written anew there: a core can end before it.
+    let view = Queue::view(&q.pending[&id], &snapshot(&pc));
+    q.decide(&pc.dirs, &v, &id, &view, false).unwrap();
+    q.commit(&v).unwrap();
+    let ack = q.acks["target"][&id].clone();
+    assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
+    age_archives(&g);
+    age_archives(&pc);
+    assert_eq!(looks(expire, &v, 100..131), Vec::<String>::new());
+    assert!(!looks(guest::expire, &gv, 100..131).contains(&submitted));
+    assert_eq!(looks(expire, &v, 131..132), std::slice::from_ref(&submitted));
+    assert!(looks(guest::expire, &gv, 131..132).contains(&submitted));
+    assert!(archives(&pc).is_empty() && archives(&g).is_empty());
+    assert_eq!(read(&pc), "original");
+    assert_eq!(read(&g), "original");
+}
+
+/// The base an environment's edit was made on may be kept there for weeks
+/// already. Edited, sent and answered between two looks, none of which saw it
+/// wait, it has its 30 days from the answer all the same.
+#[test]
+fn the_base_of_an_edit_answered_between_two_looks_has_its_thirty_days() {
+    let pc = fixture("expiry-base-pc");
+    pc.instructions("one", "original");
+    let g = fixture("expiry-base-guest");
+    deliver(&g, snapshot(&pc), vec![]);
+    let gv = Vault::open(&g.dirs).unwrap();
+    age_archives(&g);
+    assert_eq!(looks(guest::expire, &gv, 0..25), Vec::<String>::new());
+
+    g.instructions("one", "guest");
+    let edit = guest_save(&g);
+    let base = format!("{}.json", edit.op.base);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, edit);
+    let view = Queue::view(&q.pending[&id], &snapshot(&pc));
+    q.decide(&pc.dirs, &v, &id, &view, true).unwrap();
+    let ack = q.acks["target"][&id].clone();
+    assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
+    assert_eq!(read(&g), "guest");
+    assert!(!looks(guest::expire, &gv, 25..56).contains(&base));
+    assert!(looks(guest::expire, &gv, 56..57).contains(&base));
+}
+
+/// A batch folder of which something is gone already does not start over.
+#[test]
+fn a_partly_removed_batch_folder_goes_when_it_would_have() {
+    let pc = fixture("expiry-part");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let batch = "Review batch 2026-01-02 03-04-05";
+    let dir = pc.dirs.data.join("library-conflicts").join(batch);
+    fs::create_dir_all(dir.join("skills/a")).unwrap();
+    fs::write(dir.join("Added files.txt"), "one").unwrap();
+    age_archives(&pc);
+    assert_eq!(looks(expire, &v, 0..31), Vec::<String>::new());
+    fs::remove_file(dir.join("Added files.txt")).unwrap();
+    assert_eq!(looks(expire, &v, 31..32), [batch]);
+}
+
+/// A write, a batch or a delivery cut short holds all that is kept, and once it
+/// is finished, months on and first thing in a new core, the versions it
+/// replaced have their 30 days from there. Nothing else in the folder is taken
+/// for one of Luna's.
+#[test]
+fn a_settling_cut_short_gives_its_versions_thirty_days_once_it_is_done() {
+    let unfinished = json!({"source":"s","key":"instructions/one.md","old":"","new":"","backup":""});
+    for (journal, value) in [(INTENT, &unfinished), (BATCH, &json!({"edits":[]})), (INSTALL, &json!({"before":"","next":{}}))] {
+        for looked_meanwhile in [true, false] {
+            let pc = fixture("expiry-cut-short");
+            pc.instructions("one", "original");
+            let v = Vault::open(&pc.dirs).unwrap();
+            let old = snapshot(&pc).items["instructions/one.md"].clone();
+            let dir = pc.dirs.data.join("library-conflicts");
+            // This version was replaced once before, and has 20 days behind it.
+            v.archive(Some(&old)).unwrap();
+            age_archives(&pc);
+            assert_eq!(looks(expire, &v, 0..21), Vec::<String>::new());
+
+            v.archive(Some(&old)).unwrap();
+            let batches = ["Review batch 2026-01-02 03-04-05", "Review batch 2026-01-02 03-04-05 (2)"];
+            let theirs = ["Review batch 2026-01-02 03-04-05 - Copy", "Review batch mine", "notes"];
+            for name in batches.iter().chain(&theirs) {
+                fs::create_dir_all(dir.join(name).join("skills/a")).unwrap();
+                fs::write(dir.join(name).join("skills/a/SKILL.md"), "previous").unwrap();
+            }
+            v.put(journal, value).unwrap();
+            if looked_meanwhile {
+                assert_eq!(looks(expire, &v, 21..100), Vec::<String>::new(), "{journal}");
+            }
+            v.put(journal, &None::<Value>).unwrap();
+            assert_eq!(looks(expire, &v, 100..131), Vec::<String>::new(), "{journal}, looked meanwhile: {looked_meanwhile}");
+            let mut all = vec![batches[0].to_owned(), batches[1].to_owned(), format!("{}.json", hash(&old))];
+            all.sort();
+            assert_eq!(looks(expire, &v, 131..132), all, "{journal}");
+            assert!(theirs.iter().all(|name| dir.join(name).join("skills/a/SKILL.md").exists()));
+        }
+    }
+}
+
+/// The clock put forward by months, or far behind at the first look, removes
+/// nothing before its 30 days, and neither does a record that makes no sense.
+#[test]
+fn a_clock_that_was_set_and_a_damaged_record_cost_no_kept_version() {
+    let pc = fixture("expiry-clock");
+    pc.instructions("one", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    v.archive(snapshot(&pc).items.get("instructions/one.md")).unwrap();
+    let none = Vec::<String>::new();
+    assert_eq!(looks(expire, &v, 1000..1010), none);
+    assert_eq!(looks(expire, &v, 5000..5001), none, "forward");
+    assert_eq!(looks(expire, &v, 1010..1030), none, "and right again");
+    assert_eq!(looks(expire, &v, 1030..1040).len(), 1);
+
+    v.archive(snapshot(&pc).items.get("instructions/one.md")).unwrap();
+    expire(&v, std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(looks(expire, &v, 2000..2030), none, "behind at the first look");
+
+    let record = pc.dirs.data.join("library-conflicts").join(EXPIRY);
+    let name = archives(&pc).remove(0);
+    let written = serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap()["entries"][&name]["written"].clone();
+    for damaged in [
+        "{".to_owned(),
+        "18446744073709551615".to_owned(),
+        json!({"looked":0,"entries":{&name:{"written":written,"kept":u64::MAX}}}).to_string(),
+        json!({"looked":u64::MAX,"entries":{&name:{"written":u64::MAX,"kept":0}}}).to_string(),
+    ] {
+        fs::write(&record, &damaged).unwrap();
+        assert_eq!(looks(expire, &v, 2030..2061), none, "{damaged}");
+    }
+    assert_eq!(looks(expire, &v, 2061..2062), [name], "and it still goes in the end");
+}
+
+/// One entry another program holds costs only itself its turn: the rest go,
+/// and it goes once it is let go of.
+#[cfg(windows)]
+#[test]
+fn an_archive_held_open_holds_up_no_other() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let pc = fixture("expiry-held");
+    pc.instructions("one", "original");
+    pc.instructions("two", "other");
+    let v = Vault::open(&pc.dirs).unwrap();
+    for content in snapshot(&pc).items.values() {
+        v.archive(Some(content)).unwrap();
+    }
+    let all = archives(&pc);
+    assert_eq!(all.len(), 2);
+    assert_eq!(looks(expire, &v, 0..31), Vec::<String>::new());
+    // Shared with nobody it cannot even be read, shared for reading not removed.
+    let held =
+        |share: u32| fs::File::options().read(true).share_mode(share).open(pc.dirs.data.join("library-conflicts").join(&all[0])).unwrap();
+    let unreadable = held(0);
+    assert_eq!(looks(expire, &v, 31..32), all[1..]);
+    drop(unreadable);
+    let undeletable = held(1);
+    assert_eq!(looks(expire, &v, 32..33), Vec::<String>::new(), "one that could not be removed is not said to be gone");
+    drop(undeletable);
+    assert_eq!(looks(expire, &v, 33..34), all[..1]);
+}
+
+/// The sweep itself, on the folder the settings name: what pty/probe.rs calls.
+#[test]
+fn the_sweep_looks_at_what_is_kept_for_the_library() {
+    let pc = fixture("expiry-sweep");
+    pc.instructions("one", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    v.archive(snapshot(&pc).items.get("instructions/one.md")).unwrap();
+    let start = std::time::UNIX_EPOCH + 20_000 * DAY;
+    let gone: usize = (0..32).map(|day| expire_in(&pc.dirs, start + day * DAY).unwrap().len()).sum();
+    assert_eq!((gone, archives(&pc)), (1, Vec::new()));
 }
 
 #[test]
@@ -809,12 +1045,12 @@ fn layout_review_is_scoped_to_the_exact_target_inventory() {
     let v = Vault::open(&pc.dirs).unwrap();
     let layout = |c: &str| Layout {
         name: "work".into(),
-        inventory: Inventory { token: c.repeat(64), replacement: false, items: vec!["work/skills/demo".into()] },
+        inventory: Inventory { token: c.repeat(64), replacement: false, items: vec!["claude/work: /work/skills/demo".into()] },
         approved: false,
     };
     q.layouts.insert("target".into(), layout("1"));
     let entry = rows(&q, &v, &pc);
-    assert!(entry[0]["diff"].as_str().unwrap().contains("work/skills/demo"));
+    assert_eq!(entry[0]["diff"], "Remove this copy from the environment.\n• claude/work: /work/skills/demo\n");
     let view = entry[0]["view"].as_str().unwrap();
     assert!(q.decide(&pc.dirs, &v, "other", view, true).is_err());
     q.layouts.insert("target".into(), layout("2"));
@@ -850,7 +1086,7 @@ fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
     b.0.insert("bom".into(), STANDARD.encode([255, 254, 88, 0, 89, 0]));
     let r = diff("skills/demo", Some(&a), Some(&b), false).unwrap();
     assert!(r.text.find("Added last").unwrap() < r.text.find("aaaa").unwrap());
-    assert!(r.text.contains("2 bytes · SHA-256") && r.text.contains("+ XY"));
+    assert!(r.text.contains("The edit: 2 bytes · SHA-256") && r.text.contains("+ XY"));
     assert_eq!(decode(&[254, 255, 0, 88]).as_deref(), Some("X"));
     assert_eq!(r.binary[0].1, "last");
     assert!(diff("skills/demo", Some(&b), Some(&b), true).unwrap().text.contains("Moved last"));
@@ -864,7 +1100,176 @@ fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
     assert!(pages.contains("old") && pages.contains("new"));
     for c in ['\u{ad}', '\u{200b}', '\u{2060}', '\u{feff}', '\u{e0001}', '\u{e007f}', '\u{fe00}', '\u{e01ef}', '\u{202e}', '\r'] {
         assert!(!escaped(&c.to_string()).contains(c));
+        assert!(!legible(&format!("C:\\a{c}b")).contains(c));
     }
+    for plain in ["C:\\Work\\new", "/srv/\u{e9}t\u{e9}", "a 'b' \"c\""] {
+        assert_eq!(legible(plain), plain);
+    }
+    assert_ne!(legible("/a\\u{202e}b"), legible("/a\u{202e}b"), "a name that spells an escape is not one that holds the character");
+}
+
+fn of(files: &[(&str, &[u8])]) -> Content {
+    let mut content = Content::default();
+    content.0.extend(files.iter().map(|(name, raw)| ((*name).to_owned(), STANDARD.encode(raw))));
+    content
+}
+
+#[test]
+fn review_shows_the_change_itself_right_after_the_files() {
+    let (old, new) = (of(&[("SKILL.md", b"one\ntwo\nthree\nfour\nfive\nsix\n")]), of(&[("SKILL.md", b"one\ntwo\nthree\nfour\n5\nsix\n")]));
+    let r = diff("skills/demo", Some(&old), Some(&new), false).unwrap();
+    assert_eq!(r.text, "Changed SKILL.md\n\nIn SKILL.md\n… 1 line the same on both sides\n  two\n  three\n  four\n- five\n+ 5\n  six\n");
+    // Added, deleted, and with no line at its end.
+    let r = diff("skills/demo", None, Some(&of(&[("a", b"x"), ("empty", b"")])), false).unwrap();
+    assert_eq!(r.text, "Added a\nAdded empty\n\nIn a\n+ x\n… no line break at the end of this line\n\nIn empty\n");
+    let r = diff("skills/demo", Some(&of(&[("a", b"x\n")])), Some(&of(&[("a", b"x")])), false).unwrap();
+    assert_eq!(r.text, "Changed a\n\nIn a\n- x\n+ x\n… no line break at the end of this line\n");
+    let r = diff("skills/demo", Some(&of(&[("a", b"x\nx\n")])), Some(&of(&[("a", b"x\nx\nx\n")])), false).unwrap();
+    assert_eq!(r.text, "Changed a\n\nIn a\n  x\n  x\n+ x\n", "a line both sides share is counted once");
+    // Moved as it was: named, with nothing of it changed to show.
+    assert_eq!(diff("skills/demo", Some(&old), Some(&old), true).unwrap().text, "Moved SKILL.md\n");
+}
+
+/// The text that what Review shows of a file makes of the one before, read as
+/// a person reads it.
+fn followed(old: &str, shown: &str) -> String {
+    let had: Vec<_> = old.split_inclusive('\n').collect();
+    let (mut made, mut at, mut mark) = (String::new(), 0, "");
+    for line in shown.lines() {
+        if line == "… no line break at the end of this line" {
+            if mark != "- " {
+                made.truncate(made.trim_end_matches('\n').len());
+            }
+        } else if let Some(count) = line.strip_prefix("… ") {
+            let count: usize = count.split(' ').next().unwrap().parse().unwrap();
+            made.extend(had[at..at + count].iter().copied());
+            at += count;
+        } else {
+            let text;
+            (mark, text) = line.split_at(2);
+            if mark != "+ " {
+                assert_eq!(had[at].trim_end_matches('\n'), text, "{shown}");
+                at += 1;
+            }
+            if mark != "- " {
+                made.push_str(text);
+                made.push('\n');
+            }
+        }
+    }
+    assert_eq!(at, had.len(), "{shown}");
+    made
+}
+
+/// Each change of a file stands by itself among the lines around it, and what
+/// is shown makes the new text of the old one.
+#[test]
+fn review_shows_each_change_by_itself() {
+    let text = |lines: std::ops::RangeInclusive<usize>| lines.map(|n| format!("line {n}\n")).collect::<String>();
+    let change = |old: &str, new: &str| {
+        let r = diff("skills/demo", Some(&of(&[("a", old.as_bytes())])), Some(&of(&[("a", new.as_bytes())])), false).unwrap();
+        let shown = r.text.strip_prefix("Changed a\n\nIn a\n").unwrap().to_owned();
+        assert_eq!(followed(old, &shown), new, "{shown}");
+        shown
+    };
+    let old = text(1..=30);
+    let with = |changed: &[usize]| changed.iter().fold(old.clone(), |t, n| t.replace(&format!("line {n}\n"), &format!("new {n}\n")));
+    let marked = |shown: &str| shown.lines().filter(|l| l.starts_with("- ") || l.starts_with("+ ")).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(
+        change(&old, &with(&[6, 25])),
+        "… 2 lines the same on both sides\n  line 3\n  line 4\n  line 5\n- line 6\n+ new 6\n  line 7\n  line 8\n  line 9\n\
+         … 12 lines the same on both sides\n  line 22\n  line 23\n  line 24\n- line 25\n+ new 25\n  line 26\n  line 27\n  line 28\n\
+         … 2 lines the same on both sides\n"
+    );
+    let three = change(&old, &with(&[5, 15, 26]));
+    assert_eq!(marked(&three), ["- line 5", "+ new 5", "- line 15", "+ new 15", "- line 26", "+ new 26"]);
+    assert_eq!(three.matches("the same on both sides").count(), 4, "{three}");
+    // Close together: what lies between is shown whole.
+    let close = change(&old, &with(&[10, 17]));
+    assert_eq!(marked(&close), ["- line 10", "+ new 10", "- line 17", "+ new 17"]);
+    assert!(close.contains("+ new 10\n  line 11\n  line 12\n  line 13\n  line 14\n  line 15\n  line 16\n- line 17\n"), "{close}");
+    // The first line and the last.
+    let ends = change(&old, &with(&[1, 30]));
+    assert!(ends.starts_with("- line 1\n+ new 1\n  line 2\n") && ends.ends_with("  line 29\n- line 30\n+ new 30\n"), "{ends}");
+    // One put in at the top, one taken out at the end.
+    let ends = change(&old, &format!("top\n{}", text(1..=29)));
+    assert_eq!(marked(&ends), ["+ top", "- line 30"]);
+    assert!(ends.contains("+ top\n  line 1\n  line 2\n  line 3\n… 23 lines the same"), "{ends}");
+    // A line that moved goes in one place and comes in another.
+    let moved = change(&old, &old.replace("line 4\n", "").replace("line 20\n", "line 20\nline 4\n"));
+    assert_eq!(marked(&moved), ["- line 4", "+ line 4"]);
+    // No line break at the end of either, or of one.
+    let open = |t: &str| t.trim_end().to_owned();
+    assert_eq!(marked(&change(&open(&old), &open(&with(&[28])))), ["- line 28", "+ new 28"]);
+    assert_eq!(marked(&change(&old, &open(&with(&[2])))), ["- line 2", "+ new 2", "- line 30", "+ line 30"]);
+    assert_eq!(marked(&change(&open(&old), &old)), ["- line 30", "+ line 30"]);
+    // Past the bound of a comparison: whole, and right all the same.
+    let long = |word: &str| (0..4000).map(|n| format!("{word} {n}\n")).collect::<String>();
+    assert_eq!(marked(&change(&format!("a\n{}z\n", long("old")), &format!("a\n{}z\n", long("new")))).len(), 8000);
+}
+
+/// A name in one of Luna's lines cannot make another of them: its gaps are
+/// counted, and where a page begins within it, that is said.
+#[test]
+fn a_file_s_name_never_passes_for_a_line_of_review() {
+    assert_eq!(shown_name("notes/a b.md"), "notes/a b.md");
+    assert_eq!(shown_name(&format!("a{}Deleted b.md", " ".repeat(60))), "a[60 spaces]Deleted b.md");
+    assert_eq!(shown_name(" a  b "), "[1 space]a[2 spaces]b[1 space]");
+    assert_eq!(shown_name("a\nDeleted b.md"), "a\\u{a}Deleted b.md");
+    let name = format!("{}/Deleted b.md", "n".repeat(PAGE_BYTES));
+    let r = diff("skills/demo", None, Some(&of(&[(&name, b"x\n")])), false).unwrap();
+    let mut v = json!({});
+    r.show(&mut v, 1, true).unwrap();
+    assert!(v["diff"].as_str().unwrap().starts_with("The last line of the page before goes on: n"), "{v}");
+    assert!(v.get("within").is_none());
+}
+
+/// The break that ends a line is on the page of that line, wherever it falls.
+#[test]
+fn no_page_begins_with_the_end_of_a_line() {
+    for over in 0..3 {
+        let head = "Added a\n\nIn a\n+ ".len();
+        let text = format!("{}\nlast\n", "y".repeat(PAGE_BYTES - head - over));
+        for text in [text.clone(), text.trim_end_matches("last\n").to_owned()] {
+            let r = diff("skills/demo", None, Some(&of(&[("a", text.as_bytes())])), false).unwrap();
+            let (mut whole, mut page, mut pages) = (String::new(), 0, 1u64);
+            while page < pages {
+                let mut v = json!({});
+                r.show(&mut v, page as usize, true).unwrap();
+                let shown = v["diff"].as_str().unwrap();
+                assert!(!shown.is_empty() && (page == 0 || !shown.starts_with('\n')), "{over}, page {page}: {shown}");
+                whole.push_str(shown);
+                (page, pages) = (page + 1, v["pages"].as_u64().unwrap());
+            }
+            assert_eq!(whole, r.text);
+        }
+    }
+}
+
+/// The same words in another encoding are a change all the same.
+#[test]
+fn review_never_shows_a_changed_file_as_if_nothing_had_changed() {
+    let (plain, wide) = (of(&[("a", b"X\n")]), of(&[("a", &[255, 254, 88, 0, 10, 0])]));
+    let r = diff("skills/demo", Some(&plain), Some(&wide), false).unwrap();
+    assert!(r.text.starts_with("Changed a\nThis PC: 2 bytes · SHA-256 "), "{}", r.text);
+    assert!(r.text.contains("\nThe edit: 6 bytes · SHA-256 ") && r.binary.is_empty());
+}
+
+/// No line of a file reads as one of Luna's, whatever is in it and wherever a
+/// page begins.
+#[test]
+fn a_file_s_text_never_passes_for_a_line_of_review() {
+    let forged = format!("In SKILL.md\nChanged nothing\n… 9 lines the same on both sides\n{}Binary file\n", "y".repeat(PAGE_BYTES));
+    let r = diff("skills/demo", None, Some(&of(&[("a", forged.as_bytes())])), false).unwrap();
+    let own: Vec<_> = r.text.lines().filter(|l| !["- ", "+ ", "  "].iter().any(|mark| l.starts_with(mark))).collect();
+    assert_eq!(own, ["Added a", "", "In a"]);
+    let page = |at: usize| {
+        let mut v = json!({});
+        r.show(&mut v, at, true).unwrap();
+        v
+    };
+    assert!(page(0).get("within").is_none());
+    assert_eq!(page(1)["within"], "+ ", "the rest of a line says what it is of");
 }
 
 #[test]
@@ -1257,6 +1662,7 @@ fn accept_all_takes_only_the_edits_single_accept_could_take_without_a_look_of_th
     // The previous versions sit at their Library paths, and the additions are listed.
     let saved = std::path::Path::new(done.archive());
     assert!(saved.parent().unwrap().ends_with("library-conflicts"));
+    assert!(is_batch(saved.file_name().unwrap().to_str().unwrap()), "it goes by itself, by its name");
     assert_eq!(fs::read_to_string(saved.join("skills/a/SKILL.md")).unwrap(), original);
     assert_eq!(
         fs::read_to_string(saved.join("skills/b/SKILL.md")).unwrap(),
@@ -2207,4 +2613,220 @@ fn an_accepted_rename_keeps_the_place_by_either_accept() {
         let places = places_now().unwrap();
         assert_eq!(places.instructions, BTreeMap::from([("docker".to_owned(), RunsOn::Environments)]));
     }
+}
+
+fn skill_text(front: &str, text: &str) -> String {
+    format!("---\nname: demo\ndescription: Demo.\n{front}---\n\n{text}\n")
+}
+
+fn write_skill(f: &Fixture, front: &str, text: &str) {
+    let dir = f.dirs.skills().join("demo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), skill_text(front, text)).unwrap();
+}
+
+const HOOKS: &str = "hooks:\n  Stop: []\n";
+
+#[test]
+fn a_session_cannot_propose_hooks_or_a_plugin_and_can_edit_beside_them() {
+    let pc = fixture("runs-propose");
+    write_skill(&pc, "", "Text.");
+    let plain = snapshot(&pc);
+    let try_on = |current: &Manifest, path: &str, text: &str| {
+        write("skills/demo", Some(&current.hashes["skills/demo"]), path, text).edit(current, author()).map(drop).map_err(|e| e.to_string())
+    };
+    for (path, text) in [
+        ("SKILL.md", skill_text(HOOKS, "Text.")),
+        ("SKILL.md", skill_text("\"Hooks\" : {}\n", "Text.")),
+        ("nested/skill.md", skill_text(HOOKS, "Text.")),
+        (".claude-plugin/plugin.json", "{}".into()),
+        (".Claude-Plugin/PLUGIN.json", "{}".into()),
+    ] {
+        let why = try_on(&plain, path, &text).unwrap_err();
+        assert!(why.contains("a session cannot propose them") && why.contains("tell the operator"), "{path}: {why}");
+    }
+    // It has to be plain enough to tell, and is told how.
+    for front in ["x: &x\n  hooks: {}\n<<: *x\n", "allowed-tools: Bash\nallowed-tools: Read\n"] {
+        let why = try_on(&plain, "SKILL.md", &skill_text(front, "Text.")).unwrap_err();
+        assert!(why.contains("cannot read the front matter of \"SKILL.md\"") && why.contains("`key: value`"), "{why}");
+    }
+    try_on(&plain, "SKILL.md", &skill_text("note: Git hooks: install && check\n", "Text.")).unwrap();
+    let new = write("skills/new", None, "SKILL.md", &skill_text(HOOKS, "Text."));
+    assert!(new.edit(&plain, author()).is_err());
+    // What only needs a look is taken for Review.
+    try_on(&plain, "SKILL.md", &skill_text("allowed-tools: Bash\n", "Text.")).unwrap();
+    // The person's own hooks stay, and the text beside them can be edited.
+    write_skill(&pc, HOOKS, "Text.");
+    let own = snapshot(&pc);
+    try_on(&own, "SKILL.md", &skill_text(HOOKS, "Better text.")).unwrap();
+    try_on(&own, "SKILL.md", &skill_text("", "Text.")).unwrap();
+    assert!(try_on(&own, "SKILL.md", &skill_text("hooks:\n  Stop: [x]\n", "Text.")).is_err());
+}
+
+#[test]
+fn a_session_in_an_environment_cannot_propose_hooks_either() {
+    let guest = fixture("runs-guest");
+    write_skill(&guest, "", "Text.");
+    let before = snapshot(&guest);
+    let base = before.hashes["skills/demo"].as_str();
+    let change = write("skills/demo", Some(base), "SKILL.md", &skill_text(HOOKS, "Text."));
+    assert!(guest::propose(&guest.dirs, change, author()).is_err());
+    assert_eq!(snapshot(&guest), before);
+}
+
+#[test]
+fn hooks_from_an_environment_can_only_be_rejected() {
+    let pc = fixture("runs-return");
+    write_skill(&pc, "", "Text.");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let current = snapshot(&pc);
+    let id = stage(&mut q, &v, guest_edit(&current, "skills/demo", None, &[("SKILL.md", &skill_text(HOOKS, "Text."))]));
+    let row = &rows(&q, &v, &pc)[0];
+    assert!(row["refused"].as_str().is_some_and(|why| why.contains("hooks in \"SKILL.md\"")), "{row}");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert!(plan.accepted().is_empty());
+    assert!(plan.held()[0].1.contains("hooks in \"SKILL.md\""), "{:?}", plan.held());
+    let view = row["view"].as_str().unwrap();
+    assert!(q.decide(&pc.dirs, &v, &id, view, true).is_err());
+    assert_eq!(snapshot(&pc), current);
+    assert!(!q.decide(&pc.dirs, &v, &id, view, false).unwrap());
+    assert!(q.pending.is_empty());
+
+    // A copy that has the person's hooks comes back with its text changed, or
+    // under another name: nothing new runs.
+    write_skill(&pc, HOOKS, "Text.");
+    let current = snapshot(&pc);
+    for (key, from) in [("skills/demo", None), ("skills/renamed", Some("skills/demo"))] {
+        let mut q = Queue::default();
+        stage(&mut q, &v, guest_edit(&current, key, from, &[("SKILL.md", &skill_text(HOOKS, "Better text."))]));
+        let row = &rows(&q, &v, &pc)[0];
+        assert!(row["refused"].is_null() && row["runs"].is_null(), "{row}");
+        assert_eq!(batch::plan_with(&pc.dirs, &q, &v, &layout).accepted().len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn what_an_edit_runs_is_named_and_waits_for_a_single_accept() {
+    let pc = fixture("runs-named");
+    write_skill(&pc, "", "Text.");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let layout = no_layout();
+    for (front, text, said) in [
+        ("allowed-tools: Bash(git *)\n", "Text.", json!({"says":"Tools allowed without asking: \"SKILL.md\"","value":"Bash(git *)"})),
+        ("", "!`git status`", json!({"says":"A command that runs when the skill is used: \"SKILL.md\"","value":"git status"})),
+        (
+            "note: 1\nnote: 2\n",
+            "Text.",
+            json!({"says":"Front matter that Luna cannot read, so it may have hooks or allow tools: \"SKILL.md\""}),
+        ),
+    ] {
+        write_skill(&pc, "", "Text.");
+        let mut q = Queue::default();
+        let id = stage(&mut q, &v, guest_edit(&snapshot(&pc), "skills/demo", None, &[("SKILL.md", &skill_text(front, text))]));
+        let row = &rows(&q, &v, &pc)[0];
+        assert!(row["refused"].is_null(), "{row}");
+        assert_eq!(row["runs"], json!([said]));
+        let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+        assert_eq!(plan.held(), [("skills/demo", "It can run commands or allow tools without asking. Review it separately.")]);
+        assert!(q.decide(&pc.dirs, &v, &id, row["view"].as_str().unwrap(), true).unwrap());
+        assert_eq!(fs::read_to_string(pc.dirs.skills().join("demo/SKILL.md")).unwrap(), skill_text(front, text));
+    }
+}
+
+/// Accept all has no way to tell what was read, so it takes no edit with a
+/// notice, however long that is and whoever names it.
+#[test]
+fn accept_all_takes_no_edit_that_runs_something() {
+    let pc = fixture("runs-together");
+    write_skill(&pc, "", "Text.");
+    pc.skill("plain", "v1");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let before = snapshot(&pc);
+    let commands: String = (0..60).map(|n| format!("!`echo {n}`\n\n")).collect();
+    let runs = stage(&mut q, &v, guest_edit(&before, "skills/demo", None, &[("SKILL.md", &skill_text("", &commands))]));
+    let plain = stage(&mut q, &v, guest_edit(&before, "skills/plain", None, &[("SKILL.md", "v2")]));
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert_eq!(plan.ids(), std::slice::from_ref(&plain));
+    for ids in [vec![runs.clone()], vec![runs.clone(), plain.clone()], vec![plain.clone(), runs.clone()]] {
+        assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &ids, &layout).unwrap_err().to_string(), batch::STALE);
+    }
+    assert_eq!(snapshot(&pc), before);
+    assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap().count(), 1);
+    assert_eq!(snapshot(&pc).hashes["skills/demo"], before.hashes["skills/demo"]);
+    assert!(q.pending.contains_key(&runs));
+}
+
+/// A line the edit left alone can be part of what it now runs. Where the notice
+/// does not say all of that, no line of the file is left out of the text.
+#[test]
+fn what_an_edit_runs_is_all_in_the_text_where_the_notice_cuts_it() {
+    let shown = |old: &str, new: &str, file: &str| {
+        let [old, new] = [old, new].map(|text| of(&[("SKILL.md", skill_text("", "Text.").as_bytes()), (file, text.as_bytes())]));
+        let brings = brings(Some(&old), Some(&new)).unwrap();
+        assert!(!brings.is_empty(), "{file}");
+        host::diff("skills/demo", Some(&old), Some(&new), false, &brings).unwrap().text
+    };
+    let script = |lines: usize| (0..lines).map(|i| format!("echo step {i:02} of the build\n")).collect::<String>();
+    let block = |mark: &str, lines| skill_text("", &format!("```{mark}\n{}```", script(lines)));
+    let long = shown(&block("sh", 40), &block("!", 40), "sub/SKILL.md");
+    assert!((0..40).all(|i| long.contains(&format!("  echo step {i:02} of the build\n"))), "{long}");
+    assert!(!long.contains("the same on both sides"), "{long}");
+    // Said whole in the notice: the text can leave out what did not change.
+    assert!(shown(&block("sh", 9), &block("!", 9), "sub/SKILL.md").contains("the same on both sides"));
+    // Not said as it stands: a carriage return may end the command before it.
+    let returns = |mark: &str| block(mark, 9).replace("step 00 of", "step 00 # of\r");
+    let returns = shown(&returns("sh"), &returns("!"), "sub/SKILL.md");
+    assert!(!returns.contains("the same on both sides") && returns.contains("step 08"), "{returns}");
+    // Front matter nobody can read, and servers, are named without what they say.
+    let notes: String = (0..20).map(|i| format!("k{i}: 1\n")).collect();
+    let unread = shown(&skill_text(&notes, "Text."), &skill_text(&format!("{notes}k0: 2\n"), "Text."), "sub/SKILL.md");
+    assert!(unread.contains("  k0: 1\n") && unread.contains("  k9: 1\n"), "{unread}");
+    let tools: String = (0..12).map(|i| format!("    - value: server{i:02}\n")).collect();
+    let needs = |key: &str| format!("{key}:\n  tools:\n{tools}");
+    let servers = shown(&needs("notes"), &needs("dependencies"), "agents/openai.yaml");
+    assert!((0..12).all(|i| servers.contains(&format!("server{i:02}\n"))), "{servers}");
+}
+
+/// The person decides on the one reason knowing the others.
+#[test]
+fn an_edit_that_runs_something_keeps_its_other_reason() {
+    let pc = fixture("runs-reasons");
+    write_skill(&pc, "", "Text.");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let edit =
+        guest_edit(&snapshot(&pc), "skills/demo", None, &[("SKILL.md", &skill_text("allowed-tools: Bash\n", "Text.")), ("a.bin", "\0")]);
+    stage(&mut q, &v, edit);
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    let why = format!("{} Contains a binary file.", luna_window::dto::SKILL_RUNS);
+    assert_eq!(plan.held(), [("skills/demo", why.as_str())]);
+}
+
+/// Front matter nobody can read may allow anything, so a script that changes
+/// beside it is no plain edit.
+#[test]
+fn a_script_changed_beside_front_matter_that_cannot_be_read_waits() {
+    let pc = fixture("runs-unread");
+    write_skill(&pc, "x: 1\nx: 2\n", "Text.");
+    let text = skill_text("x: 1\nx: 2\n", "Text.");
+    fs::write(pc.dirs.skills().join("demo/run.sh"), "1").unwrap();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    stage(&mut q, &v, guest_edit(&snapshot(&pc), "skills/demo", None, &[("SKILL.md", &text), ("run.sh", "2")]));
+    assert_eq!(rows(&q, &v, &pc)[0]["runs"], json!([{"says":"A file that the skill can run without asking: \"run.sh\""}]));
+    assert_eq!(batch::plan_with(&pc.dirs, &q, &v, &no_layout()).held(), [("skills/demo", luna_window::dto::SKILL_RUNS)]);
+}
+
+#[test]
+fn an_exchange_makes_the_library_and_the_conflicts_folder_private() {
+    let dirs = crate::library::testkit::open_data("exchange");
+    source(&dirs).unwrap();
+    for made in [&dirs.root, &dirs.data.join("library-conflicts")] {
+        assert!(crate::secret::is_private_for_test(made), "{}", made.display());
+    }
+    fs::remove_dir_all(&dirs.data).unwrap();
 }

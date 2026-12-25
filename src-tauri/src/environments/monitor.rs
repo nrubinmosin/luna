@@ -14,11 +14,19 @@ use std::time::{Duration, Instant};
 const FRESH: Duration = Duration::from_secs(20);
 const BEAT: Duration = Duration::from_secs(4);
 const UNKNOWN: &str = "A Docker environment is busy or its state cannot be confirmed.";
+// Every check of an idle stop answers with that one sentence; the log says
+// which of them it was.
+fn unproved(why: &str) -> String {
+    crate::log::info("core", &format!("an idle stop was refused: {why}"));
+    UNKNOWN.into()
+}
 const FAILED: &str = "The control observer stopped. Luna will retry.";
 const RETRY: Duration = Duration::from_secs(2);
 const FIRST_CONTACT_GRACE: Duration = Duration::from_secs(15);
-const UNVERIFIED: &str = "Unable to verify guest control. Check Docker Desktop and the environment in Settings.";
+const UNVERIFIED: &str = "Unable to verify guest control. Check Docker Desktop, then look at it in Environments.";
 const DESKTOP_UNAVAILABLE: &str = "Docker Desktop is unavailable.";
+/// Where Docker is known not to be at fault. Also said once contact is lost.
+const NO_CONTACT: &str = "Luna has no contact with this environment. It keeps trying.";
 
 #[derive(Default)]
 struct EngineOutage {
@@ -140,8 +148,9 @@ impl Observation {
                 if let Some(failure) = Failure::reported(why) {
                     // Report this launch's refusal even if an earlier
                     // live transfer was backing off on the same revision.
-                    let mut failed = Delivery::default();
-                    let _ = failed.update(Snapshot::current(), |_| Ok(Err(failure)));
+                    let waiting_texts = self.delivery.waiting_texts;
+                    let mut failed = Delivery { waiting_texts, ..Delivery::default() };
+                    let _ = failed.update(Snapshot::current(waiting_texts), |_| Ok(Err(failure)));
                     self.delivery = failed;
                     failure.message()
                 } else {
@@ -153,6 +162,7 @@ impl Observation {
             ObserveError::Control(why) => reason_for(why),
             ObserveError::EngineUnavailable => DESKTOP_UNAVAILABLE,
         };
+        let reason = if engine_absent && reason == NO_CONTACT { UNVERIFIED } else { reason };
         self.idle_until = None;
         self.reason = Some(reason);
         let engine_unverified = engine_absent || matches!(error, ObserveError::EngineUnavailable);
@@ -164,7 +174,7 @@ impl Observation {
             None
         } else if starting && !self.was_connected {
             let first = *self.first_unverified.get_or_insert(started);
-            (started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE).then_some(UNVERIFIED)
+            (started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE).then_some(reason)
         } else {
             self.first_unverified = None;
             match error {
@@ -317,7 +327,12 @@ impl Fleet {
 
     fn checks(&self) -> Result<Checks, String> {
         if self.holds() {
-            return Err(UNKNOWN.into());
+            let read = self.checked.is_some_and(|t| t.elapsed() < FRESH);
+            return Err(unproved(if read {
+                "an environment gave no fresh proof that it is idle"
+            } else {
+                "the environments were not read lately"
+            }));
         }
         let mut checks = Checks::default();
         for target in self.targets.values() {
@@ -359,6 +374,9 @@ pub(super) fn refresh() {
     let snapshot = Store::monitored(&crate::paths::data_dir());
     let mut fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fleet) = fleet.as_mut() else { return };
+    if let Ok(Some(entries)) = &snapshot {
+        forget_containers(&mut STARTS.lock().unwrap_or_else(|e| e.into_inner()), entries);
+    }
     fleet.registry(snapshot);
 }
 
@@ -509,11 +527,12 @@ pub(super) fn confirm() -> Result<Vec<Sealed>, String> {
         Some(fleet) => fleet.checks()?,
         None => return Ok(Vec::new()),
     };
-    let revision = || Snapshot::current().map(|(doc, _)| doc.revision().clone());
+    // The fuller document: whatever changed for either kind of core.
+    let revision = || Snapshot::current(true).map(|(doc, _)| doc.revision().clone());
     let before = (!checks.live.is_empty()).then(revision);
     let seals = decide(checks)?;
     if before.is_some_and(|version| version != revision()) || !seals.iter().all(Sealed::valid) {
-        return Err(UNKNOWN.into());
+        return Err(unproved("the settings changed meanwhile, or a seal ran out"));
     }
     Ok(seals)
 }
@@ -531,7 +550,10 @@ fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
             replies.push(recv);
         }
         for answer in replies {
-            if let Some(sealed) = answer.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| UNKNOWN)?? {
+            if let Some(sealed) = answer
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(|_| unproved("a guest did not answer in time"))??
+            {
                 seals.push(sealed);
             }
         }
@@ -539,7 +561,7 @@ fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
     if seals.iter().all(Sealed::valid) {
         Ok(seals)
     } else {
-        Err(UNKNOWN.into())
+        Err(unproved("a seal ran out"))
     }
 }
 
@@ -567,6 +589,39 @@ fn invalidate_observation(id: &EnvironmentId, maintenance: bool) {
         }
         report.disconnected();
         report.valid_after = Some(Instant::now());
+        let _ = target.send(Command::Wake);
+    }
+}
+
+/// The environments as the Library's hooks have them.
+pub(crate) fn hook_environments() -> Vec<luna_window::shared_hooks::Environment> {
+    use luna_window::shared_hooks::{Contact, Environment};
+    let entries = Store::snapshot(&crate::paths::data_dir()).unwrap_or_default();
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    let contact = |entry: &Entry| {
+        let target = fleet.as_ref().and_then(|f| f.targets.get(&entry.record.id));
+        match target.map(|target| target.report()) {
+            _ if !entry.layout3() || !super::seed::takes_hooks(entry) => Contact::Old,
+            Some(report) if report.connected => Contact::Here,
+            Some(report) if report.stopped => Contact::Stopped,
+            _ => Contact::Silent,
+        }
+    };
+    let there = entries.iter().filter(|entry| !entry.archive());
+    there
+        .map(|entry| Environment {
+            id: entry.record.id.as_str().into(),
+            name: entry.record.name.as_str().into(),
+            contact: contact(entry),
+            accounts: Vec::new(),
+        })
+        .collect()
+}
+
+/// Each environment that answers is given its hooks now.
+pub(crate) fn hooks_changed() {
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    for target in fleet.iter().flat_map(|f| f.targets.values()).filter(|target| target.report().connected) {
         let _ = target.send(Command::Wake);
     }
 }
@@ -627,8 +682,25 @@ impl History {
 }
 
 type Histories = HashMap<(EnvironmentId, String), History>;
+static STARTS: LazyLock<Mutex<Histories>> = LazyLock::new(Default::default);
+
+/// Drops the history of each container that no receipt names any more, an
+/// update's candidate included: a rollback returns only to one still named.
+fn forget_containers(starts: &mut Histories, entries: &[Entry]) {
+    if starts.is_empty() {
+        return;
+    }
+    let named: std::collections::HashSet<_> = entries
+        .iter()
+        .flat_map(|e| {
+            let candidate = e.update.as_ref().and_then(|j| j.candidate.as_ref());
+            e.record.container_id.iter().chain(candidate).map(|c| (&e.record.id, c))
+        })
+        .collect();
+    starts.retain(|(id, container), _| named.contains(&(id, container)));
+}
+
 fn history<T>(entry: &Entry, f: impl FnOnce(&mut History) -> T) -> T {
-    static STARTS: LazyLock<Mutex<Histories>> = LazyLock::new(Default::default);
     let key = (entry.record.id.clone(), entry.record.container_id.clone().expect("pinned container"));
     f(STARTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default())
 }
@@ -657,6 +729,9 @@ pub(super) struct Delivery {
     state: DeliveryState,
     library: Option<String>,
     skipped: Skipped,
+    /// Which of the two documents its core takes (`seed::takes_waiting_texts`).
+    #[serde(skip)]
+    waiting_texts: bool,
     #[serde(skip)]
     retry_after: Option<Instant>,
     #[serde(skip)]
@@ -677,7 +752,7 @@ impl Delivery {
     fn summary(&self) -> String {
         let mut line = match self.state {
             DeliveryState::Applied => "Settings applied".to_owned(),
-            DeliveryState::UnsupportedLayout => return "Settings and Library sync require a current environment".to_owned(),
+            DeliveryState::UnsupportedLayout => return "Settings and the Library reach only an up-to-date environment".to_owned(),
             DeliveryState::Pending => "Settings pending".to_owned(),
             DeliveryState::Failed(error) => format!("Settings failed. {}", error.message()),
         };
@@ -699,7 +774,7 @@ impl Delivery {
     }
 
     fn refresh(&mut self, link: &mut Link) -> Result<(), String> {
-        self.update(Snapshot::current(), |doc| link.sync(doc))
+        self.update(Snapshot::current(self.waiting_texts), |doc| link.sync(doc))
     }
 
     fn defer(&mut self, why: Failure) -> DeliveryState {
@@ -709,7 +784,7 @@ impl Delivery {
     }
 
     fn before_seal(&self) -> Result<(), String> {
-        self.settled().then_some(()).ok_or_else(|| UNKNOWN.into())
+        self.settled().then_some(()).ok_or_else(|| unproved("a guest's settings were still on their way"))
     }
 
     fn update(
@@ -761,7 +836,7 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
     if delivery.state == DeliveryState::UnsupportedLayout {
         return delivery;
     }
-    match Snapshot::current() {
+    match Snapshot::current(delivery.waiting_texts) {
         Ok((doc, skipped)) => {
             if delivery.desired.as_ref() != Some(doc.revision()) {
                 delivery.desired = Some(doc.revision().clone());
@@ -796,6 +871,9 @@ fn poll(
             if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
+                if super::seed::takes_hooks(entry) {
+                    link.hooks()?;
+                }
             }
             let pulse = link.activity(crate::power::epoch(), false)?;
             let quiet = (!entry.layout3() || link.build_matches) && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
@@ -810,10 +888,19 @@ fn reason_for(error: &str) -> &'static str {
     match error {
         LOST => LOST,
         super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
-        "Guest control needs Update or Refresh." => "Guest control needs Update or Refresh.",
+        "Guest control needs an update." => "Guest control needs an update.",
         DESKTOP_UNAVAILABLE => DESKTOP_UNAVAILABLE,
+        super::driver::EXPOSED => super::driver::EXPOSED,
+        super::driver::PAUSED => super::driver::PAUSED,
+        why if not_dockers(why) => NO_CONTACT,
         _ => UNVERIFIED,
     }
+}
+
+/// The errors known to say nothing of Docker: the guest's relay closed, other
+/// work had the environment, or `docker exec` passed on the guest's own word.
+fn not_dockers(why: &str) -> bool {
+    matches!(why, super::control::CLOSED | super::store::BUSY | super::driver::OBSERVATION_CHANGED) || why.starts_with("docker exec ")
 }
 
 fn inactive_delay(id: &EnvironmentId, previous: Duration) -> Duration {
@@ -860,7 +947,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut retry = Backoff::default();
     let mut inactive = Duration::ZERO;
     let mut wait = Duration::ZERO;
-    let mut delivery = Delivery::default();
+    let mut delivery = Delivery { waiting_texts: super::seed::takes_waiting_texts(&entry), ..Delivery::default() };
     let mut running = false;
     let mut published = None;
     loop {
@@ -926,13 +1013,13 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                             live.seal().map(Some)
                         }
                     }
-                    (false, None) => {
-                        Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
+                    (false, None) => Driver::observe(&entry, false, &mut false)
+                        .map_err(|_| unproved("a stopped guest could not be looked at"))
+                        .and_then(|found| match found {
                             None => Ok(None),
-                            Some(_) => Err(UNKNOWN.into()),
-                        })
-                    }
-                    _ => Err(UNKNOWN.into()),
+                            Some(_) => Err(unproved("a guest taken for stopped runs")),
+                        }),
+                    _ => Err(unproved("the link to a guest was lost")),
                 };
                 if !matches!(decision, Ok(None)) {
                     report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
@@ -1044,17 +1131,17 @@ mod tests {
         let busy = ObserveError::Control(super::super::store::BUSY.into());
         report.failed(&id, now, &busy, false, false);
         assert_eq!(report.warned, None);
-        assert_eq!(report.reason, Some(UNVERIFIED));
+        assert_eq!(report.reason, Some(NO_CONTACT));
         assert!(!report.fresh_idle());
         report.failed(&id, now + FIRST_CONTACT_GRACE, &busy, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
         report.set(&id, now, None, Some(LOST));
         assert_eq!(report.warned, Some(LOST));
         report.connected = true;
         report.set(&id, now, None, None);
         report.disconnected();
         report.failed(&id, now, &busy, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
         let mut report = Observation::default();
         report.failed(&id, now, &ObserveError::Control("Invalid guest control response.".into()), false, false);
         assert_eq!(report.warned, Some(super::super::control::INVALID));
@@ -1071,7 +1158,7 @@ mod tests {
         report.failed(&id, now, &busy, false, false);
         assert_eq!(report.warned, None);
         report.failed(&id, now + FIRST_CONTACT_GRACE, &busy, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
         for hard in [super::super::control::INVALID, super::super::driver::INVALID_ENGINE_INFO, super::super::driver::UNSUPPORTED_ENGINE] {
             report.failed(&id, now, &hard.to_owned().into(), false, true);
             assert_eq!(report.warned, Some(hard));
@@ -1097,7 +1184,32 @@ mod tests {
         report.failed(&id, now + FIRST_CONTACT_GRACE, &ObserveError::EngineUnavailable, false, false);
         assert_eq!(report.warned, None);
         report.failed(&id, now, &closed, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
+    }
+
+    #[test]
+    fn docker_is_left_out_only_where_it_is_known_not_to_be_at_fault() {
+        for docker in [
+            "Docker command did not finish in time (container inspect, limit 15s)",
+            "docker container failed (exit code: 1): no such container",
+            super::super::driver::INVALID_ENGINE_INFO,
+            super::super::driver::UNSUPPORTED_ENGINE,
+            "invalid Docker response",
+            "an error nobody listed",
+        ] {
+            assert_eq!(reason_for(docker), UNVERIFIED, "{docker}");
+        }
+        for other in [
+            super::super::control::CLOSED,
+            super::super::store::BUSY,
+            super::super::driver::OBSERVATION_CHANGED,
+            "docker exec failed (exit code: 1): the guest core does not match",
+        ] {
+            assert_eq!(reason_for(other), NO_CONTACT, "{other}");
+        }
+        for own in [super::super::driver::EXPOSED, super::super::driver::PAUSED] {
+            assert_eq!(reason_for(own), own);
+        }
     }
 
     #[test]
@@ -1182,6 +1294,58 @@ mod tests {
         assert!(!found.should_start(GuestState::Idle).unwrap());
     }
 
+    /// A container's history goes once no receipt names it. An update's
+    /// candidate and the container a rollback returns to are both named.
+    #[test]
+    fn a_replaced_containers_history_goes_and_a_rollbacks_stays() {
+        let mut starts = Histories::default();
+        let mut entry = super::super::driver::test_creation_entry("histories");
+        let id = entry.record.id.clone();
+        let [old, next, stray] = ["a", "b", "c"].map(|c| c.repeat(64));
+        for container in [&old, &next, &stray] {
+            starts.entry((id.clone(), container.clone())).or_default().live();
+        }
+        entry.record.container_id = Some(old.clone());
+        entry.update = Some(super::super::update::Journal {
+            phase: super::super::update::Phase::Probing,
+            was_running: true,
+            nonce: "d".repeat(32),
+            image_id: format!("sha256:{}", "e".repeat(64)),
+            digest: format!("sha256:{}", "f".repeat(64)),
+            version: 2,
+            core_hash: "0".repeat(64),
+            candidate: Some(next.clone()),
+            control: true,
+            seed_version: 0,
+            extra: Default::default(),
+        });
+        let kept = |starts: &Histories| {
+            let mut kept: Vec<_> = starts.keys().map(|(_, c)| c.clone()).collect();
+            kept.sort();
+            kept
+        };
+        forget_containers(&mut starts, std::slice::from_ref(&entry));
+        assert_eq!(kept(&starts), [old, next.clone()]);
+        entry.update = None;
+        entry.record.container_id = Some(next.clone());
+        forget_containers(&mut starts, std::slice::from_ref(&entry));
+        assert_eq!(kept(&starts), [next]);
+        forget_containers(&mut starts, &[]);
+        assert!(starts.is_empty(), "the environment was removed");
+    }
+
+    /// The monitor's own look at the registry is what lets a history go.
+    #[test]
+    fn a_look_at_the_registry_lets_go_of_what_it_no_longer_names() {
+        let _alone = crate::agents::stops_for_test();
+        let key = (super::super::fresh_id(), "a".repeat(64));
+        STARTS.lock().unwrap().entry(key.clone()).or_default().live();
+        *FLEET.lock().unwrap() = Some(Fleet::default());
+        refresh();
+        *FLEET.lock().unwrap() = None;
+        assert!(!STARTS.lock().unwrap().contains_key(&key));
+    }
+
     #[test]
     fn busy_writer_vetoes_automatic_shutdown_until_the_latest_attempt_settles() {
         let doc = Snapshot::from_settings(crate::settings::Settings::default(), &mut None).unwrap();
@@ -1197,8 +1361,8 @@ mod tests {
 
     #[test]
     fn hard_refusals_survive_disconnect_and_back_off_until_an_edit() {
-        assert_eq!(Failure::reported("Guest control needs Update or Refresh."), None);
-        assert_eq!(reason_for("Guest control needs Update or Refresh."), "Guest control needs Update or Refresh.");
+        assert_eq!(Failure::reported("Guest control needs an update."), None);
+        assert_eq!(reason_for("Guest control needs an update."), "Guest control needs an update.");
         let mut settings = crate::settings::Settings::default();
         let mut seq = None;
         let doc = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();

@@ -140,7 +140,7 @@ try {
 <p><b>Copyright:</b> The Rust Project Developers</p>
 <h2 id="out-of-tree-dependencies">Out-of-tree dependencies</h2>
 <h3>&#128230; aho-corasick-1.1.4</h3>
-<p><b>Authors:</b> Andrew Gallant &#60;jamslam@gmail.com&#62;</p>
+<p><b>Authors:</b> Andrew Gallant &#60;andrew@example.com&#62;</p>
 <details><summary><code>LICENSE-MIT</code></summary><pre>
 The MIT License (MIT)
 
@@ -152,7 +152,7 @@ The MIT License (MIT)
         if ($text -match '</?(b|p|h\d|pre|code|summary|details|html|head|body|style|title)\b|&#|&amp;|\{ x \}|Copyright notices</') { throw "tags, entities or head left: $text" }
         if ($text -match '(?m)^Copyright notices$') { throw "the head's title is left: $text" }
         if ($text -notmatch "(?m)^License: Apache-2\.0 OR MIT$") { throw "no license line: $text" }
-        if ($text -notmatch "Authors: Andrew Gallant <jamslam@gmail\.com>") { throw "entities not decoded: $text" }
+        if ($text -notmatch "Authors: Andrew Gallant <andrew@example\.com>") { throw "entities not decoded: $text" }
         if (-not $text.Contains("--- LICENSE-MIT`nThe MIT License (MIT)`n`n    Copyright (c) 2015 Andrew Gallant & `"others`"")) { throw "the license text lost its lines: $text" }
         Assert-Equal ($text -match "`n`n`n") $false
     }

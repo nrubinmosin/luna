@@ -113,7 +113,7 @@ mod linux {
     }
 
     fn attach_ui(file: &Path) -> io::Result<Stream> {
-        attach(file, || Err(io::Error::other("No running guest core. Select Attach in Settings.")))
+        attach(file, || Err(io::Error::other("No running guest core. Connect again in Environments.")))
     }
 
     fn forward(stream: &Stream, control: bool) -> io::Result<()> {

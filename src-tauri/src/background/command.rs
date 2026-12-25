@@ -62,7 +62,7 @@ pub(super) fn command_and_open(
     texts: &crate::library::RoleTexts,
     compact_tokens: Option<u32>,
 ) -> Result<(Command, Option<Value>), String> {
-    let (mut command, open) = build_command(e, id, texts, compact_tokens, None)?;
+    let (mut command, open) = build_command(e, id, texts, compact_tokens)?;
     let Some(open) = open else { return Ok((command, None)) };
     let trust = crate::codex::trust::trust_override(&crate::codex::trust::override_key(&e.spec.folder));
     let response = crate::codex::snapshot::testing::fixture_for(&e.spec.account_path, &command.1, &trust);
@@ -90,7 +90,6 @@ pub(super) fn build_command(
     id: &str,
     texts: &crate::library::RoleTexts,
     compact_tokens: Option<u32>,
-    guard: Option<&crate::environments::guard::Launch>,
 ) -> Result<(Command, Option<CodexOpen>), String> {
     let mut open = None;
     let s = &e.spec;
@@ -98,9 +97,6 @@ pub(super) fn build_command(
     let constraints: Vec<String> = s.constraints.iter().map(|c| c.text.clone()).collect();
     let mut args: Vec<String> = Vec::new();
     let mut envs: Vec<(&'static str, String)> = Vec::new();
-    if let Some(guard) = guard.filter(|_| s.provider == Provider::Claude) {
-        envs.push((crate::environments::guard::URL_ENV, guard.url.clone()));
-    }
     let mut applied = vec![
         Item::Account.with(match s.provider {
             Provider::Claude => format!("CLAUDE_CONFIG_DIR={}", s.account_path),
@@ -185,17 +181,11 @@ pub(super) fn build_command(
                 applied.push(Item::HelperIdentity.with(format!("a note after its first prompt: {note}")));
             }
             // A helper with tools has helpers of its own to hear from: what a
-            // notice names is a file there, to read without asking.
-            let mut notes = None;
-            if s.tools {
-                let dir = crate::agents::notes_dir();
-                if std::fs::create_dir_all(&dir).is_ok() {
-                    let dir = dir.to_string_lossy().into_owned();
-                    args.extend(["--add-dir".into(), dir.clone()]);
-                    applied.push(Item::NotesDir.with(format!("--add-dir {dir}")));
-                    notes = Some(dir);
-                }
-            }
+            // notice names is a file of its own, to read without asking.
+            let notes = match s.tools {
+                true => crate::claude::launch::notes_rules(id, || e.session.as_ref().map(|_| e.started_ms)),
+                false => Vec::new(),
+            };
             // The skills the library gives sessions where it works and keeps
             // from them, on every turn: each is a process of its own
             // (library/folders.rs `session_args`). No status hooks: its stream says it all.
@@ -207,14 +197,11 @@ pub(super) fn build_command(
             let layers = crate::library::role_layers(texts, &skills, &constraints);
             let instructions = crate::pty::claude_instructions_dir(id, layers.as_deref())
                 .map_err(|why| format!("the helper's turn is not started: {why}; its role and constraints would not reach it"))?;
-            // The folders Luna adds itself: the notes' alone, as the folders'
-            // skills come as a plugin (`give_plugins`), no folder added.
-            let luna_dirs: Vec<String> = notes.into_iter().collect();
             let own = instructions.as_ref().map(|d| d.to_string_lossy().into_owned());
             if own.is_some() {
-                (skills.memory_off, skills.memory_kept) = crate::pty::claude_memory_off(&luna_dirs, &s.account_path, &dir, own.as_deref());
+                (skills.memory_off, skills.memory_kept) = crate::pty::claude_memory_off(&s.account_path, &dir, own.as_deref());
             }
-            let (settings, holds, _) = crate::pty::claude_settings_file_with_guard(id, false, &skills, Some(helper), None, guard)?;
+            let (settings, holds, _) = crate::pty::claude_settings_file(id, false, &skills, Some(helper), &notes, false)?;
             // The folders' skills as a plugin of this helper's own, made afresh
             // every turn (library/session_plugin.rs) once nothing that can
             // refuse the turn is left; a turn whose plugin will not write runs
@@ -554,14 +541,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&wt);
     }
 
+    /// What Luna writes for a lead is open to it, and nothing it writes for
+    /// another session, by a folder added or a rule.
     #[test]
-    fn notes_are_open_to_a_helper_with_tools() {
+    fn a_lead_reads_its_own_notes_and_no_other_lines() {
         let mut e = entry(Provider::Claude);
-        let notes = crate::agents::notes_dir().to_string_lossy().into_owned();
-        let has_dir = |e: &Entry| command_for(e, "x").unwrap().0.windows(2).any(|w| w[0] == "--add-dir" && w[1] == notes);
-        assert!(!has_dir(&e), "one with no tools gets no notices");
+        let opened = |e: &Entry, id: &str| {
+            let (args, ..) = command_for(e, id).unwrap();
+            let after = |flag: &str| args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect::<Vec<_>>();
+            let notes = crate::agents::notes_dir();
+            assert!(!after("--add-dir").iter().any(|dir| std::path::Path::new(dir).starts_with(&notes)), "{args:?}");
+            let settings: Value = serde_json::from_slice(&std::fs::read(&after("--settings")[0]).unwrap()).unwrap();
+            settings["permissions"]["allow"].clone()
+        };
+        let rule = |id: &str| crate::claude::launch::read_rule(&crate::agents::notes_of(id).to_string_lossy(), "**", cfg!(windows));
+        assert_eq!(opened(&e, "notes-none"), Value::Null, "one with no tools gets no notices");
         e.spec.tools = true;
-        assert!(has_dir(&e));
+        assert_eq!(opened(&e, "notes-lead"), json!([rule("notes-lead")]));
+        assert_eq!(opened(&e, "notes-other"), json!([rule("notes-other")]));
+        // The files from before each session had a folder: to one spawned while
+        // they were still written, not to one spawned since, whatever its turn.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("old.md"), "an answer").unwrap();
+        let written = crate::agents::old_notes_ms(tmp.path()).unwrap();
+        let mut rules = |started_ms: u64, session: Option<&str>| {
+            (e.started_ms, e.session) = (started_ms, session.map(str::to_owned));
+            crate::agents::with_notes_at(tmp.path(), || opened(&e, "notes-lead")).as_array().unwrap().len()
+        };
+        assert_eq!(rules(written + 1, Some("s-1")), 1, "spawned since");
+        assert_eq!(rules(written - 1, None), 1, "no conversation that names one");
+        assert_eq!(rules(written - 1, Some("s-1")), 2);
         let mut codex = entry(Provider::Codex);
         codex.spec.tools = true;
         assert!(!command_for(&codex, "x").unwrap().0.iter().any(|a| a == "--add-dir"), "Codex's sandboxes read anywhere");
@@ -580,7 +589,7 @@ mod tests {
         assert!(command_for(&entry(Provider::Claude), bad).is_err(), "no deny written, no Claude turn");
         // The helper itself refuses the same way.
         let none = crate::library::SessionSkills::default();
-        assert!(crate::pty::claude_settings_file(bad, true, &none, None, None).is_err(), "and a pane start would too");
+        assert!(crate::pty::claude_settings_file(bad, true, &none, None, &[], false).is_err(), "and a pane start would too");
         // Codex carries the deny in its sandbox profile, not a settings file,
         // so the same id does not stop it.
         assert!(command_for(&entry(Provider::Codex), bad).is_ok(), "Codex writes no settings file");
@@ -1333,8 +1342,6 @@ mod tests {
             golden::CLAUDE_ALLOWED_LUNA_TOOLS,
             "--disallowedTools",
             "Edit,Write,NotebookEdit",
-            "--add-dir",
-            "<notes-dir>",
             "--settings",
             "<settings-file>",
             "--add-dir",
@@ -1347,14 +1354,7 @@ mod tests {
         envs.extend(pairs(&[("LUNA_PARENT_ID", "golden-parent")]));
         assert_eq!(t.envs, envs);
         let mut settings = golden::claude_helper_settings(golden::claude_settings_alone());
-        // Its role layers read as memory of a folder added: the other added
-        // folders' memory is not.
-        settings["claudeMdExcludes"] = json!([
-            "<notes-dir>/CLAUDE.md",
-            "<notes-dir>/CLAUDE.local.md",
-            "<notes-dir>/.claude/CLAUDE.md",
-            "<notes-dir>/.claude/rules/**"
-        ]);
+        settings["permissions"]["allow"] = json!(["Read(//<notes-dir>/**)"]);
         assert_eq!(t.settings, Some(settings), "no hooks, no renderer: a helper has no screen");
         assert_eq!(t.mcp, Some(golden::claude_mcp_config()));
 
@@ -1547,6 +1547,24 @@ mod tests {
         let r = Redact::for_chat(ID).with(e.spec.account_path.clone(), "<acc>");
         let t = turn(&e, ID, &r);
         assert!(t.open.unwrap()["params"]["config"]["windows.sandbox"].is_null());
+        let _ = std::fs::remove_dir_all(&account);
+    }
+
+    /// A helper has no terminal to draw in: on an account whose chats follow
+    /// Luna's light or dark it is given no theme, and no file is made.
+    #[test]
+    fn a_claude_turn_gets_no_theme_of_lunas() {
+        const ID: &str = "golden-bg-claude-theme";
+        let account = std::env::temp_dir().join(format!("luna-bg-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(account.join("settings.json"), r#"{"theme":"auto"}"#).unwrap();
+        let mut e = entry(Provider::Claude);
+        e.spec.account_path = account.to_string_lossy().into_owned();
+        let r = Redact::for_chat(ID).with(e.spec.account_path.clone(), "<acc>");
+        let t = turn(&e, ID, &r);
+        assert_eq!(t.settings.as_ref().unwrap().get("theme"), None);
+        assert_eq!(t.value("claude.theme"), None);
+        assert!(!account.join("themes").exists());
         let _ = std::fs::remove_dir_all(&account);
     }
 
@@ -1800,7 +1818,7 @@ mod tests {
             }
             assert_eq!(open["params"]["config"]["mcp_servers"]["luna"], luna, "{approval:?} {thread:?}");
         }
-        let ((args, _, _, _), _) = build_command(&e, ID, &crate::library::role_texts(role_of(&e.spec)), None, None).unwrap();
+        let ((args, _, _, _), _) = build_command(&e, ID, &crate::library::role_texts(role_of(&e.spec)), None).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["-c", "features.plugins=false"]));
         e.spec.tools = false;
         e.spec.token = None;

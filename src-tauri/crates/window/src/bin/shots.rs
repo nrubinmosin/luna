@@ -5,10 +5,13 @@
 //! side by side (src/shots.rs).
 //! `luna-window-shots --bench SECS OUT.json`: the terminal's burst bench
 //! (src/term/bench), its summary in OUT.json.
-//! `luna-window-shots --help`: both of these, and no shot is taken.
+//! `luna-window-shots --load SECS OUT.json [SCENARIO...]`: what the window costs
+//! while chats work (src/term/bench/load.rs), SECS a scenario.
+//! `luna-window-shots --help`: all of these, and no shot is taken.
 
 const USAGE: &str = "usage: luna-window-shots [--size WxH] [--scale PCT] [--part N/OF] OUT [FILTER...]
        luna-window-shots --bench SECS OUT.json
+       luna-window-shots --load SECS OUT.json [SCENARIO...]
        luna-window-shots --help";
 
 /// `arg` as a folder or a filter; what looks like an option and is none ends
@@ -28,11 +31,16 @@ fn main() {
     }
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else { usage() };
-    if first == "--bench" {
+    if first == "--bench" || first == "--load" {
         let (Some(secs), Some(out)) = (args.next().and_then(|s| s.parse::<f64>().ok()), args.next()) else {
             usage();
         };
-        luna_window::bench(plain(out).into(), secs);
+        let out = plain(out).into();
+        if first == "--load" {
+            luna_window::load(out, secs, args.map(plain).collect());
+        } else {
+            luna_window::bench(out, secs);
+        }
         return;
     }
     fn usage() -> ! {

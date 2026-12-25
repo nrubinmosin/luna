@@ -188,16 +188,16 @@ pub(crate) fn settings_applied(
     hooks: bool,
     library: &crate::library::SessionSkills,
     core: &str,
-    notes: Option<&str>,
+    notes: &[String],
 ) -> Vec<Applied> {
     let mut applied = Vec::new();
     if hooks {
         let env = crate::codex::hooks::HOOK_URL_ENV;
         applied.push(Item::ActivityHooks.with(format!("hooks in --settings {path}; their URL in {env}, not shown")));
     }
-    applied.push(Item::CoreReadDeny.with(format!("permissions.deny {} in --settings {path}", claude_read_deny(core, cfg!(windows)))));
-    if let Some(notes) = notes {
-        applied.push(Item::NotesDir.with(format!("permissions.allow {} in --settings {path}", read_rule(notes, cfg!(windows)))));
+    applied.push(Item::CoreReadDeny.with(format!("permissions.deny {} in --settings {path}", claude_read_deny(core).join(", "))));
+    if !notes.is_empty() {
+        applied.push(Item::NotesDir.with(format!("permissions.allow {} in --settings {path}", notes.join(", "))));
     }
     if !library.hidden.is_empty() {
         applied.push(Item::LibraryHidden.with(format!("skillOverrides off: {}", library.hidden.join(", "))));
@@ -429,42 +429,6 @@ pub(crate) fn status_hook(curl: &str) -> serde_json::Value {
     serde_json::json!({ "type": "command", "command": hook_command(curl), "timeout": 5, "onFailure": "continue" })
 }
 
-pub(crate) fn add_docker_guard(
-    settings: &mut serde_json::Map<String, serde_json::Value>,
-    command: &str,
-    mode: crate::environments::guard::Mode,
-) {
-    let hooks = settings.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    let groups =
-        hooks.as_object_mut().expect("Luna settings hooks are an object").entry("PreToolUse").or_insert_with(|| serde_json::json!([]));
-    groups.as_array_mut().expect("Luna hook groups are an array").push(serde_json::json!({
-        "matcher": mode.matcher(),
-        "hooks": [{ "type": "command", "command": command, "timeout": crate::environments::guard::TIMEOUT }],
-    }));
-}
-
-#[test]
-fn docker_guard_composes_with_the_claude_question_hook_and_also_runs_alone() {
-    use crate::environments::guard::Mode;
-    let skills = crate::library::SessionSkills::default();
-    for (mode, curl) in [(Mode::ClaudeChat, Some("/usr/bin/curl")), (Mode::ClaudeHelper, None)] {
-        let mut settings = claude_settings(curl, &skills, "/guest/luna/core", None);
-        add_docker_guard(&mut settings, "/guest/luna docker-guard", mode);
-        let hooks = settings["hooks"].as_object().unwrap();
-        let pre = hooks["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), if curl.is_some() { 2 } else { 1 });
-        if curl.is_some() {
-            assert_eq!(pre[0]["matcher"], "AskUserQuestion");
-        } else {
-            assert_eq!(hooks.len(), 1);
-        }
-        let guard = pre.last().unwrap();
-        assert_eq!(guard["matcher"], "Bash|PowerShell");
-        assert_eq!(guard["hooks"][0]["command"], "/guest/luna docker-guard");
-        assert!(guard["hooks"][0].get("onFailure").is_none());
-    }
-}
-
 /// `claude_settings_file`'s settings: the session's hooks, run by `curl`, the
 /// skills and instructions it does not get (the account's, and the other
 /// memory `memory_excludes` names), `FULLSCREEN` for a session
@@ -480,7 +444,7 @@ pub(crate) fn claude_settings(
     helper: Option<HelperSettings>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut settings = serde_json::Map::new();
-    settings.insert("permissions".into(), serde_json::json!({ "deny": [claude_read_deny(core, cfg!(windows))] }));
+    settings.insert("permissions".into(), serde_json::json!({ "deny": claude_read_deny(core) }));
     if helper.is_none() {
         settings.insert("tui".into(), FULLSCREEN.into());
     }
@@ -540,33 +504,68 @@ pub(crate) const FULLSCREEN: &str = "fullscreen";
 /// after launches that did not finish.
 pub(crate) const NO_FLICKER_ENV: &str = "CLAUDE_CODE_NO_FLICKER";
 
-/// Claude Code's deny rule for reading `dir` and everything in it
-/// (`read_rule`), `windows` saying whether it runs there.
-pub(crate) fn claude_read_deny(dir: &str, windows: bool) -> String {
-    read_rule(dir, windows)
+/// Claude Code's deny rules for reading `dir` and everything in it (`read_rules`).
+pub(crate) fn claude_read_deny(dir: &str) -> Vec<String> {
+    read_rules(dir, "**")
 }
 
-/// A chat's notes folder (agents/delivery.rs `notes_dir`), readable without a
-/// prompt: a long message from another session comes as a file there
-/// (`spill`), and so does a helper's answer named in a notice. A rule in
+/// The rules that let session `id` read what Luna writes for it without a
+/// prompt: a long message from another session comes as a file (agents/delivery.rs
+/// `spill`), and so does a helper's answer named in a notice. Its own folder
+/// (`notes_of`), no other session's. A conversation it takes up again may name
+/// files from before there were such folders, straight in `notes_dir`: one that
+/// `began` (ms) before the last of those left was written is let read them too, by
+/// a pattern no folder there matches, whose names are `paths::id_file_name`'s (a
+/// rule that matches a folder opens all in it, 2.1.358). `began` is asked for only
+/// while there are any.
+pub(crate) fn notes_rules(id: &str, began: impl FnOnce() -> Option<u64>) -> Vec<String> {
+    let notes = crate::agents::notes_dir();
+    let mut rules = read_rules(&crate::agents::notes_of(id).to_string_lossy(), "**");
+    if crate::agents::old_notes_ms(&notes).is_some_and(|last| began().is_some_and(|at| at <= last)) {
+        rules.extend(read_rules(&notes.to_string_lossy(), "*.md"));
+    }
+    rules
+}
+
+/// The `Read` rules for `what` in `dir` on this machine (`read_rule`). Two where
+/// `dir` is reached by a link: an allow rule holds only for a file that some rule
+/// matches as it is asked for and some rule as it resolves, a deny rule for either
+/// (2.1.358).
+fn read_rules(dir: &str, what: &str) -> Vec<String> {
+    let mut rules = vec![read_rule(dir, what, cfg!(windows))];
+    if Path::new(dir).is_absolute() {
+        let resolved = read_rule(&crate::pty::resolved_path(dir), what, cfg!(windows));
+        let same = if cfg!(windows) { resolved.eq_ignore_ascii_case(&rules[0]) } else { resolved == rules[0] };
+        rules.extend((!same).then_some(resolved));
+    }
+    rules
+}
+
+/// `rules` (`notes_rules`) allowed in a session's `settings`. Rules in
 /// `--settings` rather than an `--add-dir`, which since 2.1.326 makes an
 /// interactive session ask at every start whether to trust the folder.
 /// Read alone: nothing there is loaded as skills, commands or memory, and
 /// the session's other tools ask as they would anywhere else.
-pub(crate) fn notes_allow(settings: &mut serde_json::Map<String, serde_json::Value>, notes: &str) {
-    let rule = serde_json::Value::from(read_rule(notes, cfg!(windows)));
+pub(crate) fn notes_allow(settings: &mut serde_json::Map<String, serde_json::Value>, rules: &[String]) {
+    let rules = rules.iter().map(|rule| serde_json::Value::from(rule.as_str()));
     let permissions = settings.entry("permissions").or_insert_with(|| serde_json::json!({}));
     match permissions.get_mut("allow").and_then(|a| a.as_array_mut()) {
-        Some(allow) => allow.push(rule),
-        None => permissions["allow"] = serde_json::json!([rule]),
+        Some(allow) => allow.extend(rules),
+        None => permissions["allow"] = rules.collect(),
     }
 }
 
-/// A `Read` rule for `dir` and everything in it: `//` and the path from the
+/// A `Read` rule for `what` in `dir`, `**` for all of it, `windows` saying whether
+/// Claude Code runs there: `//` and the path from the
 /// root, a Windows drive as a folder of its letter (`E:\x` is `//e/x`), as
 /// Claude Code spells a Windows path for its rules (2.1.318), which it
 /// matches without regard to case.
-pub(crate) fn read_rule(dir: &str, windows: bool) -> String {
+///
+/// Its rules are gitignore patterns, where a backslash takes the meaning from
+/// `*`, `[` and `]` in a name (2.1.358; the bracket classes of `glob_literal` do
+/// not). A `?` stays as it is, which also stands for any one character: escaped,
+/// it matches nothing. No rule matches a name with a backslash, off Windows.
+pub(crate) fn read_rule(dir: &str, what: &str, windows: bool) -> String {
     let path = if windows { dir.replace('\\', "/") } else { dir.to_string() };
     let path = path.trim_end_matches('/');
     let path = match path.as_bytes() {
@@ -575,7 +574,8 @@ pub(crate) fn read_rule(dir: &str, windows: bool) -> String {
         }
         _ => path.trim_start_matches('/').to_string(),
     };
-    format!("Read(//{path}/**)")
+    let path = path.replace('*', r"\*").replace('[', r"\[").replace(']', r"\]");
+    format!("Read(//{path}/{what})")
 }
 
 /// What `readOnly` takes away from Claude Code. Bash stays, and can still
@@ -608,27 +608,73 @@ mod tests {
     fn a_chats_notes_are_allowed_by_a_read_rule_beside_the_core_deny() {
         let none = crate::library::SessionSkills::default();
         let mut settings = claude_settings(None, &none, "/d/core", None);
-        notes_allow(&mut settings, "/d/agents");
-        let deny = claude_read_deny("/d/core", cfg!(windows));
-        let allow = read_rule("/d/agents", cfg!(windows));
-        assert_eq!(settings["permissions"], serde_json::json!({ "deny": [deny], "allow": [allow.clone()] }));
-        assert_eq!(read_rule(r"E:\Programs\Luna\agents", true), "Read(//e/Programs/Luna/agents/**)");
+        let allow = read_rule("/d/agents/s-1", "**", cfg!(windows));
+        notes_allow(&mut settings, std::slice::from_ref(&allow));
+        let deny = claude_read_deny("/d/core");
+        assert_eq!(settings["permissions"], serde_json::json!({ "deny": deny, "allow": [allow.clone()] }));
+        assert_eq!(read_rule(r"E:\Programs\Luna\agents", "**", true), "Read(//e/Programs/Luna/agents/**)");
         // An allow list already there keeps its rules.
         settings["permissions"]["allow"] = serde_json::json!(["Read(//x/**)"]);
-        notes_allow(&mut settings, "/d/agents");
+        notes_allow(&mut settings, std::slice::from_ref(&allow));
         assert_eq!(settings["permissions"]["allow"], serde_json::json!(["Read(//x/**)", allow]));
+    }
+
+    /// A session's notes are its own folder's, and for a conversation from
+    /// before there were such folders the files that lay straight above them, as
+    /// long as there are any.
+    #[test]
+    fn a_session_is_let_read_its_own_notes_and_what_is_left_of_the_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        for id in ["s-1", "s-2"] {
+            std::fs::create_dir(tmp.path().join(id)).unwrap();
+            std::fs::write(tmp.path().join(id).join("a.md"), "theirs").unwrap();
+        }
+        let rules = |began: Option<u64>| crate::agents::with_notes_at(tmp.path(), || notes_rules("s-1", || began));
+        let own = read_rules(&tmp.path().join("s-1").to_string_lossy(), "**");
+        assert_eq!(rules(Some(0)), own, "nothing old there, a folder's files are none");
+        std::fs::write(tmp.path().join("helper-0a1b.md"), "an old answer").unwrap();
+        let last = crate::agents::old_notes_ms(tmp.path()).unwrap();
+        assert_eq!(rules(None), own, "a new conversation names none of them");
+        assert_eq!(rules(Some(last + 1)), own, "nor one begun since the last was written");
+        let old = read_rules(&tmp.path().to_string_lossy(), "*.md");
+        assert!(old.iter().all(|rule| rule.ends_with("/*.md)")), "{old:?}");
+        assert_eq!(rules(Some(last)), [own.clone(), old].concat());
+        // `*.md` matches a folder too, and all in it: no session's is named so.
+        for id in ["s.md", "S.MD", "a/b.md", ""] {
+            assert!(!crate::paths::id_file_name(id).to_lowercase().ends_with(".md"), "{id}");
+        }
+        std::fs::remove_file(tmp.path().join("helper-0a1b.md")).unwrap();
+        assert_eq!(rules(Some(0)), own, "gone with the last of them");
+    }
+
+    /// As 2.1.358 was seen to match them: see docs/cli-compatibility.md.
+    #[test]
+    fn a_rule_matches_a_folder_behind_a_link_and_one_with_a_patterns_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (real, link) = (tmp.path().join("real"), tmp.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        crate::checkout::link_dir(&link, &real);
+        let told = |dir: &Path| crate::pty::resolved_path(&dir.to_string_lossy());
+        // Its folder is made with the first file for it: the rule comes before.
+        let rules = read_rules(&link.join("agents").to_string_lossy(), "**");
+        let spelled = |dir: &str| read_rule(dir, "**", cfg!(windows));
+        assert_eq!(rules, [spelled(&link.join("agents").to_string_lossy()), spelled(&told(&real.join("agents")))]);
+        assert_eq!(read_rules(&told(&real), "**"), [spelled(&told(&real))], "one where they are the same");
+
+        assert_eq!(read_rule(r"E:\Data [x]\agents", "**", true), r"Read(//e/Data \[x\]/agents/**)");
+        assert_eq!(read_rule("/srv/a*b?c]/agents", "*.md", false), r"Read(//srv/a\*b?c\]/agents/*.md)");
     }
 
     #[test]
     fn every_settings_file_denies_the_core_folder_to_the_file_tools() {
-        assert_eq!(claude_read_deny(r"E:\Programs\Luna\core", true), "Read(//e/Programs/Luna/core/**)");
-        assert_eq!(claude_read_deny("C:/Users/a.b/Lu na/core/", true), "Read(//c/Users/a.b/Lu na/core/**)");
-        assert_eq!(claude_read_deny("/home/u/.local/share/luna/core", false), "Read(//home/u/.local/share/luna/core/**)");
-        assert_eq!(claude_read_deny(r"/home/u/a\b/core", false), r"Read(//home/u/a\b/core/**)", "a backslash is part of a name there");
+        assert_eq!(read_rule(r"E:\Programs\Luna\core", "**", true), "Read(//e/Programs/Luna/core/**)");
+        assert_eq!(read_rule("C:/Users/a.b/Lu na/core/", "**", true), "Read(//c/Users/a.b/Lu na/core/**)");
+        assert_eq!(read_rule("/home/u/.local/share/luna/core", "**", false), "Read(//home/u/.local/share/luna/core/**)");
+        assert_eq!(read_rule(r"/home/u/a\b/core", "**", false), r"Read(//home/u/a\b/core/**)", "a backslash is part of a name there");
         let none = crate::library::SessionSkills::default();
         for hook in [None, Some("/usr/bin/curl")] {
             let settings = claude_settings(hook, &none, "/d/core", None);
-            let want = claude_read_deny("/d/core", cfg!(windows));
+            let want = claude_read_deny("/d/core").remove(0);
             assert_eq!(settings["permissions"], serde_json::json!({ "deny": [want] }), "{hook:?}");
         }
     }
@@ -663,7 +709,7 @@ mod tests {
         for part in [format!("{runs} -q "), "--noproxy \"*\"".into(), "--expand-url \"{{LUNA_HOOK_URL}}\"".into()] {
             assert!(command.contains(part.as_str()), "{command}");
         }
-        let held = settings_applied("/s.json", true, &none, "/d/core", None);
+        let held = settings_applied("/s.json", true, &none, "/d/core", &[]);
         assert_eq!(held[0].value, "hooks in --settings /s.json; their URL in LUNA_HOOK_URL, not shown");
     }
 

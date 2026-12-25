@@ -104,14 +104,14 @@ pub fn run() {
     }
     // The exit watcher, the keeper and the core are this same exe; none may
     // become a second Luna window.
-    if environments::guard::from_args()
-        || relay::from_args()
+    if relay::from_args()
         || lifecycle::watch_from_args()
         || procs::keeper_from_args()
         || coreproc::from_args()
         || coreproc::fingerprint_from_args()
         || coreproc::stop_from_args()
         || desktop::gsync::undo_from_args()
+        || library::hooks_left_from_args()
     {
         return;
     }
@@ -135,6 +135,8 @@ pub fn run() {
             return;
         }
     };
+    #[cfg(windows)]
+    paths::note_local_data_use();
     // Nothing of the window's was started when it cannot open (no usable GPU
     // device, shaders that do not compile): the log says why, the person is
     // told where to read it, and the core, if one runs, runs on with its

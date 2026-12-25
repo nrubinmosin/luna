@@ -84,12 +84,13 @@ fn controls(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
     let choices = line("Choices")
         .child(check("k-c1", p, "Play a sound", true, true, none()))
         .child(check("k-c2", p, "Ask first", false, true, none()))
+        .child(check_part("k-c4", p, "Kept out", Tick::Part, true, none()))
         .child(radio("k-r1", p, "Light", true, true, none()))
         .child(radio("k-r2", p, "Dark", false, true, none()))
         .child(check("k-c3", p, "Off", true, false, none()))
         .child(switch("k-t1", p, true, true, none()))
         .child(switch("k-t2", p, false, true, none()))
-        .child(stepper("k-step", p, "12", Some(none()), Some(none())));
+        .child(stepper("k-step", p, "12", Some(none()), Some(none()), false));
     let text = input("k-input", "new-skill-name", window, cx);
     let fields = line("Fields")
         .child(segments("k-seg", p, true))
@@ -164,6 +165,7 @@ fn states(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
             .items_center()
             .child(check(&format!("{id}-c1"), p, "", false, on, none()))
             .child(check(&format!("{id}-c2"), p, "", true, on, none()))
+            .child(check_part(&format!("{id}-c3"), p, "", Tick::Part, on, none()))
             .child(radio(&format!("{id}-r1"), p, "", false, on, none()))
             .child(radio(&format!("{id}-r2"), p, "", true, on, none()))
     };
@@ -202,7 +204,7 @@ fn states(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
             }),
         ),
         ("Segments", Box::new(|id, on| segments(id, p, on))),
-        ("Stepper", Box::new(|id, on| stepper(id, p, "12", on.then(none), on.then(none)).into_any_element())),
+        ("Stepper", Box::new(|id, on| stepper(id, p, "12", on.then(none), on.then(none), false).into_any_element())),
         ("Field", Box::new(|id, on| div().w(u(130.)).child(field(p, &inputs[of(id)], on)).into_any_element())),
         ("Drop-down", Box::new(|id, on| dropdown(id, p, "main", on))),
         ("Row", Box::new(|id, _| div().w(u(130.)).child(list::label_row(p, false, "codex").id(id_of(id))).into_any_element())),
@@ -298,8 +300,7 @@ fn surfaces(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
             "Starting helpers and the rest.",
             switch("k-s2-t", p, true, true, none()),
         ))
-        .child(posed(Pose::Hover, || next_setting_row("k-s3", p, false, "Under the pointer", "Its description steps clearer.", div())))
-        .child(row(p, "A row", Some("Its text is the plain dim one.".into()), Button::new("k-s4", "Check").render(p)));
+        .child(posed(Pose::Hover, || next_setting_row("k-s3", p, false, "Under the pointer", "Its description steps clearer.", div())));
     let tooltip = tip::tip(p, vec!["A tooltip".into(), "a line per entry".into()])(window, cx);
     let body = div()
         .flex()

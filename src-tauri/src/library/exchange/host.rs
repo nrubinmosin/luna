@@ -2,6 +2,7 @@
 //! the dialog, but neither a request nor a delivery can accept anything.
 use super::super::places_now;
 use super::*;
+use luna_window::line_diff::{changes, STEPS};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 const JOURNAL: &str = "incoming.json";
@@ -71,10 +72,16 @@ impl Row {
         }
     }
 
+    /// What the edit would run or allow without asking that This PC's copy
+    /// does not already.
+    fn brings(&self, current: &Manifest, theirs: Option<&Content>) -> Result<Added> {
+        brings(current.items.get(self.op.original()), theirs)
+    }
+
     fn item_label(&self, loaded: bool) -> String {
         let mut label = match &self.op.from {
-            Some(from) => format!("{} → {}", escaped(from), escaped(&self.op.key)),
-            None => escaped(&self.op.key),
+            Some(from) => format!("{} → {}", shown_name(from), shown_name(&self.op.key)),
+            None => shown_name(&self.op.key),
         };
         if !loaded && label.len() > 512 {
             label.truncate(label.floor_char_boundary(512));
@@ -476,6 +483,9 @@ impl Queue {
                 let key = &row.op.key;
                 let blob = vault.blob(&row.op.submitted)?;
                 row.op.validate(blob.as_ref())?;
+                if let Some(why) = row.brings(&current, blob.as_ref())?.refused() {
+                    return Err(why.into());
+                }
                 let mut expected = current.items.clone();
                 if current.excluded(key) || current.excluded(row.op.original()) {
                     return Err(CHANGED.into());
@@ -496,7 +506,7 @@ impl Queue {
                     Some(root) => root,
                     None => {
                         // Create the first Library only on the accepted write.
-                        std::fs::create_dir(&dirs.root)?;
+                        dirs.make_root()?;
                         dirs.open_root()?
                     }
                 };
@@ -577,7 +587,13 @@ impl Queue {
             } else {
                 let theirs = vault.blob(&row.op.submitted)?;
                 row.op.validate(theirs.as_ref())?;
-                let review = diff(row.op.original(), ours, theirs.as_ref(), row.op.from.is_some())?;
+                let brings = row.brings(current, theirs.as_ref())?;
+                match brings.refused() {
+                    Some(why) if shown.get("refused").is_none() => shown["refused"] = json!(why),
+                    None if window && !brings.is_empty() => shown["runs"] = json!(brings.told()),
+                    _ => {}
+                }
+                let review = diff(row.op.original(), ours, theirs.as_ref(), row.op.from.is_some(), &brings)?;
                 review.show(&mut shown, page.map_or(0, |p| p.2), window)?;
             }
             rows.push(shown);
@@ -598,13 +614,15 @@ impl Queue {
                     continue;
                 }
                 let mut details = Review::default();
-                details.text.push_str(if layout.inventory.replacement {
-                    "Confirm this replacement Library in the environment.\n"
-                } else {
-                    "Remove the following copies from the environment.\n"
+                let items = &layout.inventory.items;
+                details.text.push_str(&match (layout.inventory.replacement, items.len()) {
+                    (true, _) => "Confirm this replacement Library in the environment.\n".to_owned(),
+                    (false, 0) => "What is there cannot be read, so its copies stay. Nothing else is copied until you confirm.\n".into(),
+                    (false, 1) => "Remove this copy from the environment.\n".into(),
+                    (false, n) => format!("Remove these {n} copies from the environment.\n"),
                 });
-                for item in &layout.inventory.items {
-                    details.text.push_str(&format!("• {}\n", escaped(item)));
+                for item in items {
+                    details.text.push_str(&format!("• {}\n", shown_name(item)));
                 }
                 details.show(&mut shown, page.map_or(0, |p| p.2), true)?;
                 rows.push(shown);
@@ -668,7 +686,7 @@ fn blob_bytes(content: Option<&Content>) -> Result<usize> {
     content.map_or(Ok(0), |value| Ok(serde_json::to_vec(value)?.len()))
 }
 
-pub(super) fn escaped(text: &str) -> String {
+pub(in crate::library) fn escaped(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for c in text.chars() {
@@ -688,12 +706,47 @@ pub(super) fn escaped(text: &str) -> String {
     out
 }
 
+/// A name or a path as Review shows it: `escaped`, its longer gaps counted. In
+/// a line of Luna's they could push the rest to where another line begins.
+pub(super) fn shown_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(at) = rest.find(' ') {
+        let gap = rest.len() - at - rest[at..].trim_start_matches(' ').len();
+        out.push_str(&escaped(&rest[..at]));
+        let outer = out.is_empty() || at + gap == rest.len();
+        match gap {
+            1 if !outer => out.push(' '),
+            1 => out.push_str("[1 space]"),
+            _ => out.push_str(&format!("[{gap} spaces]")),
+        }
+        rest = &rest[at + gap..];
+    }
+    out + &escaped(rest)
+}
+
+/// A name or a path for a session: as it is while every character of it
+/// shows, as nearly all are, so that it still opens the file; else `escaped`.
+/// One that spells an escape itself is escaped too, or it would read as
+/// another name's.
+pub(crate) fn legible(text: &str) -> String {
+    let safe = escaped(text);
+    if safe == text.replace('\\', "\\\\") && !text.contains("\\u{") {
+        text.into()
+    } else {
+        safe
+    }
+}
+
 #[derive(Default)]
 struct Review {
     text: String,
     binary: Vec<(usize, String)>,
 }
 const PAGE_BYTES: usize = 4096;
+/// What a line of a file's text stands behind: gone, come, the same.
+const MARKS: [&str; 3] = ["- ", "+ ", "  "];
+const GOES_ON: &str = "The last line of the page before goes on: ";
 impl Review {
     fn show(&self, shown: &mut Value, page: usize, window: bool) -> Result<()> {
         if !window {
@@ -702,15 +755,38 @@ impl Review {
             shown["truncated"] = json!(end < self.text.len());
             return Ok(());
         }
-        let count = self.text.len().div_ceil(PAGE_BYTES).max(1);
+        // A line break goes with the line it ends: a page that began with one
+        // would show an empty line of the file's.
+        let cut = |page: usize| {
+            let at = self.text.floor_char_boundary(self.text.len().min(page * PAGE_BYTES));
+            let ends = self.text[at..].starts_with('\n') && !self.text[..at].ends_with('\n');
+            if ends {
+                at + 1
+            } else {
+                at
+            }
+        };
+        let mut count = self.text.len().div_ceil(PAGE_BYTES).max(1);
+        if count > 1 && cut(count - 1) == self.text.len() {
+            count -= 1;
+        }
         if page >= count {
             return Err(CHANGED.into());
         }
-        let start = self.text.floor_char_boundary(page * PAGE_BYTES);
-        let end = self.text.floor_char_boundary(self.text.len().min((page + 1) * PAGE_BYTES));
+        let (start, end) = (cut(page), cut(page + 1));
         shown["diff"] = json!(&self.text[start..end]);
         shown["page"] = json!(page);
         shown["pages"] = json!(count);
+        // A page that opens within a line of a file says of which side it
+        // is, or the rest of that line would read as one of Luna's. Within one
+        // of Luna's, which only a long name makes so long, it says that.
+        let line = &self.text[self.text[..start].rfind('\n').map_or(0, |at| at + 1)..];
+        if start > 0 && !self.text[..start].ends_with('\n') {
+            match MARKS.into_iter().find(|mark| line.starts_with(mark)) {
+                Some(mark) => shown["within"] = json!(mark),
+                None => shown["diff"] = json!(format!("{GOES_ON}{}", &self.text[start..end])),
+            }
+        }
         shown["binary"] = json!(self.binary.iter().filter(|(at, _)| *at >= start && *at < end).map(|p| &p.1).collect::<Vec<_>>());
         Ok(())
     }
@@ -732,18 +808,67 @@ pub(super) fn decode(raw: &[u8]) -> Option<String> {
     std::str::from_utf8(raw).ok().map(str::to_owned)
 }
 
-fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool) -> Result<Review> {
+/// Lines the same on both sides that are shown around a change.
+const AROUND: usize = 3;
+
+/// What goes and what comes of a file's text, each change by itself. Each of
+/// its lines stands behind one of `MARKS`, and each of Luna's own does not: no
+/// text can pass for Luna's. Of the lines the same on both sides only the
+/// nearest to a change are shown, and the others counted where they stand, so
+/// that what is shown and the text before it give the text after. `whole` shows
+/// them all.
+fn changed_lines(body: &mut String, old: &str, new: &str, steps: &mut usize, whole: bool) {
+    let (old, new): (Vec<_>, Vec<_>) = (old.split_inclusive('\n').collect(), new.split_inclusive('\n').collect());
+    // Twice of it is asked for between two changes.
+    let around = if whole { usize::MAX / 2 } else { AROUND };
+    let (mut at, mut after) = (0, if whole { around } else { 0 });
+    for change in changes(&old, &new, steps) {
+        same_lines(body, &old[at..change.old.start], after, around);
+        (at, after) = (change.old.end, around);
+        show_lines(body, "- ", &old[change.old]);
+        show_lines(body, "+ ", &new[change.new]);
+    }
+    same_lines(body, &old[at..], after, 0);
+}
+
+/// Lines the same on both sides: the `first` and the `last` of them, and how
+/// many lie between.
+fn same_lines(body: &mut String, lines: &[&str], first: usize, last: usize) {
+    use std::fmt::Write as _;
+    let Some(between) = lines.len().checked_sub(first + last).filter(|n| *n > 0) else { return show_lines(body, "  ", lines) };
+    show_lines(body, "  ", &lines[..first]);
+    let _ = writeln!(body, "… {between} {} the same on both sides", if between == 1 { "line" } else { "lines" });
+    show_lines(body, "  ", &lines[lines.len() - last..]);
+}
+
+fn show_lines(body: &mut String, mark: &str, lines: &[&str]) {
+    use std::fmt::Write as _;
+    for line in lines {
+        let _ = writeln!(body, "{mark}{}", escaped(line.strip_suffix('\n').unwrap_or(line)));
+        if !line.ends_with('\n') {
+            body.push_str("… no line break at the end of this line\n");
+        }
+    }
+}
+
+/// What an edit does: first every file it changes, adds, deletes or moves,
+/// then the text of each. A file that has none to show, or not in UTF-8,
+/// where two that differ can read the same, has its size and digest instead,
+/// or beside it. Of what the edit brings (`brings`) all is there to read: a
+/// line the edit left as it was can be part of what now runs.
+fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool, brings: &Added) -> Result<Review> {
     use std::fmt::Write as _;
     let empty = Content::default();
     let (a, b) = (a.unwrap_or(&empty), b.unwrap_or(&empty));
     let mut review = Review::default();
     let mut body = String::new();
+    let mut steps = STEPS;
     for file in a.0.keys().chain(b.0.keys()).collect::<BTreeSet<_>>() {
         let (old, new) = (a.0.get(file), b.0.get(file));
         if old == new && !moved {
             continue;
         }
-        let path = escaped(if file.is_empty() { key } else { file });
+        let path = shown_name(if file.is_empty() { key } else { file });
         let status = if old == new {
             "Moved"
         } else if old.is_none() {
@@ -754,23 +879,25 @@ fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool) -> Res
             "Changed"
         };
         let _ = writeln!(review.text, "{status} {path}");
-        let mut binary = false;
-        for (symbol, content) in [("-", old), ("+", new)] {
-            let Some(content) = content else { continue };
-            let raw = STANDARD.decode(content)?;
-            let _ = writeln!(review.text, "{symbol} {} bytes · SHA-256 {}", raw.len(), system::sha256_hex(&raw));
-            let Some(text) = decode(&raw) else {
-                binary = true;
-                continue;
-            };
-            let _ = writeln!(body, "\n{symbol} {path}");
-            for line in text.split_inclusive('\n') {
-                let _ = writeln!(body, "{symbol} {}{}", escaped(line.trim_end_matches('\n')), if line.ends_with('\n') { "" } else { " ⏎" });
+        let raw = [old, new].map(|content| content.map(|c| STANDARD.decode(c)).transpose());
+        let [old_raw, new_raw] = raw;
+        let sides = [("This PC", old_raw?), ("The edit", new_raw?)];
+        if sides.iter().any(|(_, raw)| raw.as_ref().is_some_and(|raw| std::str::from_utf8(raw).is_err() || raw.contains(&0))) {
+            for (side, raw) in &sides {
+                if let Some(raw) = raw {
+                    let _ = writeln!(review.text, "{side}: {} bytes · SHA-256 {}", raw.len(), system::sha256_hex(raw));
+                }
             }
         }
-        if binary {
-            review.binary.push((review.text.len(), path));
+        let texts = sides.map(|(_, raw)| raw.map(|raw| decode(&raw)));
+        if texts.iter().any(|text| matches!(text, Some(None))) {
+            review.binary.push((review.text.len(), path.clone()));
             review.text.push_str("Binary file\n");
+        }
+        let [old_text, new_text] = texts.map(Option::flatten);
+        if old != new && (old_text.is_some() || new_text.is_some()) {
+            let _ = writeln!(body, "\nIn {path}");
+            changed_lines(&mut body, &old_text.unwrap_or_default(), &new_text.unwrap_or_default(), &mut steps, brings.says_less_than(file));
         }
     }
     review.text += &body;
@@ -863,6 +990,13 @@ fn list(dirs: &Dirs, window: bool, page: Option<(&str, &str, usize)>) -> Result<
 pub(super) fn pending_keys(dirs: &Dirs) -> Result<BTreeSet<String>> {
     let Some(vault) = Vault::existing(dirs)? else { return Ok(BTreeSet::new()) };
     Ok(Queue::load(&vault)?.pending.into_values().flat_map(|row| row.op.from.into_iter().chain([row.op.key])).collect())
+}
+
+/// `Vault::expire` for This PC's archives. Under the Library lock.
+pub(super) fn expire(vault: &Vault, now: std::time::SystemTime) -> Result<Vec<String>> {
+    let queue = Queue::load(vault)?;
+    let waiting = queue.pending.values().flat_map(|row| [row.op.base.as_str(), row.op.submitted.as_str()]).collect();
+    vault.expire(&waiting, now)
 }
 
 pub(super) fn propose(change: tools::Change, proposal: Proposal) -> Result<Option<String>> {

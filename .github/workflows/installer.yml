@@ -1,0 +1,58 @@
+# The Windows setup and uninstaller run for real, beside other copies of Luna
+# and over the released version (scripts/installer-cases.ps1): what they install
+# goes by Luna's own names, so it takes a machine that is thrown away after.
+# Not on every push: when the installer, what builds it or the cases change,
+# or by hand.
+name: Installer
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src-tauri/windows/**'
+      - 'scripts/build-windows.ps1'
+      - 'scripts/installer-cases.ps1'
+      - 'docker/windows-build.Dockerfile'
+      - '.github/workflows/installer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/installer-cases.ps1 -Build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-cases
+          path: test-build/installer-cases/luna-cases-install.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  cases:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-cases
+          path: ${{ runner.temp }}/installer-cases
+      - run: ./scripts/installer-cases.ps1 -Run -Dir "$env:RUNNER_TEMP/installer-cases"

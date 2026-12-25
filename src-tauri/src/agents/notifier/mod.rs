@@ -7,7 +7,7 @@ pub(super) mod system;
 pub(super) mod usage;
 
 use crate::agents::ask::live;
-use crate::agents::delivery::{puts_draft_aside, still_starting, type_text, TypingInto};
+use crate::agents::delivery::{puts_draft_aside, still_starting, type_text, Reader, Typed, TypingInto};
 use crate::agents::lost::take_undelivered_ids;
 use crate::agents::notifier::lines::{
     count_notice, is_wake, last_notice, notice_turn, pair_stopped, render_notice, BACKGROUND_GRACE_MS, BREAKER_NOTICES, BREAKER_WINDOW_MS,
@@ -425,6 +425,13 @@ pub(super) fn tick_for_test(caller: &str) {
     );
 }
 
+/// A look past the time a caller has to come back.
+#[cfg(test)]
+pub(super) fn tick_late_for_test(caller: &str) {
+    let looks = (&mut HashMap::new(), &mut HashMap::new());
+    notify_once_since_start(crate::pty::manager(), looks.0, looks.1, CALLER_RETURN_MS, |id| id == caller, |_, _, _| {});
+}
+
 #[cfg(test)]
 pub(super) fn claim_refusal_for_test(caller: &str) -> TypingInto {
     let mut claim = None;
@@ -459,6 +466,12 @@ fn notify_once_since_start(
     caller_in_scope: impl Fn(&str) -> bool,
     mut deliver: impl FnMut(TypingInto, String, Notice),
 ) {
+    // Nothing starts while the settings were never read, so no notice goes in
+    // and no caller comes back: what the last core left owed, queued or half
+    // spawned waits as it is, neither settled nor given up.
+    if crate::settings::unread().is_some() {
+        return;
+    }
     observe_unread(pty, &caller_in_scope);
     let loss_recipients = crate::background::loss_recipients();
     reap_with_losses(pty, &loss_recipients);
@@ -673,7 +686,9 @@ fn notify_once_since_start(
                 (Vec::new(), Vec::new())
             };
             if !ids.is_empty() || !turns.is_empty() {
-                let file = (!texts.is_empty()).then(|| super::said::note_file(&id, &super::lost::undelivered_text(&texts))).flatten();
+                let file = (!texts.is_empty())
+                    .then(|| super::said::note_file(Reader(&caller), &id, &super::lost::undelivered_text(&texts)))
+                    .flatten();
                 // With no file, the notice itself carries the text: one that
                 // only points elsewhere could not be acknowledged, and would
                 // come again at every look.
@@ -1144,7 +1159,8 @@ fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
                 Err(e) => (Err(e), 0, false),
             }
         } else {
-            (type_text(pty, caller, text, jobs, before, baseline), baseline + 1, false)
+            let typed = type_text(pty, caller, text, jobs, before, baseline);
+            (typed.map(|went| went.map(|t| matches!(t, Typed::Queued | Typed::Started))), baseline + 1, false)
         }
     });
 }
@@ -2316,7 +2332,7 @@ mod tests {
         crate::background::idle_for_test(id, Provider::Claude, 1, false);
         crate::background::lose_for_test(id, caller, "queued text");
         let payload = super::super::lost::undelivered_text(&["queued text".into()]);
-        let path = super::super::said::note_file(id, &payload).unwrap();
+        let path = super::super::said::note_file(Reader(caller), id, &payload).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
 

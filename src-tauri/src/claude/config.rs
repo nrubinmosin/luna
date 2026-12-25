@@ -21,16 +21,6 @@ pub(crate) fn config_file(account_path: &str) -> Result<PathBuf, String> {
     Ok(Path::new(account_path).join(".claude.json"))
 }
 
-/// The config as far as it reads: empty where it is missing or will not
-/// parse. For reading alone; a write starts from `read_for_write`.
-pub(crate) fn read_config(path: &Path) -> Value {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| Value::Object(Map::new()))
-}
-
 /// Far above any `.claude.json` the CLI keeps (its history went to
 /// `history.jsonl`); a larger one is not written.
 const CONFIG_MAX: u64 = 32 << 20;
@@ -42,7 +32,7 @@ const CONFIG_MAX: u64 = 32 << 20;
 /// as a settings file is (`boundary::read_settings_file`): a plain file
 /// within `CONFIG_MAX`, so a FIFO there cannot hold a chat's start, and the
 /// locks with it.
-fn read_for_write(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+pub(super) fn read_for_write(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -320,6 +310,23 @@ mod tests {
         names
     }
 
+    /// The CLI keeps costs in this file: what Luna writes back is to the
+    /// last digit what it read.
+    #[test]
+    fn numbers_come_through_a_write_as_they_were() {
+        let d = account("numbers");
+        let file = d.join(".claude.json");
+        // Spread over the digits by a multiplicative hash; the shortest text
+        // of each reads back as itself.
+        let costs: Vec<Value> =
+            (1..=500u64).map(|n| Value::from(n.wrapping_mul(0x9E37_79B9_7F4A_7C15) as f64 / u64::MAX as f64 * 9.0 + 1.0)).collect();
+        let text = |on: bool| serde_json::to_string_pretty(&serde_json::json!({ "costs": costs, "copyOnSelect": on })).unwrap();
+        fs::write(&file, text(true)).unwrap();
+        apply(&d, CopyOnSelect::Off).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), text(false));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Off and On write the one key where it differs and leave every other
     /// key where it was; "as the account has it" writes nothing.
     #[test]
@@ -333,7 +340,7 @@ mod tests {
         assert_eq!(apply(&d, CopyOnSelect::Off).as_deref(), Some("off: written into .claude.json"));
         assert_eq!(fs::read_to_string(&file).unwrap(), "{\n  \"numStartups\": 3,\n  \"projects\": {},\n  \"copyOnSelect\": false\n}");
         assert_eq!(apply(&d, CopyOnSelect::On).as_deref(), Some("on: written into .claude.json"));
-        let cfg = read_config(&file);
+        let cfg = read_for_write(&file).unwrap().unwrap();
         assert_eq!((cfg["copyOnSelect"].as_bool(), cfg["numStartups"].as_u64()), (Some(true), Some(3)));
         assert_eq!(leftovers(&d), Vec::<String>::new());
         let _ = fs::remove_dir_all(&d);

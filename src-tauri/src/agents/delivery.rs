@@ -60,9 +60,8 @@ fn taken_in(
     }
 }
 
-/// If no turn has begun this long after Enter, Enter is pressed once more:
-/// on a composer still holding the text it submits; on an empty one it is a
-/// no-op in both CLIs.
+/// If no turn has begun this long after Enter, Enter is pressed once more, on a
+/// composer that still holds the text (`still_holds`).
 const ENTER_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The same for text typed into a running session: a turn should begin
@@ -167,11 +166,88 @@ pub(super) fn screen_of(pty: &crate::pty::PtyManager, id: &str) -> Option<String
 
 /// True once the session has begun a turn — or finished one — since
 /// `after_turn` turns had ended.
-fn has_started(id: &str, after_turn: u32) -> bool {
+fn has_started(pty: &crate::pty::PtyManager, id: &str, after_turn: u32) -> bool {
     use crate::activity::Turn;
-    // A permission prompt is inside a turn: one that comes up before the
-    // first sample has seen the session busy is still a start.
-    crate::activity::turn_state(id).map(|t| matches!(t.turn, Turn::Busy | Turn::Waiting) || t.turns_ended > after_turn).unwrap_or(false)
+    crate::activity::turn_state(id).is_some_and(|t| match t.turn {
+        Turn::Busy => turn_on(pty, id, Some(t.turn)) == Some(Turn::Busy),
+        // A permission prompt is inside a turn: one that comes up before the
+        // first sample has seen the session busy is still a start. One the
+        // CLI starts with is in none.
+        Turn::Waiting => turn_on(pty, id, Some(t.turn)) == Some(Turn::Waiting) && !crate::activity::held_at_start(id),
+        Turn::Idle => false,
+    } || t.turns_ended > after_turn)
+}
+
+/// The turn a chat is in, as text typed into it goes by: `turn` as recorded,
+/// but for a CLI not heard from yet. What it does is not known, which the record
+/// counts as at work, or it is still that of the CLI before it, or of a prompt
+/// answered since; at its composer it has begun none. Taken for a turn, an Enter
+/// it missed would never be looked into, and the text would stay in the
+/// composer, counted as delivered.
+fn turn_on(pty: &crate::pty::PtyManager, id: &str, turn: Option<crate::activity::Turn>) -> Option<crate::activity::Turn> {
+    use crate::activity::Turn;
+    use crate::pty::AtStart;
+    let none_yet = matches!(turn, Some(Turn::Busy | Turn::Waiting))
+        && pty.probe(id).is_some_and(|p| crate::activity::nothing_heard(id, p.spawned_at_ms))
+        && match pty.at_start(id) {
+            Some(AtStart::Prompt) => true,
+            Some(AtStart::Neither) => false,
+            Some(AtStart::Held) | None => turn == Some(Turn::Busy),
+        };
+    if none_yet {
+        Some(Turn::Idle)
+    } else {
+        turn
+    }
+}
+
+/// Whether a chat's CLI stands on a prompt it starts with (folder trust, a
+/// review of hooks, a broken settings file), where text would land in it and
+/// Enter would answer it for the person, or may be on its way to one. The
+/// screen as it is now, not as last read: one just come up holds the text at
+/// once, and one just answered lets it go once the composer is there. Until
+/// Claude Code is heard from only its composer does: it has several such
+/// prompts, one after another with nothing in between, and nothing else would
+/// hold the text (`can_type`). A Codex composer that cannot be read holds it
+/// anyway.
+pub(super) fn at_start_prompt(pty: &crate::pty::PtyManager, id: &str) -> bool {
+    use crate::pty::AtStart;
+    let Some(p) = pty.probe(id) else { return false };
+    let Some(held) = crate::activity::unheard(id, p.spawned_at_ms) else { return false };
+    match pty.at_start(id) {
+        Some(AtStart::Held) => true,
+        Some(AtStart::Prompt) => false,
+        Some(AtStart::Neither) | None => held || p.provider == Provider::Claude,
+    }
+}
+
+/// How long a composer has to stand before text goes into a CLI not heard
+/// from: Codex 0.180.0 painted its own for 20 to 70 ms on the way to its
+/// review of hooks.
+const COMPOSER_STANDS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `at_start_prompt`, looked at for as long as `COMPOSER_STANDS`. One look for a
+/// CLI heard from.
+fn start_prompt_comes(pty: &crate::pty::PtyManager, id: &str) -> bool {
+    let until = std::time::Instant::now() + COMPOSER_STANDS;
+    loop {
+        if at_start_prompt(pty, id) {
+            return true;
+        }
+        let heard = pty.probe(id).is_none_or(|p| crate::activity::unheard(id, p.spawned_at_ms).is_none());
+        if heard || std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Whether an Enter would answer a prompt the CLI starts with, for the person:
+/// only one that shows counts, as text just put in may keep the composer from
+/// being read.
+fn enter_would_answer(pty: &crate::pty::PtyManager, id: &str) -> bool {
+    pty.at_start(id) == Some(crate::pty::AtStart::Held)
+        && pty.probe(id).is_some_and(|p| crate::activity::unheard(id, p.spawned_at_ms).is_some())
 }
 
 /// True while the CLI has not drawn anything yet: alive, no turn begun or
@@ -197,7 +273,7 @@ pub(super) fn still_starting(pty: &crate::pty::PtyManager, id: &str) -> bool {
 pub(super) fn await_start(pty: &crate::pty::PtyManager, id: &str, text: &str, after_turn: u32, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if has_started(id, after_turn) {
+        if has_started(pty, id, after_turn) {
             return true;
         }
         if !pty.alive(id) || unknown_command(pty, id, text) || std::time::Instant::now() >= deadline {
@@ -212,34 +288,110 @@ pub(super) fn await_start(pty: &crate::pty::PtyManager, id: &str, text: &str, af
 const LONG_TEXT: usize = 8000;
 
 /// Where long messages are put for the sessions they are for, and the answers
-/// and notes Luna writes for its callers.
+/// and notes Luna writes for its callers: a folder to each of them (`notes_of`).
+/// Files straight in it are from a Luna that kept them all together (`old_notes_ms`).
 pub fn notes_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = NOTES_AT.take() {
+        NOTES_AT.set(Some(dir.clone()));
+        return dir;
+    }
     crate::paths::data_dir().join("agents")
 }
 
-/// `text` as it is to be typed or passed: itself, or past LONG_TEXT a line
-/// that points at a file holding it.
-pub(super) fn spill(text: &str) -> String {
+/// The folder of what Luna writes for `reader`, a session by its id, which alone
+/// is let read there without asking (claude/launch.rs `notes_rules`).
+pub fn notes_of(reader: &str) -> std::path::PathBuf {
+    notes_dir().join(crate::paths::id_file_name(reader))
+}
+
+/// `notes_of` a reader in `notes`, made where it is not there yet, `notes` too:
+/// each private from the moment it is there.
+pub(super) fn make_notes_of(notes: &std::path::Path, reader: Reader) -> std::io::Result<std::path::PathBuf> {
+    let dir = notes.join(crate::paths::id_file_name(reader.0));
+    crate::secret::own_dir(notes).and_then(|()| crate::secret::own_dir(&dir)).map(|()| dir)
+}
+
+/// The session a file is written for, by its id: a type of its own, so that it is
+/// not taken for the session the file is about.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a>(pub(crate) &'a str);
+
+impl Reader<'_> {
+    /// Of what no session is to hear of: the log names the file, for the
+    /// person. No session's id is empty.
+    pub(super) const NOBODY: Reader<'static> = Reader("");
+}
+
+/// When the last of the files straight in `notes` was written, from before each
+/// reader had a folder: the week's sweep (pty/probe.rs) takes the last of them.
+pub fn old_notes_ms(notes: &std::path::Path) -> Option<u64> {
+    let files = std::fs::read_dir(notes).into_iter().flatten().flatten();
+    let old = files.filter(|e| e.path().extension().is_some_and(|x| x == "md") && e.file_type().is_ok_and(|t| t.is_file()));
+    let written = old.filter_map(|e| e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+    written.map(|at| at.as_millis() as u64).max()
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOTES_AT: std::cell::Cell<Option<std::path::PathBuf>> = const { std::cell::Cell::new(None) };
+}
+
+/// `then` with `dir` for the notes folder, for this thread.
+#[cfg(test)]
+pub(crate) fn with_notes_at<T>(dir: &std::path::Path, then: impl FnOnce() -> T) -> T {
+    NOTES_AT.set(Some(dir.to_path_buf()));
+    let done = then();
+    NOTES_AT.set(None);
+    done
+}
+
+/// `then` with a notes folder nothing can be written in, for this thread:
+/// below a file, where no folder can be made.
+#[cfg(test)]
+pub(crate) fn with_no_notes<T>(then: impl FnOnce() -> T) -> T {
+    with_notes_at(&std::env::current_exe().unwrap().join("agents"), then)
+}
+
+/// What `spill`'s line opens on once it has said how long the message is, and
+/// what it ends on: `spilled` finds the file between them.
+const SPILLED: &str = "so Luna put it in a file: ";
+const READ_IT: &str = ". Read the whole file first and take it as this message.";
+
+/// What the files of `spill` are named for (`note_file`).
+const MESSAGE: &str = "message";
+
+/// `text` as it is to be typed or passed to `reader`: itself, or past LONG_TEXT
+/// a line that points at a file holding it.
+fn spill(reader: Reader, text: &str) -> String {
     let n = text.chars().count();
     if n <= LONG_TEXT {
         return text.to_string();
     }
-    let dir = notes_dir();
-    let path = dir.join(format!("{}.md", crate::background::mint_id()));
-    if std::fs::create_dir_all(&dir).and_then(|()| crate::secret::write_private(&path, text.as_bytes())).is_err() {
-        return text.to_string();
+    let Some(path) = super::said::note_file(reader, MESSAGE, text) else { return text.to_string() };
+    format!("This message is {n} characters long, {SPILLED}{}{READ_IT}", path.display())
+}
+
+/// The words of a message `id` was sent as a file (`spill`), for whoever reads
+/// what `id` was told: the file is in `id`'s own folder, where its reader may not
+/// look. Only one `spill` wrote for `id`, whatever path the text names. None for
+/// any other text, or once the file is gone.
+pub(super) fn spilled(id: &str, text: &str) -> Option<String> {
+    const MOST: u64 = 16 * 1024 * 1024;
+    let path = std::path::Path::new(text.split_once(SPILLED)?.1.trim_end().strip_suffix(READ_IT)?);
+    let name = path.file_name()?.to_str().filter(|name| name.starts_with(&format!("{MESSAGE}-")))?;
+    let own = notes_of(id).join(name);
+    if own != path {
+        return None;
     }
-    format!(
-        "This message is {n} characters long, so Luna put it in a file: {}. Read the whole file first and take it as this message.",
-        path.display()
-    )
+    String::from_utf8(crate::secret::read_private(&own, MOST).ok()??).ok()
 }
 
 /// `spill` of text the caller sends `id`, already `as_sent`: past LONG_TEXT the
 /// line pointing at the file is what the session reads first, and it says
 /// whose the message is as the text would have (`as_sent`).
 pub(super) fn spill_sent(caller: &str, id: &str, sent: &str) -> String {
-    let typed = spill(sent);
+    let typed = spill(Reader(id), sent);
     if typed == sent {
         return typed;
     }
@@ -264,8 +416,9 @@ pub struct Sent {
     /// The turn it was working on was stopped for this text (`interrupt`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
-    /// Not typed in yet: a person is typing there, or left a draft Luna
-    /// cannot put aside. Luna types it in once they send or clear it; the
+    /// Not typed in yet: a person is typing there, left a draft Luna cannot
+    /// put aside, or has a prompt its CLI starts with to answer. Luna types it
+    /// in once they send or clear the draft, or have answered; the
     /// answer comes as a notice, or to a `wait`, which waits for that too.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
@@ -279,9 +432,13 @@ pub struct Sent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behind_tool: Option<BehindTool>,
     /// A turn began on the text within SEND_TIMEOUT. False on a session that
-    /// was not working means the text did not become a prompt: `screen`
-    /// shows where it went.
+    /// was not working, `taken` says whether its CLI has the text all the same.
     pub started: bool,
+    /// No turn was seen to begin, but the text left the composer: the CLI has it,
+    /// and sent again it would come twice. Without this, `screen` shows where
+    /// the text went.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
     /// The `afterTurn` for the `wait` that collects the reply: turns over
     /// before the text went in, the one it is queued behind counted for a
     /// background helper whose queue holds the text until that turn ends.
@@ -316,8 +473,36 @@ fn behind_tool(id: &str, qid: &str) -> Option<BehindTool> {
     Some(BehindTool { tool, since_sec: ms / 1000, hint: BEHIND_TOOL_HINT })
 }
 
-/// Types text into a session and presses Enter after it; returns whether a
-/// turn began. `hold` has kept a person's keys back since before the last look at
+/// What became of text typed into a session, its Enter sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Typed {
+    /// A turn was on: the CLI queues it, and nothing here can tell when it is
+    /// taken up.
+    Queued,
+    /// A turn began on it.
+    Started,
+    /// No turn was seen to begin, but the CLI has it: its composer is empty
+    /// again, or the session has gone since, as on `/exit`.
+    Taken,
+    /// Nothing says that the CLI has it: it stands in the composer still, or
+    /// something else is on the screen.
+    Unsure,
+}
+
+/// Whether `shown`, what a composer holds, is `text` as typed into it:
+/// `as_typed`, what it held right before the first Enter; or the text, wherever
+/// its lines wrap; or, drawn only since that Enter, the one mark a CLI puts for a
+/// long paste.
+fn still_holds(shown: &str, as_typed: Option<&str>, text: &str) -> bool {
+    let solid = |s: &str| s.split_whitespace().collect::<String>();
+    let paste = shown.strip_prefix("[Pasted ").and_then(|rest| rest.strip_suffix(']')).is_some_and(|mark| !mark.contains(']'));
+    let late = as_typed.is_none_or(str::is_empty);
+    !shown.is_empty() && (as_typed == Some(shown) || solid(shown) == solid(text) || (paste && late))
+}
+
+/// Types text into a session and presses Enter after it; returns what became
+/// of it. Ok(None): a prompt the CLI starts with came up once the text was
+/// in, and no Enter went (`enter_would_answer`). `hold` has kept a person's keys back since before the last look at
 /// the session, and does until the Enter: one landing in between would go out with
 /// the text. They go on after it, into an empty composer.
 pub(super) fn type_in(
@@ -327,7 +512,7 @@ pub(super) fn type_in(
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
     hold: crate::pty::KeyHold,
-) -> Result<bool, String> {
+) -> Result<Option<Typed>, String> {
     // Every text Luna types goes through here or `stash_and_type`: none of it
     // as keys, whoever wrote it and whenever it was kept.
     plain_text(text)?;
@@ -337,6 +522,7 @@ pub(super) fn type_in(
     // a send is held, for once the gate opens again.
     crate::starts::open_or_refuse(id)?;
     let typing = crate::power::typing()?;
+    let turn_before = turn_on(pty, id, turn_before);
     let keys_at = pty.typed_at_ms(id);
     pty.paste_in(id, text, &typing)?;
     if pty.types_keys(id) {
@@ -350,32 +536,57 @@ pub(super) fn type_in(
     } else {
         std::thread::sleep(ENTER_GAP);
     }
+    if enter_would_answer(pty, id) {
+        crate::log::warn("agents", &format!("{}: a prompt its CLI starts with came up; no Enter after the text", label(id)));
+        return Ok(None);
+    }
+    let as_typed = pty.composer_text(id);
     pty.write_in(id, b"\r", &typing)?;
     drop(typing);
     drop(hold);
-    // Mid-turn the text is queued by the CLI and nothing here can tell when
-    // it is taken up; only an idle session is expected to start now.
-    if turn_before == Some(crate::activity::Turn::Busy) || await_start(pty, id, text, baseline, ENTER_RETRY) {
-        return Ok(true);
+    // Only an idle session is expected to start now.
+    if turn_before == Some(crate::activity::Turn::Busy) {
+        return Ok(Some(Typed::Queued));
     }
-    // An Enter the CLI missed gets another, unless a person has typed since, which
-    // it would send. Their next key waits while this looks.
-    let Some(again) = pty.hold_keys(id) else { return Ok(true) };
-    // Gated as the first was: a power-off or an update's stop under way sends
-    // no second Enter, and the text is as taken as it is for a session that
-    // has gone.
-    if !crate::starts::open(id) {
-        return Ok(true);
+    if await_start(pty, id, text, baseline, ENTER_RETRY) {
+        return Ok(Some(Typed::Started));
     }
-    let Ok(retry) = crate::power::typing() else { return Ok(true) };
-    if pty.typed_at_ms(id) == keys_at && pty.write_in(id, b"\r", &retry).is_err() {
-        // The text went in and the session is gone since — `/exit` does
-        // exactly that. It was taken; there is just no turn to wait for.
-        return Ok(true);
+    // An Enter the CLI missed gets another where the text still stands: not a
+    // dialog come up since, which it would answer, nor a draft, which it would
+    // send. A person's next key waits while this looks. The session gone since,
+    // as on `/exit`, took the text; there is just no turn to wait for.
+    let Some(again) = pty.hold_keys(id) else { return Ok(Some(Typed::Taken)) };
+    if enter_would_answer(pty, id) {
+        return Ok(Some(Typed::Unsure));
     }
-    drop(retry);
+    let holds = || pty.composer_text(id).is_some_and(|shown| still_holds(&shown, as_typed.as_deref(), text));
+    if pty.typed_at_ms(id) == keys_at && holds() {
+        // Gated as the first was: a power-off or an update's stop under way
+        // sends no second Enter.
+        let Some(retry) = Some(()).filter(|()| crate::starts::open(id)).and_then(|()| crate::power::typing().ok()) else {
+            return Ok(Some(Typed::Unsure));
+        };
+        if pty.write_in(id, b"\r", &retry).is_err() {
+            return Ok(Some(Typed::Taken));
+        }
+    }
     drop(again);
-    Ok(await_start(pty, id, text, baseline, SEND_TIMEOUT.saturating_sub(ENTER_RETRY)))
+    if await_start(pty, id, text, baseline, SEND_TIMEOUT.saturating_sub(ENTER_RETRY)) {
+        return Ok(Some(Typed::Started));
+    }
+    Ok(Some(no_turn_seen(pty, id, text, keys_at)))
+}
+
+/// What to say of text no turn was seen to begin on. An empty composer has let
+/// it go to the CLI, if no person's key emptied it and the CLI did not turn it
+/// down.
+fn no_turn_seen(pty: &crate::pty::PtyManager, id: &str, text: &str, keys_at: u64) -> Typed {
+    let gone = pty.composer_text(id).is_some_and(|shown| shown.is_empty()) && pty.typed_at_ms(id) == keys_at;
+    if !pty.alive(id) || (gone && !unknown_command(pty, id, text)) {
+        Typed::Taken
+    } else {
+        Typed::Unsure
+    }
 }
 
 /// What text sent to a session that is not the caller's opens with: whose words
@@ -427,7 +638,10 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
     // time, the text is held like any other (`hold`), and goes in when it can.
     let terminal = if background { None } else { TypingInto::wait_for(id, TYPING_WAIT) };
     let (state_before, ask) = state_of(id);
-    if let Some(a) = ask.as_ref().filter(|a| a.blocking && !interrupt) {
+    // The person's to answer, and in the way of any text until then: it is
+    // held, whether or not the prompt reads as an ask.
+    let at_start = !background && at_start_prompt(pty, id);
+    if let Some(a) = ask.as_ref().filter(|a| a.blocking && !interrupt && !at_start) {
         let way_out = if mine { ", or send with interrupt: true to dismiss it" } else { "; its own chat or the user may" };
         return Err(format!(
             "session {id} is on a {}: typed text would land in its dialog. Answer it with luna_session_answer{way_out}",
@@ -437,6 +651,8 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
     let before = crate::activity::turn_state(id);
     let mut baseline = before.map(|t| t.turns_ended).unwrap_or(0);
     if background {
+        // Queued, it would wait for the file with nobody told.
+        crate::starts::settings_known()?;
         // Taken before the text goes in: a turn it starts may be over, and
         // written, by the time the call returns.
         let cursor = send_cursor(id);
@@ -473,6 +689,9 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             baseline += 1;
         }
         if !owe_sent(caller, id, baseline, cursor, Some(handovers), &Asked { text, key, reply }, (queued, Some(qid.clone()), false)) {
+            if !reg().lock().unwrap_or_else(|e| e.into_inner()).known.contains_key(id) {
+                return Err(format!("{id} was deleted as this was sent: nothing will answer it"));
+            }
             return Err(format!(
                 "the person took {id} over as their own chat as this was sent: the text did not go in, and your next notice \
                  says where it is"
@@ -501,6 +720,7 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             waits_for_place,
             behind_tool,
             started: !queued,
+            taken: false,
             turns_ended: baseline,
             screen: None,
         });
@@ -520,7 +740,7 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
     let typing = pty.typed_ago_ms(id).is_some_and(|ms| ms < SEND_TYPING_MS);
     // Under the notifier's exclusion for the chat: a handover started since
     // the look above waits for this text, or the text is held.
-    let going = if typing || terminal.is_none() { None } else { crate::agents::notifier::going_into(id) };
+    let going = if typing || at_start || terminal.is_none() { None } else { crate::agents::notifier::going_into(id) };
     // The start gate closed (an update's stop, a power-off), nothing is typed
     // and the text is held, as for a draft, to go in once it opens.
     let typed = if going.is_none() || !crate::starts::open(id) {
@@ -544,6 +764,7 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             waits_for_place: false,
             behind_tool: None,
             started: false,
+            taken: false,
             turns_ended: baseline,
             screen: None,
         });
@@ -566,13 +787,13 @@ pub(super) fn put_in(
     command_reach_now(caller, id, text)?;
     let pty = crate::pty::manager();
     let turn_before = before.map(|t| t.turn);
-    let queued = turn_before == Some(crate::activity::Turn::Busy);
+    let asked = turn_on(pty, id, turn_before) == Some(crate::activity::Turn::Waiting);
     // Before the text goes in: `type_in` waits for the turn to start, and a
     // short one is over, and written, by then.
     let cursor = send_cursor(id);
-    let Some(started) = type_text(pty, id, text, &[], turn_before, baseline)? else { return Ok(None) };
-    let started = started && !queued;
-    if turn_before == Some(crate::activity::Turn::Waiting) {
+    let Some(typed) = type_text(pty, id, text, &[], turn_before, baseline)? else { return Ok(None) };
+    let (queued, started) = (typed == Typed::Queued, typed == Typed::Started);
+    if asked {
         reg().lock().unwrap_or_else(|e| e.into_inner()).answered.insert((caller.to_string(), id.to_string()), now_ms());
     }
     let screen = (!started && !queued).then(|| screen_of(pty, id)).flatten();
@@ -592,6 +813,7 @@ pub(super) fn put_in(
         waits_for_place: false,
         behind_tool: None,
         started,
+        taken: typed == Typed::Taken,
         turns_ended: baseline,
         screen,
     }))
@@ -599,7 +821,8 @@ pub(super) fn put_in(
 
 /// Types text in as a prompt (`type_in`) — around a person's draft where
 /// there is one and the CLI can put it aside (`stash_and_type`). Ok(None):
-/// a draft is in the way, and nothing was typed. A notice's job footers
+/// a draft or a prompt the CLI starts with (`at_start_prompt`) is in the way,
+/// and nothing was sent. A notice's job footers
 /// (`jobs`) are read again right before the paste (`with_fresh_jobs`), the
 /// draft put aside first.
 pub(super) fn type_text(
@@ -609,10 +832,13 @@ pub(super) fn type_text(
     jobs: &[crate::background::JobFooter],
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<Typed>, String> {
     let hold = pty.hold_keys(id).ok_or("no such session")?;
+    if start_prompt_comes(pty, id) {
+        return Ok(None);
+    }
     if pty.can_type(id) {
-        return type_in(pty, id, &fresh_jobs(text, jobs), turn_before, baseline, hold).map(Some);
+        return type_in(pty, id, &fresh_jobs(text, jobs), turn_before, baseline, hold);
     }
     if !puts_draft_aside(pty.provider(id)) {
         return Ok(None);
@@ -663,7 +889,7 @@ fn stash_and_type(
     turn_before: Option<crate::activity::Turn>,
     baseline: u32,
     hold: crate::pty::KeyHold,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<Typed>, String> {
     plain_text(text)?;
     if pty.may_be_in_editor(id) || !pty.composer(id).is_some_and(|c| !c.text.is_empty() && !c.stashed) {
         return Ok(None);
@@ -673,6 +899,8 @@ fn stash_and_type(
     // and the text pasted unsent.
     crate::starts::open_or_refuse(id)?;
     let typing = crate::power::typing()?;
+    let turn_before = turn_on(pty, id, turn_before);
+    let keys_at = pty.typed_at_ms(id);
     let count = pty.draft_count(id);
     let until = |timeout: std::time::Duration, ok: &dyn Fn(crate::pty::Composer) -> bool| {
         let deadline = std::time::Instant::now() + timeout;
@@ -733,9 +961,14 @@ fn stash_and_type(
     drop(hold);
     // A turn as `type_in` judges one, without its second Enter: that one
     // would send the draft.
-    let started =
-        turn_before == Some(crate::activity::Turn::Busy) || await_start(pty, id, text, baseline, SEND_TIMEOUT.saturating_sub(ENTER_RETRY));
-    Ok(Some(started))
+    if turn_before == Some(crate::activity::Turn::Busy) {
+        return Ok(Some(Typed::Queued));
+    }
+    if await_start(pty, id, text, baseline, SEND_TIMEOUT.saturating_sub(ENTER_RETRY)) {
+        return Ok(Some(Typed::Started));
+    }
+    // The draft back in the composer is the CLI having taken the text.
+    Ok(Some(if restored { Typed::Taken } else { no_turn_seen(pty, id, text, keys_at) }))
 }
 
 #[cfg(test)]
@@ -808,6 +1041,230 @@ mod tests {
         terminal.typed_at(now_ms() - 11_000);
         assert!(!pty.may_be_in_editor(id));
         crate::activity::forget(id);
+    }
+
+    /// A prompt a CLI starts with is the person's to answer: a send into the
+    /// chat is held and says so, and goes in once the composer is up.
+    #[test]
+    fn text_waits_for_a_start_up_prompt_to_be_answered() {
+        let rule = "─".repeat(60);
+        for (id, provider, prompt, composer) in [
+            (
+                "st-claude",
+                Provider::Claude,
+                "  Settings Error\r\n\r\n  ❯ 1. Fix with Claude\r\n    2. Exit and fix manually\r\n\r\n  enter to confirm · esc to cancel\x1b[?25l",
+                format!("\x1b[3;1H{rule}\x1b[4;1H❯ \x1b[5;1H{rule}\x1b[?25h\x1b[4;3H"),
+            ),
+            (
+                "st-codex",
+                Provider::Codex,
+                "  Hooks need review\r\n\r\n› 1. Review hooks\r\n  2. Trust all and continue\r\n\r\n  enter confirm · esc skip\x1b[?25l",
+                "› \x1b[?25h\x1b[1;3H".to_string(),
+            ),
+        ] {
+            let caller = format!("{id}-caller");
+            for (who, tools) in [(caller.as_str(), true), (id, false)] {
+                register(who, provider, "C:\\p", "C:\\acc\\one", None, tools, serde_json::json!({}));
+            }
+            let _sweep = crate::agents::test_support::sweep_only(&[id]);
+            let terminal = crate::pty::notice_terminal(id, provider, false);
+            let pty = crate::pty::manager();
+            let spawned = pty.probe(id).unwrap().spawned_at_ms;
+            let quiet = || assert!(terminal.input.recv_timeout(std::time::Duration::from_millis(600)).is_err(), "{id}: nothing is typed");
+            terminal.show_output(&format!("\x1b[2J\x1b[H{prompt}"));
+            // As last read, and before any read of a CLI started again: its
+            // track still has the word of the one before it.
+            for read_of in [spawned, spawned - 1] {
+                crate::activity::started_for_test(id, read_of, crate::pty::AtStart::Held);
+                assert!(at_start_prompt(pty, id), "{id}");
+                assert_eq!(type_text(pty, id, "a notice", &[], None, 0), Ok(None), "{id}");
+            }
+            crate::activity::started_for_test(id, spawned, crate::pty::AtStart::Held);
+            assert!(!has_started(pty, id, 0), "{id}: a prompt it starts with is no turn begun");
+            let sent = send(&caller, id, "hello", false, None, true).unwrap();
+            assert!(sent.held && !sent.started && !sent.queued, "{id}");
+            quiet();
+            crate::agents::held::deliver_held(pty);
+            assert!(crate::agents::held::is_held(&caller, id), "{id}: held for as long as the prompt stands");
+            quiet();
+            // Answered, the CLI on its way to its composer: not yet.
+            terminal.show_output("\x1b[2J\x1b[H  Loading");
+            crate::agents::held::deliver_held(pty);
+            quiet();
+            // Nor once a read has found it there, off the prompt.
+            crate::activity::started_for_test(id, spawned, crate::pty::AtStart::Neither);
+            crate::agents::held::deliver_held(pty);
+            quiet();
+            assert!(crate::agents::held::is_held(&caller, id), "{id}: held until the composer shows");
+            terminal.show_output(&format!("\x1b[2J\x1b[H{composer}"));
+            assert!(!at_start_prompt(pty, id), "{id}");
+            crate::agents::held::deliver_held(pty);
+            assert!(!crate::agents::held::is_held(&caller, id), "{id}: in, once answered");
+            let typed: String = terminal.input.try_iter().collect();
+            assert!(typed.contains("hello") && typed.ends_with('\r'), "{id}: {typed:?}");
+            drop(terminal);
+            crate::activity::forget(id);
+            for who in [id, caller.as_str()] {
+                forget(who);
+            }
+        }
+    }
+
+    /// A CLI at its composer that has said nothing yet is in no turn: an Enter it
+    /// missed goes again, and the text counts as taken once it is.
+    #[test]
+    fn an_enter_missed_by_a_cli_not_heard_from_goes_again() {
+        use crate::activity::Turn;
+        let rule = "─".repeat(60);
+        for (id, provider, composer) in [
+            ("me-claude", Provider::Claude, format!("\x1b[2J\x1b[3;1H{rule}\x1b[4;1H❯ hello\x1b[5;1H{rule}\x1b[?25h\x1b[4;8H")),
+            ("me-codex", Provider::Codex, "\x1b[2J\x1b[H› hello\x1b[?25h\x1b[1;8H".to_string()),
+        ] {
+            let terminal = crate::pty::notice_terminal(id, provider, false);
+            let pty = crate::pty::manager();
+            let key = || terminal.input.recv_timeout(std::time::Duration::from_secs(10)).ok();
+            terminal.show_output(&composer.replace("hello", "").replace(";8H", ";3H"));
+            // As last read: on its way to the composer it now shows.
+            crate::activity::started_for_test(id, pty.probe(id).unwrap().spawned_at_ms, crate::pty::AtStart::Neither);
+            let turn = crate::activity::turn_state(id).map(|t| t.turn);
+            assert_eq!(turn, Some(Turn::Busy), "{id}: not known");
+            // No turn ends past this count: only the screen can tell of one.
+            let typing = std::thread::spawn(move || type_text(pty, id, "hello", &[], turn, 9));
+            assert_eq!(key().as_deref(), Some("hello"), "{id}");
+            assert_eq!(key().as_deref(), Some("\r"), "{id}");
+            terminal.show_output(&composer);
+            assert_eq!(key().as_deref(), Some("\r"), "{id}: the text still sits there");
+            terminal.show_output("\x1b[2J\x1b[H  Working (1s • esc to interrupt)");
+            assert_eq!(typing.join().unwrap(), Ok(Some(Typed::Started)), "{id}");
+            drop(terminal);
+            crate::activity::forget(id);
+        }
+    }
+
+    /// The second Enter goes to Luna's text and to nothing that has come in its
+    /// place, and the caller hears what became of the text.
+    #[test]
+    fn a_second_enter_goes_only_where_the_text_still_stands() {
+        fn composer(provider: Provider, holds: &str) -> String {
+            let (rule, at) = ("─".repeat(60), 3 + holds.chars().count());
+            match provider {
+                Provider::Claude => format!("\x1b[2J\x1b[3;1H{rule}\x1b[4;1H❯ {holds}\x1b[5;1H{rule}\x1b[?25h\x1b[4;{at}H"),
+                Provider::Codex => format!("\x1b[2J\x1b[H› {holds}\x1b[?25h\x1b[1;{at}H"),
+            }
+        }
+        const DIALOG: &str =
+            "\x1b[2J\x1b[H  Switch the model?\r\n\r\n❯ 1. Yes\r\n  2. No\r\n\r\n  enter to confirm · esc to cancel\x1b[?25l";
+        let one = |provider: Provider, case: &str| {
+            let id = format!("se-{}-{case}", if provider == Provider::Claude { "claude" } else { "codex" });
+            let terminal = crate::pty::notice_terminal(&id, provider, false);
+            let pty = crate::pty::manager();
+            terminal.show_output(&composer(provider, ""));
+            let typing = std::thread::spawn({
+                let id = id.clone();
+                // No turn ends past this count.
+                move || type_text(pty, &id, "hello", &[], Some(crate::activity::Turn::Idle), 9)
+            });
+            let key = |wait: u64| terminal.input.recv_timeout(std::time::Duration::from_secs(wait)).ok();
+            assert_eq!(key(10).as_deref(), Some("hello"), "{id}");
+            assert_eq!(key(10).as_deref(), Some("\r"), "{id}");
+            let (shows, again, outcome) = match case {
+                "text" => (composer(provider, "hello"), Some("\r"), Typed::Unsure),
+                "unseen" => (composer(provider, "hello").replace("\x1b[?25h", "\x1b[?25l"), Some("\r"), Typed::Unsure),
+                "taken" => (composer(provider, ""), None, Typed::Taken),
+                "draft" => (composer(provider, "a draft"), None, Typed::Unsure),
+                _ => (DIALOG.to_string(), None, Typed::Unsure),
+            };
+            terminal.show_output(&shows);
+            let second = key(5);
+            // The test terminal clears a Codex composer on Enter.
+            terminal.show_output(&shows);
+            assert_eq!(second.as_deref(), again, "{id}");
+            assert_eq!(typing.join().unwrap(), Ok(Some(outcome)), "{id}");
+            assert_eq!(key(0), None, "{id}: and no third");
+            crate::activity::forget(&id);
+        };
+        std::thread::scope(|s| {
+            for case in ["text", "taken", "draft", "dialog"] {
+                for provider in Provider::ALL {
+                    s.spawn(move || one(provider, case));
+                }
+            }
+            // As Claude Code draws it in a pane without the focus.
+            s.spawn(move || one(Provider::Claude, "unseen"));
+        });
+    }
+
+    #[test]
+    fn a_composer_is_told_to_hold_the_text_typed_into_it() {
+        let long = "[From session a via Luna] one two\nthree";
+        assert!(still_holds("[From session a via\nLuna] one tw\no\nthree", None, long), "wrapped");
+        assert!(still_holds("two\nthree", Some("two\nthree"), long), "its end, in a short pane");
+        assert!(still_holds("[Pasted text #1 +29 lines]", None, long));
+        assert!(still_holds("[Pasted Content 3500 chars]", None, long));
+        assert!(!still_holds("[Pasted text #1 +29 lines]", Some("two"), long), "another's");
+        for other in ["", "a draft", "see [Pasted text #1 +29 lines]", "[Pasted text #1 +2 lines] and [Pasted text #2 +3 lines]"] {
+            assert!(!still_holds(other, Some("two"), long), "{other:?}");
+        }
+    }
+
+    /// The word of a CLI killed on a permission, and of a prompt answered since,
+    /// is none of the one at its composer now.
+    #[test]
+    fn a_word_from_before_the_composer_is_no_turn() {
+        use crate::activity::Turn;
+        let id = "wb-claude";
+        let terminal = crate::pty::notice_terminal(id, Provider::Claude, false);
+        let pty = crate::pty::manager();
+        let rule = "─".repeat(60);
+        let spawned = pty.probe(id).unwrap().spawned_at_ms;
+        crate::activity::started_for_test(id, spawned, crate::pty::AtStart::Held);
+        terminal.show_output("\x1b[2J\x1b[H  Loading");
+        assert_eq!(turn_on(pty, id, Some(Turn::Waiting)), Some(Turn::Waiting), "at work, for all that shows");
+        terminal.show_output(&format!("\x1b[2J\x1b[3;1H{rule}\x1b[4;1H❯ \x1b[5;1H{rule}\x1b[?25h\x1b[4;3H"));
+        for read_of in [spawned - 1, spawned] {
+            crate::activity::started_for_test(id, read_of, crate::pty::AtStart::Held);
+            assert_eq!(turn_on(pty, id, Some(Turn::Waiting)), Some(Turn::Idle));
+        }
+        crate::activity::between_turns_for_test(id);
+        assert_eq!(turn_on(pty, id, Some(Turn::Waiting)), Some(Turn::Waiting), "heard from since");
+        drop(terminal);
+        crate::activity::forget(id);
+    }
+
+    /// Codex paints its composer on the way to its review of hooks, and that may
+    /// come up at any moment until the CLI is heard from: no text goes into a
+    /// composer that does not stand, and no Enter into the review.
+    #[test]
+    fn a_start_up_prompt_that_comes_up_late_gets_no_enter() {
+        const REVIEW: &str =
+            "\x1b[2J\x1b[H  Hooks need review\r\n\r\n› 1. Review hooks\r\n  2. Trust all and continue\r\n\r\n  enter confirm · esc skip\x1b[?25l";
+        let second = std::time::Duration::from_secs(1);
+        for (id, after, outcome) in
+            [("sl-flash", None, Ok(None)), ("sl-enter", Some("hello"), Ok(None)), ("sl-retry", Some("\r"), Ok(Some(Typed::Unsure)))]
+        {
+            let terminal = crate::pty::notice_terminal(id, Provider::Codex, false);
+            let pty = crate::pty::manager();
+            crate::activity::started_for_test(id, pty.probe(id).unwrap().spawned_at_ms, crate::pty::AtStart::Prompt);
+            assert!(!at_start_prompt(pty, id), "{id}: the composer shows");
+            let typing = std::thread::spawn(move || type_text(pty, id, "hello", &[], None, 9));
+            let mut typed = String::new();
+            match after {
+                None => std::thread::sleep(std::time::Duration::from_millis(60)),
+                Some(key) => {
+                    while !typed.ends_with(key) {
+                        typed.push_str(&terminal.input.recv_timeout(5 * second).expect(id));
+                    }
+                }
+            }
+            terminal.show_output(REVIEW);
+            assert_eq!(typing.join().unwrap(), outcome, "{id}");
+            let before = typed.len();
+            typed.extend(terminal.input.try_iter());
+            assert!(!typed[before..].contains('\r'), "{id}: {typed:?}");
+            assert_eq!(typed.is_empty(), after.is_none(), "{id}: {typed:?}");
+            drop(terminal);
+            crate::activity::forget(id);
+        }
     }
 
     #[test]
@@ -1059,10 +1516,21 @@ mod tests {
         assert!(theirs.starts_with("[From session sp-me via Luna] This message is"), "{theirs}");
         let file = file_of(&theirs);
         assert!(std::fs::read_to_string(&file).unwrap().starts_with("[From session sp-me via Luna] word"));
+        assert_eq!(std::path::Path::new(&file).parent(), Some(notes_of("sp-chat").as_path()), "for who it is sent to alone");
+        // Who reads what the chat was told gets the words, and no other file's.
+        assert_eq!(spilled("sp-chat", &theirs), std::fs::read_to_string(&file).ok());
+        assert_eq!(spilled("sp-kid", &theirs), None, "a file that is another session's");
+        let answer = super::super::said::note_file(Reader("sp-chat"), "sp-kid", "an answer to it").unwrap();
+        for path in [&answer, &notes_of("sp-chat").join("..").join("sp-chat").join(answer.file_name().unwrap())] {
+            assert_eq!(spilled("sp-chat", &theirs.replace(&file, &path.to_string_lossy())), None, "no message: {}", path.display());
+        }
+        std::fs::remove_file(answer).unwrap();
         let _ = std::fs::remove_file(&file);
+        assert_eq!(spilled("sp-chat", &theirs), None);
         // To its own helper, as before; a short one as it is.
         let mine = spill_sent("sp-me", "sp-kid", &as_sent("sp-me", "sp-kid", &long));
         assert!(mine.starts_with("This message is"), "{mine}");
+        assert_eq!(std::path::Path::new(&file_of(&mine)).parent(), Some(notes_of("sp-kid").as_path()));
         let _ = std::fs::remove_file(file_of(&mine));
         assert_eq!(spill_sent("sp-me", "sp-chat", "[From session sp-me via Luna] hi"), "[From session sp-me via Luna] hi");
         for id in ["sp-kid", "sp-chat", "sp-me"] {
@@ -1088,5 +1556,20 @@ mod tests {
         for id in ["cr-kid", "cr-chat", "cr-asks", "cr-full"] {
             forget(id);
         }
+    }
+
+    #[test]
+    fn a_readers_folder_is_private_from_the_moment_it_is_made() {
+        let data = crate::secret::open_dir_for_test("agents");
+        let notes = data.join("agents");
+        let dir = make_notes_of(&notes, Reader("s-1")).unwrap();
+        assert_eq!(dir, notes.join("s-1"));
+        assert!(crate::secret::is_private_for_test(&notes) && crate::secret::is_private_for_test(&dir));
+        // In one an earlier Luna left open, its own is private all the same.
+        let old = data.join("old");
+        std::fs::create_dir(&old).unwrap();
+        assert!(!crate::secret::is_private_for_test(&old));
+        assert!(crate::secret::is_private_for_test(&make_notes_of(&old, Reader("s-1")).unwrap()));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

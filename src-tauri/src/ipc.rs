@@ -26,8 +26,9 @@ pub const REQ: u8 = 1;
 pub const RES: u8 = 2;
 /// Core → window: what the core's `emit::to_ui` sends, passed on to the page.
 pub const EVENT: u8 = 3;
-/// Window → core, never answered: keystrokes and resizes, which must reach
-/// the session in the order they were made and are worth nothing late.
+/// Window → core, never answered: keystrokes, resizes and the window's
+/// light or dark, which must come in the order they were made and are worth
+/// nothing late.
 pub const SEND: u8 = 5;
 /// Acknowledgment only on the dedicated tray Quit connection, after
 /// the native core has frozen new work. Never an ordinary request.
@@ -297,16 +298,28 @@ fn docker_core_copy_tracks_the_release_even_with_the_same_fingerprint() {
 }
 
 pub(crate) fn prepare_core_dir() -> io::Result<PathBuf> {
-    static CORE_DIR: std::sync::OnceLock<io::Result<PathBuf>> = std::sync::OnceLock::new();
-    CORE_DIR
-        .get_or_init(|| {
-            let dir = core_dir();
-            crate::secret::private_dir(&dir)?;
-            Ok(dir)
-        })
-        .as_ref()
-        .cloned()
-        .map_err(io::Error::other)
+    static CORE_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    made_once(&CORE_DIR, || {
+        let dir = core_dir();
+        crate::secret::private_dir(&dir).map(|()| dir)
+    })
+}
+
+/// What `make` made, once it has. A failure may pass, and is tried again.
+fn made_once(made: &std::sync::Mutex<Option<PathBuf>>, make: impl FnOnce() -> io::Result<PathBuf>) -> io::Result<PathBuf> {
+    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) = &*made {
+        return Ok(dir.clone());
+    }
+    Ok(made.insert(make()?).clone())
+}
+
+#[test]
+fn a_core_folder_that_failed_once_is_tried_again() {
+    let made = std::sync::Mutex::new(None);
+    assert!(made_once(&made, || Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    assert_eq!(made_once(&made, || Ok("core".into())).unwrap(), PathBuf::from("core"));
+    assert_eq!(made_once(&made, || panic!("made already")).unwrap(), PathBuf::from("core"));
 }
 
 pub fn discovery_file() -> PathBuf {

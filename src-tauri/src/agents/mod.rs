@@ -36,6 +36,7 @@ mod notifier;
 pub(crate) mod operator;
 mod owed;
 mod persist;
+mod question;
 mod read;
 mod registry;
 
@@ -60,7 +61,10 @@ pub use answer::{answer_asking, Given};
 #[cfg(test)]
 pub(crate) use ask::DETAIL_MAX;
 pub use ask::{on_hook, resolve_option, state_of, Ask, AskQuestion, AskSource};
-pub use delivery::{notes_dir, send};
+pub(crate) use delivery::Reader;
+pub use delivery::{notes_dir, notes_of, old_notes_ms, send};
+#[cfg(test)]
+pub(crate) use delivery::{with_no_notes, with_notes_at};
 pub use handover::{carried_into, opening_lapsed, started_in, take_over};
 pub use held::held_count;
 /// The worktree a spawn naming no folder would take from where the caller's
@@ -84,29 +88,33 @@ pub use persist::{
 #[cfg(test)]
 pub(crate) use persist::{chats_frozen, stops_for_test};
 pub(crate) use persist::{of_retired_handoff, retired_opening, without_handed_off};
+pub use question::{clear_question, question_of};
 pub(crate) use read::{observe_claude_switch, observe_transcript};
 pub use read::{read, report_get, Message};
 #[cfg(test)]
 pub use registry::set_task_for_test;
 #[cfg(test)]
 pub use registry::DEV_CALLER;
-pub(crate) use registry::{authenticated_mcp, mint, record_chat_launch, turn_exited, turn_starts, Standing};
+pub(crate) use registry::{
+    authenticated_mcp, mint, provider_of, record_chat_launch, still_persons_chat, turn_exited, turn_starts, Standing,
+};
 pub use registry::{
     caller_of, chat_name, chat_names, has_tools, in_scope, is_known, is_persons_chat, label, own_or_self, parent_of, presented, presenting,
     register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,
 };
 pub(crate) use registry::{
-    carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, project_hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
+    carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
 };
 pub use registry::{helpers_owing, key_generation, ownership_of};
+pub(crate) use said::note_file;
 pub use spawn::account::account_usage;
 #[cfg(any(test, luna_test))]
 pub use spawn::spawn;
 pub use spawn::{spawn_asking, Constraint, SpawnParams};
 #[cfg(test)]
 pub use teardown::news_for;
-pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_folder_skills, AtStake};
-pub use wait::{report_replies, report_reply, wait, wait_many, ReportPart};
+pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_began, turn_folder_skills, AtStake};
+pub use wait::{report_reply, wait, wait_many, ReportPart};
 
 use held::held_sender;
 use notifier::notifier;

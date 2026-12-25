@@ -20,7 +20,7 @@ Assert-PlainReleasePath $Source
 $version = Get-ReleaseVersion $Source
 $name = if ($Test) { 'rm-luna-test-linux-x86_64' } else { Get-LinuxCoreName $version }
 $flavor = if ($Test) { 'test' } else { '' }
-$profile = if ($Test) { 'shots' } else { 'release' }
+$profile = if ($Test) { 'quick' } else { 'release' }
 $stamp = Get-BuildStamp
 foreach ($file in $name, 'core-fingerprint.txt') {
     if (Test-Path -LiteralPath (Join-Path $Out $file)) { throw "$file already exists in $Out" }
@@ -36,11 +36,12 @@ $targetMount = if ($Test) { 'luna-linux-target:/target' } else { '/target' }
 Use-BuildLock {
     $build = Build-Image luna-linuxcheck linux-check.Dockerfile
     $runtime = Build-Image luna-linux-core-runtime linux-core-runtime.Dockerfile
+    $cpus = @(Get-BuildCpuArgs)
     try {
         Assert-PlainReleasePath $Source
         Assert-PlainReleasePath $Out
         Invoke-Checked 'build Linux x86-64 core' {
-            docker run --rm --name $container --platform linux/amd64 `
+            docker run --rm @cpus --name $container --platform linux/amd64 `
               -e LUNA_BUILD=$stamp -e "LUNA_FLAVOR=$flavor" -e CARGO_TARGET_DIR=/target `
               -e "LUNA_CORE_ASSET=$name" -e "LUNA_CORE_PROFILE=$profile" @owner `
               -v "${Source}:/app:ro" -v "${Out}:/out" -v $targetMount `
@@ -50,13 +51,13 @@ set -euo pipefail
 if [ "$LUNA_FLAVOR" = test ]; then
     exec 9>/target/.linux-check.lock
     flock -w 1800 9
-    cargo clean -p luna --profile "$LUNA_CORE_PROFILE"
+    CARGO_CLEAN --profile "$LUNA_CORE_PROFILE"
 fi
 cargo build --locked --profile "$LUNA_CORE_PROFILE" --bin luna
 install -m 0755 "/target/$LUNA_CORE_PROFILE/luna" "/out/$LUNA_CORE_ASSET"
 install -m 0644 "/target/$LUNA_CORE_PROFILE/core-fingerprint.txt" /out/core-fingerprint.txt
 if [ -n "${OUT_OWNER:-}" ]; then chown "$OUT_OWNER" "/out/$LUNA_CORE_ASSET" /out/core-fingerprint.txt; fi
-'@)
+'@.Replace('CARGO_CLEAN', $CargoClean))
         }
         Assert-PlainReleasePath (Join-Path $Out $name)
         Assert-PlainReleasePath (Join-Path $Out 'core-fingerprint.txt')

@@ -25,6 +25,28 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// an off-screen window, its summary written to `out` as JSON; exits 1 if it
 /// could not run.
 pub fn bench(out: PathBuf, secs: f64) {
+    measure(out, "term-selection", SIZE, async move |opened, cx| match terminal(&opened, demo::DEMO_CHAT, cx) {
+        Some(pane) => crate::term::bench::run(pane, opened.host, secs, cx).await,
+        None => Err("the scene has no terminal".into()),
+    });
+}
+
+/// What the window costs while chats work (term/bench/load.rs): the scenarios
+/// whose name contains one of `only` (all when empty), `secs` each, in a window
+/// as big as one filling a 1080p screen.
+pub fn load(out: PathBuf, secs: f64, only: Vec<String>) {
+    measure(out, "chats-4", (1920., 1040.), async move |opened, cx| {
+        crate::term::bench::load::run(opened.window, opened.view, opened.models, opened.host, secs, &only, cx).await
+    });
+}
+
+/// Runs `bench` on `scene`'s window and writes its summary to `out`.
+fn measure(
+    out: PathBuf,
+    scene: &'static str,
+    size: (f32, f32),
+    bench: impl AsyncFnOnce(Opened, &mut AsyncApp) -> Result<serde_json::Value, String> + 'static,
+) {
     crate::scale::ignore_system();
     gpui_platform::application().run(move |cx: &mut App| {
         if let Err(e) = font::register(cx) {
@@ -33,15 +55,12 @@ pub fn bench(out: PathBuf, secs: f64) {
         gpui_component::init(cx);
         crate::term::bind_keys(cx);
         crate::keys::bind(cx);
-        let scene = demo::scenes().into_iter().find(|s| s.name == "term-selection").expect("the terminal scene");
+        let scene = demo::scenes().into_iter().find(|s| s.name == scene).expect("the scene");
         cx.spawn(async move |cx| {
-            let summary = match open(&scene, SIZE, cx) {
+            let summary = match open(&scene, size, cx) {
                 Ok(opened) => {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
-                    match terminal(&opened, demo::DEMO_CHAT, cx) {
-                        Some(pane) => crate::term::bench::run(pane, opened.host, secs, cx).await,
-                        None => Err("the scene has no terminal".into()),
-                    }
+                    bench(opened, cx).await
                 }
                 Err(e) => Err(e),
             };

@@ -1192,7 +1192,7 @@ fn show_lists_each_orphan_and_adopt_puts_it_in_a_chat_of_its_own(cx: &mut TestAp
     // Its first start attaches to the session it was adopted for alone; the
     // starts after it are any chat's.
     assert_eq!(starts[0]["attach"], json!({ "generation": 11, "core": "c1" }));
-    let later = s.models.workspace.read_with(s.cx, |w, _| w.spec_of("s-claude").map(|spec| spec.args.get("attach").cloned()));
+    let later = s.models.workspace.read_with(s.cx, |w, cx| w.spec_of("s-claude", cx).map(|spec| spec.args.get("attach").cloned()));
     assert_eq!(later, Ok(None));
     // Off the list at once, and no chat's session from the next look on.
     assert_eq!(s.v(|v| v.orphans().iter().map(|o| o.id.clone()).collect::<Vec<_>>()), ["s-codex"]);
@@ -1371,8 +1371,8 @@ fn an_adopted_pane_attaches_to_its_session_alone_or_starts_nothing(cx: &mut Test
     // Nor a core come up again.
     s.tell(host_event::CORE_STATE, up_again(3, CORE));
     assert_eq!(ensured(&s, host_cmd::ENSURE_CLAUDE_SESSION, "s-late").len(), 1, "nor after a core came up again");
-    let (listed, attach, ended) = s.models.workspace.update(s.cx, |w, _| {
-        let attach = w.spec_of("s-late").map(|spec| spec.args.get("attach").cloned());
+    let (listed, attach, ended) = s.models.workspace.update(s.cx, |w, cx| {
+        let attach = w.spec_of("s-late", cx).map(|spec| spec.args.get("attach").cloned());
         (w.state.find("s-late").is_some_and(|c| c.adopt.is_none()), attach, w.take_ended("s-late"))
     });
     assert!(listed, "the chat stays, its start no longer held, to be started again when asked");
@@ -2079,7 +2079,20 @@ fn no_core_restart_is_asked_while_an_update_holds_the_core(cx: &mut TestAppConte
 
     s.do_v(|v, cx| v.call_off_stop(cx));
     assert!(!s.v(Vitals::core_held));
+    // Asked before an update takes the core: the question then says so, and
+    // all that is left on it closes it.
     s.click("settings-core-restart");
+    let left = s.host.calls_of(host_cmd::CORE_RESTART).len();
+    s.do_v(install_as_shown);
+    assert!(s.v(Vitals::core_held));
+    assert!(!s.drawn("settings-ask-yes"));
+    s.click("settings-ask-no");
+    assert!(!s.drawn("settings-ask-no"));
+    assert_eq!(s.host.calls_of(host_cmd::CORE_RESTART).len(), left);
+    s.do_v(|v, cx| v.call_off_stop(cx));
+    s.click("settings-core-restart");
+    assert!(s.host.calls_of(host_cmd::CORE_RESTART).is_empty(), "it asks first");
+    s.click("settings-ask-yes");
     assert_eq!(s.host.calls_of(host_cmd::CORE_RESTART).len(), 1, "offered again once called off");
 }
 
@@ -2309,7 +2322,7 @@ fn a_stop_that_names_no_core_takes_no_install(cx: &mut TestAppContext) {
     assert!(matches!(s.phase(), Update::Failed { offer: None, ref why } if why == desktop::CORE_CHANGED), "{:?}", s.phase());
 }
 
-/// The page shows the update as the bar has it, and its Check is the bar's.
+/// The page shows the update as the bar has it, and Check all's is the bar's.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn the_settings_page_follows_the_bars_update(cx: &mut TestAppContext) {
@@ -2320,8 +2333,7 @@ fn the_settings_page_follows_the_bars_update(cx: &mut TestAppContext) {
     s.click("status-update");
     s.click("update-install");
     settings_updates(&mut s);
-    s.click("settings-update-install");
-    assert_eq!(s.v(Vitals::popover), None, "the install button is disabled during download");
+    assert!(!s.drawn("settings-update-install"), "nothing to install while it downloads");
     // A check from the page while it downloads starts nothing.
     let checks = s.host.calls_of(desktop::cmd::UPDATE_CHECK).len();
     let open = s.view.read_with(s.cx, |v, cx| v.panels.read(cx).open.clone());
@@ -2333,15 +2345,14 @@ fn the_settings_page_follows_the_bars_update(cx: &mut TestAppContext) {
     assert!(s.host.resolve(desktop::cmd::UPDATE_DOWNLOAD, Err("no space left".into())));
     s.cx.run_until_parked();
     assert!(s.drawn("settings-update-install"));
-    // None on offer: the page's Check is the bar's, and the chip goes.
+    // None on offer: the page's check is the bar's, and the chip goes.
     s.host.answer(desktop::cmd::UPDATE_CHECK, json!({ "current": "0.20.0", "offer": null }));
     panel.update(s.cx, |v, cx| v.check_update(cx));
     s.cx.run_until_parked();
     assert_eq!(s.phase(), Update::Idle);
     assert_eq!(s.v(Vitals::current_at), Some(T0));
     assert!(!s.drawn("status-update"));
-    s.click("settings-update-install");
-    assert_eq!(s.v(Vitals::popover), None, "the install button is disabled without an offer");
+    assert!(!s.drawn("settings-update-install"), "nothing to install without an offer");
 }
 
 #[cfg(debug_assertions)]

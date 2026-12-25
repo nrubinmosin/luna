@@ -314,7 +314,9 @@ pub fn ask_of(id: &str) -> Option<Ask> {
     let pty = crate::pty::manager();
     let p = pty.probe(id)?;
     let turn = crate::activity::turn_state(id).map(|t| t.turn);
-    let waiting = turn == Some(crate::activity::Turn::Waiting);
+    // A prompt the CLI starts with asks leave for no tool: it is a list
+    // (`codex_list_on`), or a screen only the person can answer.
+    let waiting = turn == Some(crate::activity::Turn::Waiting) && !crate::activity::held_at_start(id);
     match p.provider {
         Provider::Claude => {
             // The hooks say it whole; the transcript has a tool call held for
@@ -541,6 +543,23 @@ mod tests {
         assert_eq!(held(), Some(vec!["rm a".to_string()]));
         on_hook(chat, r#"{"hook_event_name":"SubagentStop","agent_id":"a"}"#);
         assert_eq!(held(), None);
+    }
+
+    /// A prompt a CLI starts with is no permission: the list on the screen, or
+    /// nothing an agent could answer.
+    #[test]
+    fn a_start_up_prompt_is_asked_as_no_permission() {
+        let id = "ask-at-start";
+        let terminal = crate::pty::notice_terminal(id, Provider::Codex, false);
+        crate::activity::started_for_test(id, crate::pty::manager().probe(id).unwrap().spawned_at_ms, crate::pty::AtStart::Held);
+        let shows = |screen: &str| terminal.show_output(&format!("\x1b[2J\x1b[H{screen}\x1b[?25l"));
+        shows("  Welcome to Codex\r\n\r\n> 1. Sign in with ChatGPT\r\n  2. Sign in with Device Code\r\n\r\n  Press enter to continue");
+        assert_eq!(crate::activity::turn_state(id).map(|t| t.turn), Some(crate::activity::Turn::Waiting));
+        assert!(ask_of(id).is_none());
+        shows("  Hooks need review\r\n\r\n› 1. Review hooks\r\n  2. Trust all and continue\r\n\r\n  enter confirm · esc skip");
+        assert_eq!(ask_of(id).map(|a| a.kind), Some("question"));
+        drop(terminal);
+        crate::activity::forget(id);
     }
 
     /// What a parent is asked to allow is never shown cut without a mark: not

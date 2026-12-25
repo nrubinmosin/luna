@@ -9,7 +9,7 @@ use super::badge::dot;
 use super::button::{Button, OnClick, close_box, id_of};
 use super::paint::{
     H, R_CARD, R_FRAME, R_WELL, alert_shadow, card_shadow, cast, fade, fade_line, fill_edge, head, hover_glow, meter_fill, ring, scrim,
-    sunk, sunk_deep, sunk_track, under_bar, vgrad,
+    sunk, sunk_deep, sunk_edged, sunk_track, under_bar, vgrad,
 };
 use super::tip::Tipped;
 use crate::SessionPaths;
@@ -19,8 +19,8 @@ use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
-    Styled, div, hsla, relative,
+    Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, hsla, relative,
 };
 use gpui_component::input::{Input, InputState};
 use std::borrow::Cow;
@@ -189,60 +189,47 @@ pub struct Confirm {
     pub title: SharedString,
     pub body: SharedString,
     pub yes: SharedString,
-    pub on_yes: OnClick,
+    /// The yes destroys or stops something.
+    pub danger: bool,
+    /// None: there is nothing left to say yes to, and the body says why. One
+    /// button closes it.
+    pub on_yes: Option<OnClick>,
     pub on_no: OnClick,
 }
 
 impl Confirm {
-    /// Over the whole panel, which it keeps from being clicked: a sheet
-    /// coming down from the top of it.
     pub fn render(self, p: &Palette, id: &str) -> Div {
-        self.sheet(p, id, None)
+        let Confirm { title, body, yes, danger, on_yes, on_no } = self;
+        let no = |label| Button::new(format!("{id}-no"), label).on_click_rc(on_no.clone());
+        let buttons = match on_yes {
+            Some(on_yes) => {
+                let yes = Button::new(format!("{id}-yes"), yes).on_click_rc(on_yes);
+                vec![no("Cancel"), if danger { yes.danger() } else { yes.gel() }]
+            }
+            None => vec![no("Close").gel()],
+        };
+        let buttons = buttons.into_iter().map(|button| button.render(p).focusable().tab_stop(true));
+        let body = div().flex_none().child(body);
+        sheet(p, id, title, u(440.), on_no, body, div().flex().justify_end().gap(u(6.)).children(buttons))
     }
+}
 
-    /// With lines below the body that scroll where they do not fit, so that the
-    /// answers stay in reach.
-    pub fn listing(self, p: &Palette, id: &str, lines: Vec<String>) -> Div {
-        let last = format!("{id}-last");
-        let mut lines: Vec<_> = lines.into_iter().map(|line| div().flex_none().child(line)).collect();
-        if let Some(line) = lines.pop() {
-            lines.push(line.selector(move || last));
-        }
-        let area = div().min_h_0().flex().flex_col().gap(u(4.)).children(lines);
-        self.sheet(p, id, Some(super::scroll(SharedString::from(format!("{id}-lines")), p, area).into_any_element()))
-    }
-
-    fn sheet(self, p: &Palette, id: &str, lines: Option<AnyElement>) -> Div {
-        let Confirm { title, body, yes, on_yes, on_no } = self;
-        let no = on_no.clone();
-        let buttons = div()
-            .flex()
-            .justify_end()
-            .gap(u(6.))
-            .child(Button::new(format!("{id}-no"), "Cancel").on_click(move |w, cx| no(w, cx)).render(p))
-            .child(Button::new(format!("{id}-yes"), yes).gel().on_click(move |w, cx| on_yes(w, cx)).render(p));
-        let body = div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap(u(10.))
-            .p(u(10.))
-            .child(div().flex_none().child(body))
-            .children(lines)
-            .child(buttons.flex_none());
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(u(24.))
-            .bg(scrim(p))
-            .occlude()
-            .child(crate::motion::come_in(SharedString::from(format!("{id}-sheet")), false, frame(p, id, title, u(440.), on_no, body)))
-    }
+/// A window over the whole panel, which it keeps from being clicked: it comes
+/// down from the top of it, its buttons under what it holds.
+pub fn sheet(p: &Palette, id: &str, title: impl Into<SharedString>, width: Pixels, close: OnClick, body: Div, buttons: Div) -> Div {
+    let body = div().flex().flex_col().min_h_0().gap(u(10.)).p(u(10.)).child(body).child(buttons.flex_none());
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(u(24.))
+        .bg(scrim(p))
+        .occlude()
+        .child(crate::motion::come_in(SharedString::from(format!("{id}-sheet")), false, frame(p, id, title, width, close, body)))
 }
 
 /// A section's heading, a fade line under it.
@@ -265,7 +252,11 @@ pub fn card(p: &Palette) -> Div {
 
 /// A line of explanation, in the dim text.
 pub fn note(p: &Palette, text: impl Into<SharedString>) -> Div {
-    div().text_color(p.text_dim).child(text.into())
+    let text = text.into();
+    let note = div().text_color(p.text_dim);
+    #[cfg(test)]
+    let note = note.child(crate::selector::clips::line(text.to_string()));
+    note.child(text)
 }
 
 /// Words that say what is wrong, or wants a look: a dot in the tone's color
@@ -274,7 +265,7 @@ pub fn note(p: &Palette, text: impl Into<SharedString>) -> Div {
 pub fn marked(p: &Palette, tone: Tone, words: impl IntoElement) -> Div {
     let dot = dot(p, tone_fill(p, tone), 8.);
     // Level with the first line, where the words wrap.
-    div().flex().items_start().min_w_0().gap(u(6.)).text_color(p.text).child(dot.mt(u(5.5))).child(words)
+    div().flex().items_start().min_w_0().gap(u(6.)).text_color(p.text).child(dot.mt(u(5.5))).child(div().min_w_0().child(words))
 }
 
 /// What a line in a status fill says: trouble, a question, or Luna at work.
@@ -320,20 +311,15 @@ pub(crate) fn alert_content(p: &Palette, tone: Tone, content: impl IntoElement) 
         .child(div().relative().min_w_0().child(content))
 }
 
-/// A setting's row: its name and what it does on the left, its control on
-/// the right, and anything more under both. A tonal step under the pointer.
-pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
-    row_parts(p, div().font_weight(FontWeight::BOLD).child(label.into()), desc.map(|d| div().text_color(p.text_dim).child(d)), control)
-}
-
-/// A setting's description wraps beside its control. A label that runs
-/// out of room has its full text on hover.
+/// A setting's row: its name and what it does on the left, wrapping beside
+/// its control on the right. A tonal step under the pointer. A label that
+/// runs out of room has its full text on hover.
 pub fn setting_row(
     id: &str,
     p: &Palette,
     tips: bool,
     label: impl Into<SharedString>,
-    desc: impl Into<SharedString>,
+    desc: impl IntoElement,
     control: impl IntoElement,
 ) -> Stateful<Div> {
     let label = label.into();
@@ -343,7 +329,7 @@ pub fn setting_row(
         div().truncate().font_weight(FontWeight::BOLD).child(label.clone()),
         // Muted, and a step clearer on the lit row, where the muted gray
         // would read badly.
-        Some(div().text_color(if posed_lit() { lit } else { p.muted() }).group_hover(ROW, move |s| s.text_color(lit)).child(desc.into())),
+        Some(div().text_color(if posed_lit() { lit } else { p.muted() }).group_hover(ROW, move |s| s.text_color(lit)).child(desc)),
         control,
     )
     .id(id_of(id))
@@ -357,7 +343,7 @@ pub fn next_setting_row(
     p: &Palette,
     tips: bool,
     label: impl Into<SharedString>,
-    desc: impl Into<SharedString>,
+    desc: impl IntoElement,
     control: impl IntoElement,
 ) -> Stateful<Div> {
     let line = fade_line(p).absolute().top_0().left(u(10.)).right(u(10.)).group_hover(ROW, |s| s.opacity(0.));
@@ -413,7 +399,7 @@ fn track(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
 /// lit under the pointer and ringed while it has the keyboard.
 pub fn field(p: &Palette, input: &Entity<InputState>, enabled: bool) -> Div {
     let state = input.clone();
-    let look = Look::Well { well: p.well, sunk: sunk(p), glow: hover_glow(p), ring: ring(p) };
+    let look = Look::Well { well: p.well, sunk: if enabled { sunk_edged(p) } else { sunk(p) }, glow: hover_glow(p), ring: ring(p) };
     let face = drawn(look, u(R_WELL)).focus(Rc::new(move |window, cx| state.focus_handle(cx).is_focused(window)));
     div()
         .relative()

@@ -109,6 +109,8 @@ pub struct Background {
 pub struct Life {
     pub phase: Phase,
     pub background: Background,
+    /// Codex at its composer with no turn begun: not known, yet shown idle.
+    pub at_prompt: bool,
 }
 
 impl Life {
@@ -118,6 +120,7 @@ impl Life {
         let background =
             self.background.shells > 0 || self.background.crons > 0 || self.background.subagents > 0 || self.background.unlisted;
         match self.phase {
+            Phase::Unknown if self.at_prompt => "idle",
             Phase::Running | Phase::Unknown => "busy",
             Phase::Asking => "waiting",
             Phase::Ended if background => "background",
@@ -168,6 +171,8 @@ impl SessionActivity {
         match self.turn {
             Turn::Busy => why.push("mid-turn".to_owned()),
             Turn::Waiting => why.push("waiting for you".to_owned()),
+            // It holds the PC all the same (ADR-0031).
+            Turn::Idle if self.life.as_ref().is_some_and(|life| life.at_prompt) => why.push("not used yet".to_owned()),
             Turn::Idle => {}
         }
         if !self.procs.is_empty() {

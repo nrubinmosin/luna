@@ -12,8 +12,8 @@ use crate::selector::Selector;
 use crate::theme::{Palette, gb};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, UnderlineStyle, Window, div, rgb,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, UnderlineStyle, Window, div, rgb,
 };
 use std::rc::Rc;
 
@@ -187,6 +187,9 @@ pub struct Segmented {
     items: Vec<Segment>,
     enabled: bool,
     keyboard: bool,
+    /// The segments' own focus handles, where the caller moves the keyboard
+    /// between them.
+    stops: Vec<FocusHandle>,
     /// The chosen segment takes its click too: choosing it again does
     /// something (a layout chosen again puts the board back in view).
     again: bool,
@@ -202,7 +205,7 @@ pub struct Segment {
 
 impl Segmented {
     pub fn new() -> Segmented {
-        Segmented { items: Vec::new(), enabled: true, keyboard: false, again: false }
+        Segmented { items: Vec::new(), enabled: true, keyboard: false, stops: Vec::new(), again: false }
     }
 
     pub fn segment(mut self, s: Segment) -> Self {
@@ -220,6 +223,12 @@ impl Segmented {
         self
     }
 
+    /// `keyboard`, each segment by a handle of the caller's.
+    pub fn tracked(mut self, stops: Vec<FocusHandle>) -> Self {
+        self.stops = stops;
+        self
+    }
+
     pub fn again(mut self) -> Self {
         self.again = true;
         self
@@ -228,11 +237,12 @@ impl Segmented {
     /// The row, each segment's tooltip shown where `tips` (`tips_on`).
     pub fn render(self, p: &Palette, tips: bool) -> Div {
         use super::tip::Tipped;
-        let Segmented { items, enabled, again, keyboard } = self;
+        let Segmented { items, enabled, again, keyboard, stops } = self;
         let (h, lit) = (u(H - 2.), p.text);
+        let mut stops = stops.into_iter();
         div().flex().flex_none().flex_wrap().gap(u(2.)).p(u(2.)).rounded(u(7.)).bg(p.well).shadow(sunk(p)).children(items.into_iter().map(
             |s| {
-                let g = gel_of(p, Kind::Gel, enabled);
+                let g = if enabled { Gel::segment(p) } else { Gel::neutral(p) };
                 let fg = match (enabled, s.on) {
                     (false, _) => off_text(p),
                     (true, true) => g.text,
@@ -255,6 +265,7 @@ impl Segmented {
                     .child(div().relative().child(s.label));
                 let sel = s.id.clone();
                 let click = s.on_click;
+                let stop = stops.next();
                 div()
                     .id(id_of(&s.id))
                     .selector(move || sel.clone())
@@ -264,7 +275,11 @@ impl Segmented {
                     .child(face)
                     .when_some(s.tip.filter(|_| tips), |d, lines| d.tip(true, p, lines))
                     .when(enabled && (again || !s.on), |d| {
-                        d.when(keyboard, |d| d.focusable().tab_stop(true)).on_click(move |_: &ClickEvent, window, cx| {
+                        d.when(keyboard, |d| match stop {
+                            Some(stop) => d.track_focus(&stop),
+                            None => d.focusable().tab_stop(true),
+                        })
+                        .on_click(move |_: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             click(window, cx)
                         })
@@ -303,22 +318,11 @@ pub fn primary(id: &str, p: &Palette, label: impl Into<SharedString>, enabled: b
 
 /// A few choices joined in one row, each `{id}-{i}`.
 pub fn segmented(id: &str, p: &Palette, choices: Vec<(SharedString, bool, OnClick)>, enabled: bool) -> Div {
-    segmented_tipped(id, p, choices.into_iter().map(|(label, on, f)| (label, on, f, None)).collect(), enabled, false)
-}
-
-/// The same, a choice with a hint showing it as its tooltip where `tips`.
-pub fn segmented_tipped(
-    id: &str,
-    p: &Palette,
-    choices: Vec<(SharedString, bool, OnClick, Option<SharedString>)>,
-    enabled: bool,
-    tips: bool,
-) -> Div {
     let mut row = Segmented::new().enabled(enabled);
-    for (i, (label, on, on_click, hint)) in choices.into_iter().enumerate() {
-        row = row.segment(Segment { id: format!("{id}-{i}"), label, on, tip: hint.map(|h| vec![h]), on_click });
+    for (i, (label, on, on_click)) in choices.into_iter().enumerate() {
+        row = row.segment(Segment { id: format!("{id}-{i}"), label, on, tip: None, on_click });
     }
-    row.render(p, tips)
+    row.render(p, false)
 }
 
 /// Words to click in a line of text: bold, in the text's color, which body

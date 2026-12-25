@@ -30,7 +30,7 @@ use std::time::Instant;
 /// (`Settings::max_helpers`), and the range they may set it in: each place is
 /// a turn running, its CLI process and its tokens. A value past the range, in
 /// a file written by hand, is held to it where it is read.
-pub(crate) const HELPERS_DEFAULT: u32 = 32;
+pub(crate) const HELPERS_DEFAULT: u32 = luna_window::starts::MAX_HELPERS;
 pub(crate) const HELPERS_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 
 /// The most sessions one line may have at work under its top chat, as the
@@ -38,8 +38,14 @@ pub(crate) const HELPERS_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 /// settings file's stamp: called before any lock is held. The helpers' gate
 /// reads it from there (background/places.rs `set_most`).
 pub(crate) fn max_descendants() -> usize {
-    let most = crate::settings::get().max_helpers.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()) as usize;
-    crate::background::set_most(most);
+    let known = crate::settings::known();
+    let most = known.as_ref().map_or(HELPERS_DEFAULT, |s| s.max_helpers);
+    let most = most.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()) as usize;
+    // The default is not kept for the person's number: nothing starts until
+    // that is read (`crate::starts`), and then it counts at once.
+    if known.is_ok() {
+        crate::background::set_most(most);
+    }
     most
 }
 
@@ -397,8 +403,8 @@ pub struct Spawned {
     /// With `account` as a list: the one taken, and why not the ones before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_choice: Option<AccountChoice>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) skipped_project_hooks: Vec<crate::codex::project_hooks::SkippedHook>,
+    #[serde(flatten)]
+    pub(super) skipped: crate::codex::project_hooks::Skipped,
 }
 
 /// Why a spawn stopped where it did.
@@ -498,6 +504,7 @@ pub(super) fn through_operator(
         from: need.child.from.clone(),
         account: Some(account.clone()),
         folder: Some(folder.clone()),
+        changes: Vec::new(),
     };
     let still = || !canceled() && stands(&reg().lock().unwrap_or_else(|e| e.into_inner()), caller);
     match operator::ask(question, &still) {
@@ -524,6 +531,9 @@ pub(super) fn spawn_with(
     if params.prompt.trim().is_empty() {
         return Err("prompt is required".into());
     }
+    // Before an account is chosen or the operator asked: which accounts are
+    // closed to agents is not known.
+    crate::starts::settings_known()?;
     // Kept on disk with the spawn, and read back as it was asked: never as keys.
     plain_text(&params.prompt)?;
     // A blank folder is none named, as `luna_account_get` has it.
@@ -577,7 +587,7 @@ pub(super) fn spawn_with(
         refuse_luna(&project)?;
         in_worktree = params.folder.replace(project);
     }
-    let allowed = allowed_account_dirs();
+    let allowed = allowed_account_dirs()?;
     let (one, list) = match params.account.take() {
         Some(AccountAsk::One(name)) => (Some(name), None),
         Some(AccountAsk::List(names)) => (None, Some(names)),
@@ -685,7 +695,8 @@ pub(super) fn spawn_is(request: u64, id: &str) -> Result<(), String> {
 }
 
 /// The helpers' settings the window shows: how many places a line has
-/// (`max_descendants`) and the range it may be set in.
+/// (`max_descendants`), the range it may be set in, and whether chats may
+/// read and change Luna's settings.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperSettings {
@@ -693,15 +704,21 @@ pub struct HelperSettings {
     pub min: u32,
     pub max: u32,
     pub delegate_auto_compact_tokens: u32,
+    pub agent_settings: bool,
 }
 
 pub fn helper_settings() -> HelperSettings {
-    let s = crate::settings::get();
+    helper_settings_of(&crate::settings::get())
+}
+
+/// As they are in force: a number out of its range in the file is held to it.
+pub(crate) fn helper_settings_of(s: &crate::settings::Settings) -> HelperSettings {
     HelperSettings {
         max_helpers: s.max_helpers.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()),
         min: *HELPERS_RANGE.start(),
         max: *HELPERS_RANGE.end(),
         delegate_auto_compact_tokens: crate::settings::delegate_auto_compact_tokens(s.delegate_auto_compact_tokens).unwrap_or(0),
+        agent_settings: s.agent_settings,
     }
 }
 
@@ -711,15 +728,26 @@ pub fn set_delegate_auto_compact_tokens(tokens: u32) -> Result<HelperSettings, S
     Ok(helper_settings())
 }
 
+pub fn set_agent_settings(on: bool) -> Result<HelperSettings, String> {
+    crate::settings::update(|s| s.agent_settings = on)?;
+    crate::log::info("agents", &format!("chats may read and change Luna's settings: {on}"));
+    Ok(helper_settings())
+}
+
 /// More places are more processes under one chat, each its CLI and its tokens.
 pub fn set_max_helpers(n: u32) -> Result<HelperSettings, String> {
     let n = n.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end());
     crate::settings::update(|s| s.max_helpers = n)?;
     crate::log::info("agents", &format!("places on a line: {n}"));
-    // More of them: turns waiting for one start now.
-    crate::background::set_most(n as usize);
-    crate::background::wake();
+    max_helpers_changed();
     Ok(helper_settings())
+}
+
+/// The saved number is in force, whoever saved last; with more, turns waiting
+/// for a place start now.
+pub(crate) fn max_helpers_changed() {
+    max_descendants();
+    crate::background::wake();
 }
 
 #[cfg(test)]
@@ -776,7 +804,7 @@ mod tests {
     #[test]
     fn a_spawn_result_is_an_id_and_count_for_one_account() {
         let mut spawned =
-            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped_project_hooks: Vec::new() };
+            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped: Default::default() };
         assert_eq!(serde_json::json!(spawned), serde_json::json!({ "id": "helper", "sameFolder": 0 }));
         for mode in ["cli", "closed", "luna"] {
             spawned.mode_from = Some(mode);
@@ -787,8 +815,8 @@ mod tests {
     #[test]
     fn a_spawn_result_distinguishes_an_uninspected_hook_path_from_no_skips() {
         let report = crate::codex::project_hooks::for_run("", "relative", None, true);
-        let spawned =
-            Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped_project_hooks: report.skipped };
+        let skipped = crate::codex::project_hooks::Skipped { project: report.skipped, library: Vec::new() };
+        let spawned = Spawned { id: "helper".into(), same_folder: 0, mode_from: None, account_choice: None, skipped };
         assert!(serde_json::json!(spawned)["skippedProjectHooks"].as_array().unwrap().contains(&serde_json::json!({
             "reason": "hooks not inspected: working directory: a path is not a plain local absolute path"
         })));
@@ -902,6 +930,45 @@ mod tests {
 
         assert!(go(["one", "one"], true).contains("withdrawn"), "its call was given up on");
         assert!(open_for_test(caller).is_empty());
+        forget(caller);
+    }
+
+    /// With the settings never read, which accounts are closed to agents is not
+    /// known: a lead and a helper are refused on any, none is listed, and
+    /// text for a helper is not taken. Once they read, the closed one stays so.
+    #[test]
+    fn unread_settings_refuse_a_spawn_and_list_no_account() {
+        use crate::agents::list::account_list;
+        use crate::settings::{OwnSettings, UNREAD};
+        let own = OwnSettings::new("spawns", Some(OwnSettings::CUT));
+        let (caller, helper) = ("unread-top", "unread-helper");
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc", None, true, serde_json::json!({}));
+        register(helper, Provider::Claude, "C:\\p", "C:\\acc", Some(caller), false, serde_json::json!({}));
+        crate::background::idle_for_test(helper, Provider::Claude, 1, false);
+        let named = |why: &str| assert!(why.starts_with(UNREAD) && why.contains("settings.json"), "{why}");
+        for provider in [Provider::Claude, Provider::Codex] {
+            for tools in [true, false] {
+                for account in [None, Some("closed")] {
+                    let params: SpawnParams = serde_json::from_value(serde_json::json!({
+                        "prompt": "go", "provider": provider.as_str(), "tools": tools, "account": account,
+                    }))
+                    .unwrap();
+                    named(&spawn(caller, params).err().unwrap());
+                }
+            }
+        }
+        named(&allowed_account_dirs().err().unwrap());
+        named(&account_list(None).err().unwrap());
+        named(&crate::agents::send(caller, helper, "go on", false, None, true).err().unwrap());
+
+        for name in ["open", "closed"] {
+            std::fs::create_dir_all(own.dir.join("accounts/anthropic").join(name)).unwrap();
+        }
+        own.write(&serde_json::json!({ "accountsRoot": own.dir.join("accounts"), "agentBlockedAccounts": ["claude/closed"] }).to_string());
+        let listed: Vec<_> = account_list(None).unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(listed, ["open"]);
+        crate::background::gone_for_test(helper);
+        forget(helper);
         forget(caller);
     }
 

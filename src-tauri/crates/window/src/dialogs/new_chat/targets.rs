@@ -3,7 +3,7 @@
 //! creates three different entities.
 use super::*;
 use crate::dialogs::Dialog;
-use crate::kit::Tipped;
+#[cfg(any(test, luna_test, feature = "shots"))]
 use crate::workspace::EnvironmentStart;
 use crate::{dto::LinkState, identity::Target};
 use gpui::App;
@@ -46,7 +46,8 @@ impl NewChat {
             .is_some_and(|m| m.workspace == self.models.workspace && Stage::of(&m, cx) == Stage::Ready)
     }
 
-    // Only the open dialog, or the one a helper's request is over, can hand
+    // Only the open dialog, one a helper's request is over or a panel is up
+    // in the place of, can hand
     // over to a fresh draft. This also keeps
     // delayed callbacks from reopening a closed dialog or replacing a newer one.
     fn replace(&mut self, models: Models, cx: &mut Context<Self>) -> Option<Entity<Self>> {
@@ -86,7 +87,12 @@ impl NewChat {
         cx.notify();
     }
 
+    /// Another place. One that is stopped stays so: its page offers Start
+    /// (`start_place`).
     pub(in crate::dialogs) fn choose_target(&mut self, models: Models, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
         let same = self.models.workspace == models.workspace;
         if self.creating
             || self.stage == Stage::Retired
@@ -96,93 +102,27 @@ impl NewChat {
         {
             return;
         }
-        let stopped = models.core.read(cx).link().state == LinkState::Stopped && matches!(models.host.binding().target, Target::Docker(_));
-        let Some(next) = self.replace(models.clone(), cx) else { return };
+        let by_key = self.keys.by_key;
+        let Some(next) = self.replace(models, cx) else { return };
         if let Some(layer) = self.layer.upgrade() {
             let focus = layer.read(cx).focus.clone();
             focus.focus(window, cx);
         }
-        if !stopped || models.workspace.read(cx).environment_start.pending() {
+        // The keyboard stays with the places, which the fresh page draws anew.
+        if by_key {
+            next.update(cx, |v, cx| v.keep_keyboard(window, cx));
+        }
+    }
+
+    /// Start: the stopped environment this page is for.
+    pub(in crate::dialogs) fn start_place(&mut self, cx: &mut Context<Self>) {
+        if self.creating || self.stage == Stage::Retired {
             return;
         }
-        let owner = self.layer.clone();
-        let new = next.downgrade();
-        let wanted = move |cx: &App| owner.upgrade().zip(new.upgrade()).is_some_and(|(l, new)| l.read(cx).keeps(new.entity_id()));
-        crate::settings::start_environment(models, cx, wanted);
-    }
-
-    pub(super) fn targets(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Option<Div> {
-        let targets = &cx.global::<crate::Targets>().0;
-        if targets.len() == 1 && self.origin.target() == &Target::ThisPc {
-            return None;
-        }
-        let mut row =
-            div().flex().flex_none().flex_wrap().items_center().gap(u(6.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Target"));
-        for (i, (name, models)) in targets.iter().enumerate() {
-            let selected = models.workspace == self.models.workspace;
-            let pending = models.workspace.read(cx).environment_start.pending();
-            let core = models.core.read(cx);
-            let link = core.link().state;
-            let enabled = !self.creating && !(selected && pending);
-            // A button that is off is gray as it is.
-            let dim = link != LinkState::Up && enabled;
-            let label = div()
-                .flex()
-                .items_center()
-                .gap(u(6.))
-                .child(div().max_w(u(260.)).truncate().opacity(if dim { 0.6 } else { 1. }).child(name.clone()))
-                .children(if let Some(status) = core.expected_shutdown {
-                    Some(status)
-                } else if pending {
-                    Some("Starting…")
-                } else if link == LinkState::Stopped {
-                    Some("Start")
-                } else if link != LinkState::Up {
-                    Some(crate::link_label(models, cx))
-                } else {
-                    None
-                });
-            let pick = models.clone();
-            row = row.child(
-                ui::Button::new(format!("newchat-target-{i}"), label)
-                    .on(selected)
-                    .enabled(enabled)
-                    .on_click_rc(self.act(cx, move |v, window, cx| {
-                        // A button shown for a live target never doubles as Start.
-                        if pick.core.read(cx).link().state == link {
-                            v.choose_target(pick.clone(), window, cx);
-                        }
-                    }))
-                    .render(p)
-                    .tip(tips, p, vec![name.clone().into()]),
-            );
-        }
-        Some(row)
-    }
-
-    pub(super) fn progress(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let Some(name) = crate::target_name(self.origin.target(), cx) else {
-            return ui::alert(p, Tone::Trouble, "This environment was removed. Choose another target.");
-        };
-        let core = self.models.core.read(cx);
-        let link = core.link();
-        if let Some(status) = core.expected_shutdown {
-            return ui::note(p, format!("{name} · {status}"));
-        }
-        let status = match &self.models.workspace.read(cx).environment_start {
-            EnvironmentStart::Starting => format!("Starting {name}…"),
-            EnvironmentStart::Attaching { .. } => format!("Connecting to {name}…"),
-            EnvironmentStart::Failed(why) if link.state != LinkState::Starting => {
-                return ui::alert(
-                    p,
-                    Tone::Trouble,
-                    format!("Could not open {name}. {why} No chat was created. Choose a target to try again."),
-                );
-            }
-            _ if link.state == LinkState::Stopped => return ui::note(p, format!("{name} is stopped. Choose Start to connect.")),
-            _ => return ui::note(p, self.connection_hint(name, cx)),
-        };
-        ui::alert(p, Tone::Working, format!("{status} Cancel to leave without creating a chat. The environment may finish starting."))
+        let (owner, me) = (self.layer.clone(), cx.weak_entity());
+        let wanted = move |cx: &App| owner.upgrade().zip(me.upgrade()).is_some_and(|(l, me)| l.read(cx).keeps(me.entity_id()));
+        crate::environments::start_environment(self.models.clone(), cx, wanted);
+        cx.notify();
     }
 
     pub(in crate::dialogs) fn connection_hint(&self, name: &str, cx: &App) -> String {
@@ -194,7 +134,7 @@ impl NewChat {
         if cx.global::<crate::Targets>().0.len() == 1 {
             return format!("Waiting for {name} to connect…");
         }
-        format!("{name} · {status} — wait for a connection or choose another target.")
+        format!("{name} · {status} — wait for a connection or choose another place.")
     }
 
     #[cfg(any(test, luna_test, feature = "shots"))]

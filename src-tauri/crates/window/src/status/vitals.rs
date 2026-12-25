@@ -208,6 +208,9 @@ pub struct Vitals {
     /// Why the last Cancel (a disarm) failed, until the rule is seen
     /// disarmed: the chip says so and offers Retry.
     cancel_failed: Option<String>,
+    /// Why the last change of the keep-awake switch was not made, until the
+    /// next one: said beside the switch, here and in Settings.
+    awake_failed: Option<String>,
     clis: Vec<CliStatus>,
     accounts: Vec<Usage>,
     blocked: Vec<String>,
@@ -335,6 +338,7 @@ impl Vitals {
             power_known: false,
             power_rev: 0,
             cancel_failed: None,
+            awake_failed: None,
             clis: Vec::new(),
             accounts: Vec::new(),
             blocked: Vec::new(),
@@ -439,6 +443,24 @@ impl Vitals {
         self.take_blocked(blocked, cx);
     }
 
+    /// Asked at each poll, and as soon as a chat changed them.
+    pub fn read_blocked(&mut self, cx: &mut Context<Self>) {
+        if !self.core_up(cx) {
+            return;
+        }
+        let scope = Attachment::capture(&self.host);
+        let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
+        self.blocked_lookup = Some(cx.spawn(async move |this, cx| {
+            if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
+                let _ = this.update(cx, |this, cx| {
+                    if scope.ensure_current().is_ok() {
+                        this.take_blocked(blocked, cx);
+                    }
+                });
+            }
+        }));
+    }
+
     fn take_blocked(&mut self, blocked: Vec<String>, cx: &mut Context<Self>) {
         if self.blocked != blocked {
             self.blocked = blocked;
@@ -506,6 +528,11 @@ impl Vitals {
     /// The orphan whose Kill was clicked once, by id.
     pub fn kill_one_asked(&self) -> Option<&str> {
         self.kill_one.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Why the keep-awake switch stayed as it was.
+    pub fn awake_failed(&self) -> Option<&str> {
+        self.awake_failed.as_deref()
     }
 
     /// A state of the power rule has come from the core that is up.
@@ -715,6 +742,7 @@ impl Vitals {
             // A Cancel that failed was for the old core's rule, and a yes to
             // Kill all, or to a row's Kill, for the old core's sessions.
             self.cancel_failed = None;
+            self.awake_failed = None;
             if self.confirm.take().is_some() | self.kill_one.take().is_some() {
                 self.notify(cx);
             }
@@ -792,17 +820,7 @@ impl Vitals {
                     return;
                 }
                 let Ok(todo) = this.update(cx, |this, cx| {
-                    let scope = scope.clone();
-                    let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
-                    this.blocked_lookup = Some(cx.spawn(async move |this, cx| {
-                        if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
-                            let _ = this.update(cx, |this, cx| {
-                                if scope.ensure_current().is_ok() {
-                                    this.take_blocked(blocked, cx);
-                                }
-                            });
-                        }
-                    }));
+                    this.read_blocked(cx);
                     this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>()
                 }) else {
                     return;
@@ -1139,6 +1157,11 @@ impl Vitals {
                 }
                 Err(e) => {
                     log::warn!("{command}: {e}");
+                    if command == cmd::SET_KEEP_AWAKE && epoch == this.epoch {
+                        this.awake_failed = Some(e);
+                        this.notify(cx);
+                        return;
+                    }
                     // A Cancel that did not reach the core leaves the rule
                     // armed there: said on the chip, with Retry, until the
                     // rule is seen disarmed.
@@ -1156,6 +1179,9 @@ impl Vitals {
 
     /// The keep-awake switch.
     pub fn set_keep_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.awake_failed.take().is_some() {
+            self.notify(cx);
+        }
         self.power_call(cmd::SET_KEEP_AWAKE, json!({ "on": on }), cx);
     }
 
@@ -1309,6 +1335,11 @@ impl Vitals {
     /// and which sessions run, where the core's board is known.
     pub fn confirmation(&self, offer: &desktop::Offer, cx: &App) -> Confirmation {
         Confirmation { core: self.running_core(cx), keep: self.keeps_sessions(offer, cx), running: self.running_sessions() }
+    }
+
+    /// How many sessions the core's board has; None where it is not known.
+    pub(crate) fn running(&self) -> Option<usize> {
+        self.power_known.then_some(self.power.summary.sessions.len())
     }
 
     /// The sessions on the core's board, by id, sorted; None where the board

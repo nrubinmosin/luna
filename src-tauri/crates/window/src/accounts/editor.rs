@@ -779,12 +779,7 @@ impl Render for ConfigEditor {
             .gap(u(6.))
             .p(u(10.))
             .children(conflict)
-            .children(
-                self.file
-                    .as_ref()
-                    .filter(|f| f.will_overwrite_on_sync)
-                    .map(|_| ui::alert(p, Tone::Attention, "Sync can replace this file with the parent account's settings.")),
-            )
+            .children(self.file.as_ref().filter(|f| f.will_overwrite_on_sync).map(|_| ui::alert(p, Tone::Attention, super::COPIED)))
             .child(toolbar)
             .child(
                 div().flex_1().min_h_0().child(
@@ -860,7 +855,8 @@ impl Render for ConfigEditor {
                 title: title.into(),
                 body: body.into(),
                 yes: yes.into(),
-                on_yes: self.act(cx, Self::confirm),
+                danger: false,
+                on_yes: Some(self.act(cx, Self::confirm)),
                 on_no: self.act(cx, |v, _, cx| {
                     v.question = None;
                     cx.notify();

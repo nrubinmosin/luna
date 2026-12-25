@@ -58,8 +58,16 @@ pub(super) fn instructions_audience(lib: &LibrarySettings, name: &str) -> Audien
     lib.audience.instructions.get(name).copied().unwrap_or_default()
 }
 
-pub(super) fn skill_audience(lib: &LibrarySettings, name: &str) -> Audience {
+pub(crate) fn skill_audience(lib: &LibrarySettings, name: &str) -> Audience {
     lib.audience.skills.get(name).copied().unwrap_or_default()
+}
+
+pub(crate) fn set_skill_audience(lib: &mut LibrarySettings, name: &str, audience: Audience) {
+    if audience.is_every() {
+        lib.audience.skills.remove(name);
+    } else {
+        lib.audience.skills.insert(name.into(), audience);
+    }
 }
 
 /// Whether the instructions `name` are laid into accounts: every session's
@@ -303,7 +311,7 @@ pub(super) fn audience_change(
 }
 
 /// An account of `provider` called `name`, for `stand_ins`.
-fn stand_in(provider: Provider, name: &str) -> AccountInfo {
+pub(super) fn stand_in(provider: Provider, name: &str) -> AccountInfo {
     AccountInfo { provider, name: name.into(), path: String::new() }
 }
 
@@ -348,10 +356,12 @@ pub fn library_set_audience(entry: Entry, audience: Audience) -> Result<Overview
                 return;
             }
         }
-        let map = if skill { &mut l.audience.skills } else { &mut l.audience.instructions };
+        if skill {
+            return set_skill_audience(l, &name, audience);
+        }
         match audience.is_every() {
-            true => map.remove(&name),
-            false => map.insert(name.clone(), audience),
+            true => l.audience.instructions.remove(&name),
+            false => l.audience.instructions.insert(name.clone(), audience),
         };
     })?;
     if let Some(why) = refused {

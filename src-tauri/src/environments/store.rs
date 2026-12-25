@@ -10,6 +10,13 @@ pub(super) const LEGACY: &str = "This environment was made by an older Luna vers
 pub(crate) const DIRECTORY: &str = "docker-environments";
 const REGISTRY: &str = "registry.json";
 const LOCK: &str = "registry.lock";
+/// How long a journal is tried again while a program holds it open
+/// (`persist`), with `registry.lock` held.
+const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a transaction waits for another's: longer than one may be held up
+/// by such a program. No window waits here: each of its requests has a thread
+/// of its own in the core.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
@@ -17,6 +24,8 @@ const SCHEMA: u32 = 6;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 const FAILURES: &str = "lifecycleFailures";
 const GRANTS: &str = "grants";
+const REPLACED: &str = "replacedImages";
+const REMOVED: &str = "removedEnvironments";
 #[cfg(windows)]
 const BIND_RESERVATIONS: &str = "hostBindReservations";
 
@@ -64,6 +73,40 @@ fn grants(extra: &Extra) -> EnvironmentGrants {
         .collect()
 }
 
+/// An image an update replaced, until it is cleaned away (update_driver.rs
+/// `clean_images`). In the save that replaces it: whatever ends the core after
+/// that, the next look finds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ReplacedImage {
+    pub engine: String,
+    pub id: String,
+    pub digest: String,
+}
+
+/// An environment removed or forgotten here: what Docker still has of it
+/// belongs to no Luna, which the entries alone no longer say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Removed {
+    pub engine: String,
+    pub id: String,
+}
+
+fn rows<T: serde::de::DeserializeOwned>(extra: &Extra, key: &str) -> Vec<T> {
+    let rows = extra.get(key).and_then(serde_json::Value::as_array).into_iter().flatten();
+    rows.filter_map(|row| serde_json::from_value(row.clone()).ok()).collect()
+}
+
+/// Adds `row` to a list that stays short whatever becomes of its engines: the
+/// oldest go first.
+fn note<T: Serialize + serde::de::DeserializeOwned + PartialEq>(extra: &mut Extra, key: &str, row: T) -> Result<(), String> {
+    let mut all = rows::<T>(extra, key);
+    all.retain(|kept| *kept != row);
+    all.push(row);
+    all.drain(..all.len().saturating_sub(64));
+    extra.insert(key.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LifecycleFailures {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,13 +128,19 @@ fn failures(extra: &Extra) -> Failures {
         extra.get(FAILURES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
     rows.into_iter()
         .map(|(id, row)| {
-            let row = match row {
+            let mut row = match row {
                 Stored::Previous { removal: true, message } => LifecycleFailures { remove: Some(message), ..Default::default() },
                 Stored::Previous { removal: false, message } => LifecycleFailures { stop: Some(message), ..Default::default() },
                 Stored::Current(row) => row,
             };
+            // Earlier builds kept a refusal as work ran, which no longer
+            // says how it is.
+            for why in [&mut row.stop, &mut row.remove] {
+                why.take_if(|why| luna_window::held_by_work(why));
+            }
             (id, row)
         })
+        .filter(|(_, row)| *row != LifecycleFailures::default())
         .collect()
 }
 
@@ -445,6 +494,19 @@ impl Store {
         }
     }
 
+    /// Gives an environment a right, where `check` allows it and it is not
+    /// being removed.
+    pub fn give_grants(
+        root: &Path,
+        id: &super::EnvironmentId,
+        check: impl FnOnce(&Entry) -> bool,
+        edit: impl FnOnce(&mut Grants) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Self::edit_grants(root, id, |entry| entry.removal.is_none() && check(entry), edit)
+    }
+
+    /// Changes what an environment may use, where `check` allows it. A right
+    /// is taken back from any; one is given by `give_grants`.
     pub fn edit_grants(
         root: &Path,
         id: &super::EnvironmentId,
@@ -452,8 +514,8 @@ impl Store {
         edit: impl FnOnce(&mut Grants) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut store = Self::open(root)?;
-        if !store.entries.iter().find(|e| e.record.id == *id && e.removal.is_none()).is_some_and(check) {
-            return Err("The Docker environment changed. Check Settings again.".into());
+        if !store.entries.iter().find(|e| e.record.id == *id).is_some_and(check) {
+            return Err("The Docker environment changed. Look at it again in Environments.".into());
         }
         let mut all = grants(&store.extra);
         let grant = all.entry(id.as_str().into()).or_default();
@@ -509,6 +571,28 @@ impl Store {
         store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
         store.save()
     }
+    /// The images updates replaced, and the environments removed.
+    pub(super) fn leftovers(root: &Path) -> Result<(Vec<ReplacedImage>, Vec<Removed>), String> {
+        let extra = Self::read(root)?.current()?.extra;
+        let images = rows::<ReplacedImage>(&extra, REPLACED).into_iter().filter(|image| digest(&image.id) && digest(&image.digest));
+        Ok((images.collect(), rows(&extra, REMOVED)))
+    }
+
+    /// Takes off the lists what is no longer on the engine.
+    pub(super) fn cleaned(root: &Path, images: &[ReplacedImage], removed: &[Removed]) -> Result<(), String> {
+        if images.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let mut store = Self::open(root)?;
+        let mut left = rows::<ReplacedImage>(&store.extra, REPLACED);
+        left.retain(|image| !images.contains(image));
+        store.extra.insert(REPLACED.into(), serde_json::to_value(left).map_err(|why| why.to_string())?);
+        let mut left = rows::<Removed>(&store.extra, REMOVED);
+        left.retain(|environment| !removed.contains(environment));
+        store.extra.insert(REMOVED.into(), serde_json::to_value(left).map_err(|why| why.to_string())?);
+        store.save()
+    }
+
     /// Settings only needs the last committed registry. The writer renames
     /// whole files into place, so an attach holding the lock cannot hide
     /// either the selected target or the route back to This PC.
@@ -539,7 +623,7 @@ impl Store {
         let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
         // Only short registry transactions wait for another commit.
         // Never wait on a target lock while holding registry.lock.
-        let lock = StoreLock::acquire(&path.join(LOCK), false, 300)?;
+        let lock = StoreLock::acquire(&path.join(LOCK), false, LOCK_WAIT.as_millis() as u64)?;
         let Registry { entries, extra, .. } = Self::load(&dir)?.current()?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
@@ -666,7 +750,7 @@ impl Store {
         let result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;
-            self.dir.rename(&self.dir, &file, &name, destination, true)?;
+            persist(|| self.dir.rename(&self.dir, &file, &name, destination, true))?;
             #[cfg(unix)]
             self.dir.sync()?;
             Ok(())
@@ -676,6 +760,38 @@ impl Store {
         }
         result.map_err(|e| e.to_string())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For this test thread: no journal is replaced, as a program that holds
+    /// it open for longer than Luna waits refuses it on Windows.
+    pub(super) static NO_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `replace`, tried for `REPLACE_WAIT` while Windows refuses it: it does so
+/// while anyone has the file open, however shared, and Luna itself reads the
+/// registry without its lock (`snapshot`). A reader holds it for a moment
+/// only, and a receipt that is not written leaves an operation in Docker half
+/// recorded.
+fn persist(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    if NO_REPLACE.get() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let until = std::time::Instant::now() + REPLACE_WAIT;
+    loop {
+        match replace() {
+            Err(e) if held_open(&e) && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+}
+
+/// `ERROR_ACCESS_DENIED`, which a rename onto an open file gets, or
+/// `ERROR_SHARING_VIOLATION`.
+fn held_open(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
 }
 
 /// Long operations keep just one receipt and its maintenance lock. Each
@@ -708,7 +824,7 @@ impl Target {
             .iter()
             .any(|e| e.record.name == entry.record.name || e.record.volume == entry.record.volume || e.record.id == entry.record.id)
         {
-            return Err("The environment was already registered. Check Settings again.".into());
+            return Err("The environment was already registered. See it in Environments.".into());
         }
         let target = Self::lock(root, entry)?;
         store.entries.push(target.entry.clone());
@@ -738,6 +854,12 @@ impl Target {
             return Err("The sidecar receipt does not match this environment.".into());
         }
         let (mut store, i) = self.current()?;
+        let before = &store.entries[i];
+        // A test build's local image is the developer's.
+        if before.ready && before.record.image_digest != self.entry.record.image_digest && before.record.image_version != 0 {
+            let (engine, id, digest) = (before.record.engine_id.clone(), before.image_id.clone(), before.record.image_digest.clone());
+            note(&mut store.extra, REPLACED, ReplacedImage { engine, id, digest })?;
+        }
         store.entries[i] = self.entry.clone();
         store.save()?;
         self.committed = serde_json::to_vec(&self.entry).map_err(|e| e.to_string())?;
@@ -749,7 +871,8 @@ impl Target {
         if store.entries.iter().any(|e| e.source().is_some_and(|(id, _)| id == &self.entry.record.id)) {
             return Err("The replacement still needs its source archive.".into());
         }
-        store.entries.remove(i);
+        let gone = store.entries.remove(i).record;
+        note(&mut store.extra, REMOVED, Removed { engine: gone.engine_id, id: gone.id.as_str().into() })?;
         let mut all = failures(&store.extra);
         if all.remove(self.entry.record.id.as_str()).is_some() {
             store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
@@ -835,6 +958,33 @@ mod tests {
     }
 
     #[test]
+    fn a_right_is_taken_back_from_an_environment_whose_removal_broke_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut entry = super::super::driver::test_creation_entry("work");
+        entry.volume_created = Some("then".into());
+        entry.removal = Some(Removal { nonce: "a".repeat(32), phase: RemovalPhase::RemovingVolume, extra: Extra::new() });
+        let id = entry.record.id.clone();
+        drop(Target::insert(root, entry).unwrap());
+        let mut store = Store::open(root).unwrap();
+        store.extra.insert(GRANTS.into(), serde_json::json!({(id.as_str()):{"hostRead":[r"D:\fixtures"]}}));
+        store.save().unwrap();
+        drop(store);
+        let folder = r"E:\fixtures".to_owned();
+        #[cfg(windows)]
+        assert!(super::super::host_read::give(root, &id, folder.clone()).is_err(), "no folder is given to it");
+        let entry = Store::snapshot(root).unwrap().remove(0);
+        assert!(super::super::approvals::keep(root, &entry, vec![], vec![folder]).is_err(), "nor what an approval remembers");
+        assert_eq!(Store::grants(root).unwrap()[id.as_str()].host_read, [r"D:\fixtures"]);
+        let taken = |grants: &mut Grants| {
+            grants.host_read.clear();
+            Ok(())
+        };
+        Store::edit_grants(root, &id, |_| true, taken).unwrap();
+        assert!(Store::grants(root).unwrap()[id.as_str()].host_read.is_empty());
+    }
+
+    #[test]
     fn lifecycle_failure_survives_reopen_until_its_goal_is_verified() {
         use super::super::{coordinator::record_lifecycle, driver::lifecycle::Action};
         let dir = tempfile::tempdir().unwrap();
@@ -856,6 +1006,13 @@ mod tests {
         drop(reopened);
         Store::note_lifecycle(root, &id, true, None).unwrap();
         assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+        // A refusal as work runs is over with that work, so none is kept.
+        let busy = super::super::update::BUSY;
+        let refused = record_lifecycle::<()>(root, &id, Action::Stop, || Err(format!("luna relay: maintenance refused: {busy}")));
+        assert_eq!(refused.unwrap_err(), busy);
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+        Store::note_lifecycle(root, &id, false, Some(busy)).unwrap();
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty(), "one an earlier build kept");
         Store::note_lifecycle(root, &id, true, Some("Still busy")).unwrap();
         Target::open(root, &id).unwrap().remove().unwrap();
         assert!(Store::lifecycle_failures(root).unwrap().is_empty());
@@ -1107,6 +1264,64 @@ mod tests {
         drop(file);
         drop(store);
         assert_eq!(Store::open(root.path()).err().unwrap(), "wrong Docker environment registry schema or build flavor");
+    }
+
+    /// Any reader keeps Windows from replacing the file, Luna's own among
+    /// them (held.rs `open_file` shares all there is).
+    #[cfg(windows)]
+    #[test]
+    fn a_registry_a_program_holds_open_is_written_once_it_lets_go() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.save().unwrap();
+        let path = root.path().join(DIRECTORY).join(REGISTRY);
+        let before = std::fs::read(&path).unwrap();
+        let hold = || store.dir.open_file(REGISTRY).unwrap().unwrap();
+
+        let reader = hold();
+        let refused = store.replace(REGISTRY, b"next").unwrap_err();
+        assert!(refused.contains("(os error 5)"), "{refused}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a write that failed changes nothing");
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.iter().all(|name| !name.to_string_lossy().ends_with(".tmp")), "{left:?}");
+        drop(reader);
+
+        let reader = hold();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(reader);
+        });
+        store.replace(REGISTRY, b"next").unwrap();
+        letting_go.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    }
+
+    /// The first operation holds the registry's lock while it tries again; the
+    /// second is not refused for that, and neither undoes the other's work.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_operation_outwaits_one_held_up_by_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let [mut a, mut b] = ["a", "b"].map(|name| Target::insert(root, super::super::driver::test_creation_entry(name)).unwrap());
+        let reader = Dir::open_itself(&root.join(DIRECTORY)).unwrap().open_file(REGISTRY).unwrap().unwrap();
+        a.entry.volume_created = Some("first".into());
+        b.entry.volume_created = Some("second".into());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| a.save());
+            let lock = root.join(DIRECTORY).join(LOCK);
+            while StoreLock::take(&lock).is_ok() {
+                std::thread::yield_now();
+            }
+            let second = scope.spawn(|| b.save());
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            assert!(!first.is_finished() && !second.is_finished());
+            drop(reader);
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        let saved: Vec<_> = Store::snapshot(root).unwrap().into_iter().map(|e| e.volume_created.unwrap()).collect();
+        assert_eq!(saved, ["first", "second"]);
     }
 
     #[cfg(unix)]

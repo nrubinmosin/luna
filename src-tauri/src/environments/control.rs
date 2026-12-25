@@ -19,10 +19,11 @@ const REPLY: u8 = 8;
 const LIMIT: usize = 4096;
 const NAMED_REFUSAL: u16 = 4;
 const ENVIRONMENT_FACTS: u16 = 5;
-const VERSION: u16 = ENVIRONMENT_FACTS;
+const LIBRARY_HOOKS: u16 = 6;
+const VERSION: u16 = LIBRARY_HOOKS;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
-const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Update or Refresh.";
+const REFRESH: &str = "The guest control protocol is incompatible. This environment needs an update.";
 pub(super) const INVALID: &str = "Invalid guest control response.";
 pub(super) const CLOSED: &str = "The guest control relay closed.";
 const REFUSED: &str = "luna relay: maintenance refused: ";
@@ -115,6 +116,7 @@ enum Action {
     Quit { epoch: u64, persist: bool },
     Library { size: usize },
     EnvironmentFacts(Facts),
+    Hooks { size: usize },
     // Reserved for a future control protocol.
     Seed,
 }
@@ -159,6 +161,7 @@ enum Outcome {
     PowerCommitted,
     More,
     Library { size: usize },
+    Hooks { size: usize },
     FactsApplied,
     Applied(seed::Revision),
     Rejected(seed::Failure),
@@ -389,6 +392,22 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                     Err(_) => Outcome::Busy,
                 }
             }
+            Action::Hooks { size } if version >= LIBRARY_HOOKS => {
+                if size > crate::library::HOOKS_WIRE {
+                    return Err(invalid());
+                }
+                pipe.extend(crate::library::HOOKS_ANSWER);
+                let body = read_body(&mut pipe, OFFER, size)?;
+                match crate::library::hooks_respond(&body, connection) {
+                    Some(bytes) => {
+                        pipe.extend(crate::library::HOOKS_ANSWER);
+                        ipc::send(&mut pipe, REPLY, &Response { seq, result: Outcome::Hooks { size: bytes.len() } })?;
+                        write_body(&mut pipe, RECEIPT, &bytes)?;
+                        continue;
+                    }
+                    None => Outcome::Busy,
+                }
+            }
             Action::Activity { epoch, closing } if version >= 2 => match lease.pulse(epoch, closing) {
                 Some(pulse) => Outcome::Activity(pulse),
                 None => Outcome::Busy,
@@ -417,9 +436,12 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 let _ = ipc::send(&mut pipe, REPLY, &Response { seq, result: if clean { Outcome::Stopping } else { Outcome::Busy } });
                 crate::coreproc::leave("guest sessions ended by This PC");
             }
-            Action::Activity { .. } | Action::PowerCommit { .. } | Action::Quit { .. } | Action::EnvironmentFacts(_) | Action::Seed => {
-                Outcome::Unsupported
-            }
+            Action::Activity { .. }
+            | Action::PowerCommit { .. }
+            | Action::Quit { .. }
+            | Action::EnvironmentFacts(_)
+            | Action::Hooks { .. }
+            | Action::Seed => Outcome::Unsupported,
         };
         pipe.extend(Duration::from_secs(2));
         ipc::send(&mut pipe, REPLY, &Response { seq, result })?;
@@ -439,6 +461,7 @@ pub(super) struct Link {
     last_pulse: u64,
     library: Option<library::Cursor>,
     facts: Option<Facts>,
+    hooks: Option<crate::library::HookLink>,
     version: u16,
     reader: ChildStdout,
     writer: ChildStdin,
@@ -483,12 +506,14 @@ impl Link {
             power: false,
             library: None,
             facts: None,
+            hooks: None,
             build_matches: false,
             last_pulse: 0,
             version: 0,
             incarnation: String::new(),
             seq: 0,
         };
+        link.hooks = Some(crate::library::HookLink::new(id.as_str()));
         let open = Open::new(id);
         let welcome = link.exchange(OPEN, &open, ipc::RES, 7)?;
         // Unlike the window, control must still work for maintenance
@@ -544,7 +569,7 @@ impl Link {
     }
 
     pub fn library(&mut self, target: &str, name: &str) -> Result<String, String> {
-        let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs Refresh".into()) };
+        let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs an update".into()) };
         let _time = crate::diagnostics::time("library-exchange", "offer");
         let Ok(body) = library::outbound(target, &mut cursor, accepts_facts(self.version)) else {
             self.library = Some(library::Cursor::connected());
@@ -577,6 +602,29 @@ impl Link {
         }
         self.library = Some(library::Cursor::connected());
         Ok("Library failed · Guest Library unavailable, retrying".into())
+    }
+
+    /// The Library's hooks ticked for this environment, for a core that takes
+    /// them. An error is the connection's.
+    pub fn hooks(&mut self) -> Result<(), String> {
+        let Some(mut hooks) = self.hooks.take().filter(|_| self.version >= LIBRARY_HOOKS) else { return Ok(()) };
+        hooks.turn(|body| {
+            self.seq = self.seq.checked_add(1).ok_or(INVALID)?;
+            let seq = self.seq;
+            self.timed(crate::library::HOOKS_ANSWER.as_secs(), |w, r| {
+                ipc::send(w, ASK, &Request { seq, action: Action::Hooks { size: body.len() } })?;
+                write_body(w, OFFER, body)?;
+                let response: Response = receive(r, REPLY)?;
+                match response.result {
+                    _ if response.seq != seq => Err(invalid()),
+                    Outcome::Hooks { size } if size <= crate::library::HOOKS_WIRE => read_body(r, RECEIPT, size).map(Some),
+                    Outcome::Busy => Ok(None),
+                    _ => Err(invalid()),
+                }
+            })
+        })?;
+        self.hooks = Some(hooks);
+        Ok(())
     }
 
     fn ask(&mut self, action: Action) -> Result<Outcome, String> {
@@ -727,6 +775,16 @@ pub(super) fn maintenance_refused(error: &str) -> bool {
     error.starts_with(super::update::OUTSIDE_WORK) || error.contains(REFUSED)
 }
 
+/// An error as a person reads it: a refusal without the relay's mark and
+/// what Docker put before it, a silent Docker without its CLI's output.
+pub(super) fn in_words(error: String) -> String {
+    match error.split_once(REFUSED) {
+        Some((_, why)) => why.trim().to_owned(),
+        None if error.starts_with(super::driver::ENGINE_UNAVAILABLE) => "Docker Desktop does not answer.".into(),
+        None => error,
+    }
+}
+
 fn outside_process(detail: String) -> String {
     if detail.len() <= 280 && detail.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         format!("{}{}", super::update::OUTSIDE_WORK, detail)
@@ -751,6 +809,23 @@ mod tests {
         assert!(maintenance_refused(&error));
         assert!(maintenance_refused(&refused()));
         assert!(!maintenance_refused(INVALID));
+    }
+
+    #[test]
+    fn a_refusal_is_said_without_the_relays_mark() {
+        use super::super::update::{BUSY, OUTSIDE_WORK};
+        let relayed = format!("docker exec failed (exit code: 1): {}\n", refused());
+        for error in [refused(), relayed] {
+            assert_eq!(in_words(error), BUSY);
+        }
+        assert_eq!(in_words(INVALID.into()), INVALID);
+        let silent = format!("{} docker info failed (exit code: 1): no such pipe", super::super::driver::ENGINE_UNAVAILABLE);
+        assert_eq!(in_words(silent), "Docker Desktop does not answer.");
+        // The window knows a refusal by these words.
+        for why in [BUSY.to_owned(), format!("{OUTSIDE_WORK}sleep. Close it and retry.")] {
+            assert!(luna_window::held_by_work(&why), "{why}");
+        }
+        assert!(!luna_window::held_by_work(INVALID));
     }
 
     fn open() -> Open {
@@ -802,7 +877,8 @@ mod tests {
             (3, 9, true),
             (4, 9, true),
             (5, 9, true),
-            (6, 9, false),
+            (6, 9, true),
+            (7, 9, false),
             (2, 1, false),
         ] {
             let client = Open { min, max, ..open() };
@@ -824,7 +900,7 @@ mod tests {
             library: version >= 2,
         };
         assert_eq!(open().verify(reply(3, ipc::incarnation())).unwrap().1, 3);
-        assert!(open().verify(reply(6, ipc::incarnation())).is_err());
+        assert!(open().verify(reply(VERSION + 1, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());
         assert!(open().accept(None).is_err());
@@ -845,7 +921,7 @@ mod tests {
         let welcome = Open { max: client.max, ..open() }.accept(Some(client.guest.clone())).unwrap();
         let (_, version) = open().verify(welcome).unwrap();
         assert_eq!(version, NAMED_REFUSAL);
-        assert!(!accepts_facts(version));
+        assert!(!accepts_facts(version) && version < LIBRARY_HOOKS);
         assert!(accepts_facts(VERSION));
     }
 
@@ -964,7 +1040,7 @@ mod tests {
     #[test]
     fn a_control_socket_never_falls_through_to_commands_even_after_status() {
         let root = tempfile::tempdir().unwrap();
-        for cmd in ["delete_session", "open_url", "tools/call", "shutdown", "coordinate_environment"] {
+        for cmd in ["delete_session", "open_url", "tools/call", "shutdown", "coordinate_environment", "library_hook_approve"] {
             let (mut client, task) = connected(root.path());
             ipc::send(&mut client, ASK, &Request { seq: 1, action: Action::Status }).unwrap();
             let response: Response = receive(&mut client, REPLY).unwrap();
@@ -973,6 +1049,12 @@ mod tests {
             assert!(ipc::read_frame(&mut client).is_err());
             assert!(task.join().unwrap().is_err());
         }
+        // Nor is more read for the hooks than fits.
+        let (mut client, task) = connected(root.path());
+        let action = Action::Hooks { size: crate::library::HOOKS_WIRE + 1 };
+        ipc::send(&mut client, ASK, &Request { seq: 1, action }).unwrap();
+        assert!(ipc::read_frame(&mut client).is_err());
+        assert!(task.join().unwrap().is_err());
     }
 
     // Maintenance must see a process with no live panes, including the

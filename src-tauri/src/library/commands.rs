@@ -14,7 +14,9 @@ pub fn library_folder_overview() -> Result<Overview, String> {
     if crate::core_volume::root().is_none() {
         return Err("Environment folder placement requires a guest core.".into());
     }
-    library_overview()
+    let mut found = library_overview()?;
+    exchange::expect(&mut found);
+    Ok(found)
 }
 
 /// A name already changed by the operator. Carry only the guest's own
@@ -67,7 +69,9 @@ pub(crate) fn rename_folder_account(lib: &mut LibrarySettings, from: &str, to: &
 
 /// Lays the library out: everything that needs no asking.
 pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
-    let _guard = lock()?;
+    // Before the lock: the hooks take the accounts' first.
+    hooks_everywhere();
+    let _guard = lock_to_lay_out()?;
     if confirmation.is_some() && crate::core_volume::root().is_some() {
         return Err("Confirm guest inventory on This PC.".into());
     }
@@ -96,7 +100,7 @@ fn laid_out(when: &str) -> Option<Overview> {
             }
             if let Some(pending) = &o.removal_confirmation {
                 if failure_is_news(&o.root, &pending.message) {
-                    crate::log::warn("library", &format!("laying the library out {when}: {}", pending.message));
+                    crate::log::warn("library", &format!("laying the library out {when}: {}", pending.first_line()));
                 }
                 return None;
             }
@@ -218,13 +222,51 @@ pub fn library_set_instructions(name: String, accounts: Vec<String>) -> Result<O
 pub fn library_set_accounts(skill: String, accounts: Vec<String>) -> Result<Overview, String> {
     check_skill_name(&skill)?;
     let reach = tidy_reach(accounts)?;
-    change(|l| {
-        if reach.is_empty() {
-            l.skills.remove(&skill);
-        } else {
-            l.skills.insert(skill, reach);
+    change(|l| set_skill_reach(l, &skill, reach))
+}
+
+pub(crate) fn set_skill_reach(lib: &mut LibrarySettings, skill: &str, reach: Reach) {
+    if reach.is_empty() {
+        lib.skills.remove(skill);
+    } else {
+        lib.skills.insert(skill.into(), reach);
+    }
+}
+
+/// For a chat, the file of Luna's that keeps the Library from being read. Its
+/// name alone: the parser's words can quote it.
+pub(crate) fn unread_file() -> Option<String> {
+    let file = match crate::settings::get_checked() {
+        Err(_) => "settings.json",
+        Ok(s) => Ledger::read(&Dirs::for_source(s.library.source.as_deref())).err().map(|_| LEDGER_FILE)?,
+    };
+    Some(format!("{file} cannot be read, so no account is gone through. The user sees why in Library"))
+}
+
+/// `f` on the settings, for a chat that changes who gets `skills`, `saved`
+/// once they are saved, and the pass after it: with what `f` answers, why the
+/// accounts' copies of them are not all as the settings now say. The settings
+/// are saved all the same.
+pub(crate) fn change_reaches<T>(
+    skills: &[&str],
+    f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
+    saved: impl FnOnce(&T),
+) -> Result<(T, Option<String>), String> {
+    let (done, layout) = change_saying(f, saved)?;
+    if let Some(why) = unread_file() {
+        return Ok((done, Some(why)));
+    }
+    let left = match layout {
+        Err(e) => Some(e),
+        Ok(o) => {
+            let failed = o.places.iter().filter(|p| p.status == Status::Failed && p.skill.as_deref().is_some_and(|s| skills.contains(&s)));
+            o.source_problem
+                .or_else(|| failed.into_iter().find_map(|p| p.problem.clone()))
+                .or_else(|| o.removal_confirmation.map(|p| format!("It waits for the user, in Library: {}", p.first_line())))
+                .or_else(|| o.not_removed.into_iter().next())
         }
-    })
+    };
+    Ok((done, left))
 }
 
 /// Lists a folder, saying nothing of any skill yet, or takes it off the list
@@ -362,7 +404,7 @@ pub(super) fn widen_layout_error(o: &Overview, parent: &str) -> Option<String> {
     o.source_problem
         .clone()
         .or_else(|| missing().find(|p| p.status == Status::Failed).and_then(|p| p.problem.clone()))
-        .or_else(|| o.removal_confirmation.as_ref().map(|p| p.message.clone()))
+        .or_else(|| o.removal_confirmation.as_ref().map(|p| p.first_line().to_owned()))
         .or_else(|| {
             let place = missing().next()?;
             Some(place.problem.clone().unwrap_or_else(|| format!("{} could not be laid out ({:?})", place.dest, place.status)))
@@ -663,7 +705,7 @@ fn save_held(
             if !dirs.is_default || bytes.is_some() {
                 return Err(missing_folder(&dirs.root));
             }
-            match std::fs::create_dir(&dirs.root) {
+            match dirs.make_root() {
                 Ok(()) => Dir::open_itself(&dirs.root).map_err(at)?,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return elsewhere(),
                 Err(e) => return Err(at(e)),
@@ -1130,7 +1172,7 @@ pub fn library_open(skill: Option<String>) -> Result<(), String> {
 
 fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, String> {
     if skill.is_none() && dirs.is_default && Ledger::read(dirs)?.0.is_none() && open_source(dirs, true)?.is_none() {
-        std::fs::create_dir(&dirs.root).map_err(|e| format!("{}: {e}", dirs.root.display()))?;
+        dirs.make_root().map_err(|e| format!("{}: {e}", dirs.root.display()))?;
     }
     let dir = match skill {
         Some(s) => {
@@ -1146,6 +1188,23 @@ fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_library_folder_is_private_from_the_moment_it_is_made() {
+        let dirs = open_data("library");
+        let opened = directory_to_open(&dirs, None).unwrap();
+        assert!(crate::secret::is_private_for_test(&opened));
+        std::fs::remove_dir_all(&opened).unwrap();
+        let entry = Entry::Instructions("one".into());
+        save_held(&dirs, &entry, "x", &dirs.root.to_string_lossy(), "", None, true).unwrap().unwrap();
+        assert!(crate::secret::is_private_for_test(&dirs.root));
+        assert_eq!(std::fs::read(dirs.instructions_file("one")).unwrap(), b"x");
+        // A folder the person chose keeps the access they gave it.
+        let theirs = Dirs { root: dirs.data.join("theirs"), is_default: false, ..dirs.clone() };
+        theirs.make_root().unwrap();
+        assert!(!crate::secret::is_private_for_test(&theirs.root));
+        std::fs::remove_dir_all(&dirs.data).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1817,6 +1876,54 @@ mod tests {
         LOCK_AT.with(|l| *l.borrow_mut() = None);
         DATA_AT.with(|p| *p.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Settings that do not read are nobody's choice of nothing: a core that
+    /// never read them shows no library, one that did shows what it read last,
+    /// and no answer to a removal, right or made up, takes a copy out.
+    #[test]
+    fn settings_that_do_not_read_take_no_copy_out() {
+        let f = Fixture::new("settings-unread");
+        f.skill("review", "v1");
+        let (data, base) = (f.dirs.data.clone(), f.base.clone());
+        LOCK_AT.with(|l| *l.borrow_mut() = Some(data.join("lock")));
+        DATA_AT.with(|p| *p.borrow_mut() = Some(data.clone()));
+        let settings = data.join("settings.json");
+        let good = serde_json::json!({
+            "accountsRoot": base.join("accounts"),
+            "library": { "source": f.dirs.root, "skills": { "review": ["all"] } }
+        });
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(&settings, good.to_string()).unwrap();
+        let o = library_sync(None).unwrap();
+        let copies: Vec<_> = o.places.iter().map(|p| PathBuf::from(&p.dest)).collect();
+        assert!(!copies.is_empty() && copies.iter().all(|c| c.exists()), "{copies:?}");
+
+        // The answer the defaults would ask for, had they been taken as a choice.
+        let dirs = Dirs::for_source(f.dirs.root.to_str());
+        let made_up = overview_for(&dirs, LibrarySettings::default(), crate::accounts::list_accounts().unwrap(), false, None).unwrap();
+        let broken = &good.to_string()[..28];
+        std::fs::write(&settings, broken).unwrap();
+        let o = library_overview().unwrap();
+        assert!(o.settings_unread && o.removal_confirmation.is_none());
+        assert_eq!(o.skills[0].accounts, ["all"], "what was read last");
+        assert!(o.source_problem.unwrap().contains("settings.json"));
+
+        crate::settings::forget_for_test();
+        let why = library_overview().err().expect("nothing is shown for a choice");
+        assert!(why.starts_with("Luna's settings cannot be read") && why.contains("settings.json"), "{why}");
+        for token in [None, made_up.removal_confirmation.map(|p| p.token), Some("made-up".into())] {
+            assert!(library_sync(token).is_err());
+        }
+        assert!(library_set_accounts("review".into(), vec![]).is_err());
+        assert!(copies.iter().all(|c| c.exists()), "every copy stays");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), broken, "and the file is as it was");
+
+        std::fs::write(&settings, good.to_string()).unwrap();
+        assert!(!library_overview().unwrap().settings_unread);
+        LOCK_AT.with(|l| *l.borrow_mut() = None);
+        DATA_AT.with(|p| *p.borrow_mut() = None);
+        crate::settings::forget_for_test();
     }
 
     /// A start on either kind of account, waiting for the lock a rename holds:

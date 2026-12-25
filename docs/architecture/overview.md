@@ -189,8 +189,81 @@ before they are in place, so a power cut leaves the old file or the new one.
 The window and core add [incident diagnostics](diagnostics.md) to the log.
 
 A settings file that will not read or parse is an error, never the defaults:
-the cache keeps what it read last (the defaults until a first good read), a
-checked read reports it, and a write refuses (`settings.rs`).
+the cache keeps what it read last, a checked read reports it, and a write
+refuses (`settings.rs`). A process that has never read it knows no limit the
+person set, and `get` can only answer with the defaults, so
+[nothing that goes by them runs](#settings-never-read).
+
+### Settings never read
+
+`settings/unread.rs` answers from the one state: whether this process has once
+read `settings.json`. Until it has, `unread()` reads the file each time it is
+asked, so a repaired file counts at the next question and nobody clears
+anything. What a look finds (`settings.rs` `look`):
+
+| The file | Never read so far | Read before |
+| --- | --- | --- |
+| reads | known from here on, for the life of the process | its values |
+| does not read | unread | what it said last stands |
+| not there | at the first look, a first run: the defaults. Once seen broken, by this process or one before it, unread still | what it said last stands, and a change writes the file again from it |
+| a link to no file | unread | what it said last stands |
+
+A file that did not read and is gone may have been moved away to be repaired, so
+it is no first run. Only **Start with the defaults** in the window makes it one
+(`settings_defaults`), and only while there is no file. The next core keeps to
+that: a file that does not read leaves the marker `<data>/settings.unread`
+beside it, and with the marker and no file there is no first run. A good read,
+a write or the click takes it away. One that cannot be written or removed is
+said in the log and changes nothing else: the core that saw the file goes by
+what it saw, and a marker left over counts only where there is no file. A mark
+before the text
+(a BOM) is read past.
+
+A core waits up to 1.5 s for its first read, as another program may be writing
+the file. Then it looks every second (`watch`), tells the window
+(`settings://unread`), and on the first good read does what it left undone, once
+(`coreproc.rs` `settings_read_late`): the helpers' cut-off and queued turns, old
+skill notes, the settings sync of a start. Nothing that reads the settings runs
+before that first read, or it would take a file being replaced for none.
+
+What the last core left waits meanwhile, neither settled nor given up: the
+notifier and the held sender do nothing (`agents/notifier/mod.rs`,
+`agents/held.rs`), so spawns to start afresh, sends held for a chat and answers
+owed stay as they were saved. The time a session has to come back counts from
+the read (`agents/persist.rs` `core_up_ms`). A helper whose turn is to go on is
+marked so from the start (`background` `hold_resumes`), so nobody hears that it
+was cut short, and one let go of meanwhile (an opening as a chat that failed) is
+not tried (`background/persist.rs` `resume`).
+
+Three gates stand on it, rather than each reader:
+
+- the start gate (`starts.rs`): a pane's launch, a helper's turn, Luna's writes
+  into a pane. A spawn and a send to a helper ask first (`settings_known`), so
+  their caller hears of it;
+- `accounts_root()` and `list_accounts()`, and through them every account path a
+  command names;
+- the library's lock (`library/mod.rs` `lock_or`), which every write takes.
+
+What each limit comes to while the settings were never read:
+
+| Read from the settings | What the default would mean | While unread |
+| --- | --- | --- |
+| `agentBlockedAccounts` | no account closed to agents | no spawn, no account listed |
+| `maxHelpers` | 32 | nothing starts, and 32 is not kept as the person's number |
+| `accountsRoot` | the default folder's accounts listed, used and changed | an error |
+| `providerAccountHealth` | a provider's block forgotten | no start asks |
+| `library`: audience, folders, places, where it is | every skill given to every role, the default folder written | nothing starts, no write, no `luna_library_list` |
+| `codexTrustedRoots`, `trustCodexHooks`, `copyOnSelect` | no folder trusted; the hooks and the copy choice read checked, so left alone | the same, and nothing starts |
+| `delegateAutoCompactTokens` | the CLI's own limit | nothing starts |
+| account settings sync | off at start, no parent for one asked for | an error; the one at start runs after the first good read |
+| arming a power action | none: arming writes the settings, which is refused | the same |
+| permission modes | not Luna's: a chat's launch and the CLI's own settings | the same |
+| an environment's core | does not start with either file unread | the same |
+| what a running environment is sent | the defaults over what it has | nothing: the delivery fails as unreadable (`settings.rs` `snapshot`) |
+
+Sessions that run are left alone. A core that has just started has none, so the
+window's attach (`ensure_*`), refused as its account path needs the accounts
+root, misses none.
 
 ## Module map
 
@@ -211,11 +284,11 @@ Smaller modules:
 | Path | What it does |
 | --- | --- |
 | `paths.rs` | `data_dir()`: next to the exe when writable (always for the test build; never for a macOS release, where an update replaces the app bundle whole), else the OS's local data folder (`%LOCALAPPDATA%\rm-luna` on Windows), with the system's temp as a last resort (a private per-user folder there on Unix); settings, log, CLIs and (Windows) 0.19's WebView profile, read once for the chat list's import; `protect_data_dir` ([ADR-0011](../adr/0011-private-data-dir-beside-the-exe.md)) |
-| `settings.rs` | `<data>/settings.json`, written under its lock re-reading the file; the cache checked against mtime, as more than one process writes it |
+| `settings.rs` | `<data>/settings.json`, written under its lock re-reading the file; the cache checked against mtime, as more than one process writes it. `settings/unread.rs`: [settings never read](#settings-never-read) |
 | `emit.rs` | the one door for events; `pty::manager()` is likewise the process's only `PtyManager` |
-| `secret.rs`, `admit.rs` | minted secrets and constant-time checks; what the loopback listeners let in before authentication |
+| `secret.rs`, `admit.rs` | minted secrets and constant-time checks; files and folders private from their creation (`create_private`, `own_dir`: every folder Luna makes for itself in the data folder goes through it, or `private_dir` where it holds secrets); what the loopback listeners let in before authentication |
 | `throttle.rs` | the cool-off after a 429 from the usage endpoints, shared by both providers |
-| `starts.rs` | the start gate: whether a helper's turn, Luna's write into a pane or a pane's launch may start now, closed while a power-off is decided or fired and while the sessions are stopped for an update ([power and lifecycle](power-and-lifecycle.md#updates)) |
+| `starts.rs` | the start gate: whether a helper's turn, Luna's write into a pane or a pane's launch may start now, closed while a power-off is decided or fired, while the sessions are stopped for an update ([power and lifecycle](power-and-lifecycle.md#updates)), and while the [settings were never read](#settings-never-read) |
 | `http.rs` | Luna's own requests (CLI downloads, usage and model lookups, the OAuth refresh): a blocking face over reqwest, rustls on ring against the OS's trust store, no proxy, each call's timeouts its own. Its clients live until exit; on Linux they read the trust roots when made, so a CA added to or removed from the system's store takes effect at Luna's next start (Windows and macOS ask the OS on each handshake) |
 | `runtime.rs` | Luna's own tokio runtime, started on first use and kept until exit, two workers for reqwest's connections and the timers: `spawn_blocking` for the sync work an async command hands off, `block_on` for the futures sync code waits on (reqwest's, http.rs), from a thread of its own or a `spawn_blocking` one; inside a runtime it panics |
 | `log.rs`, `agentlog.rs` | `luna.log`; `agents.jsonl` |

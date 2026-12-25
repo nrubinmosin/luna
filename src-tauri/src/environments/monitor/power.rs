@@ -15,10 +15,10 @@ impl Observation {
             return if self.fresh_idle() { Ok(None) } else { Err("Waiting for guest inspection") };
         }
         if self.incompatible {
-            return Err("Guest power protocol unavailable. Update or Refresh required.");
+            return Err("Guest power protocol unavailable. Update required.");
         }
         if self.mismatch {
-            return Err("Guest build differs. Update or Refresh required.");
+            return Err("Guest build differs. Update required.");
         }
         let (seen, p) = self.pulse.as_ref().ok_or("Guest activity unavailable")?;
         if seen.elapsed() >= FRESH {
@@ -348,7 +348,7 @@ mod tests {
         o.mismatch = true;
         assert!(o.sample(2).is_err());
         o.mismatch = false;
-        for reason in [LOST, "Docker Desktop is unavailable.", "Guest control needs Update or Refresh."] {
+        for reason in [LOST, "Docker Desktop is unavailable.", "Guest control needs an update."] {
             o.reason = Some(reason);
             assert_eq!(o.sample(2).unwrap_err(), reason);
         }

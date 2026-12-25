@@ -150,8 +150,9 @@ pub(super) struct Registry {
     pub(super) auto: HashMap<String, Auto>,
     /// Each account's usage as the window last showed it, by `provider/name`.
     pub(super) usage: HashMap<String, serde_json::Value>,
-    /// The last number taken from each sender of that usage (`account_usage`).
-    pub(super) usage_seqs: HashMap<String, u64>,
+    /// The last number taken from each of the latest senders of that usage, the
+    /// latest heard last (`account_usage`).
+    pub(super) usage_seqs: Vec<(String, u64)>,
     /// When each caller last raised a desktop notification (`notify`).
     pub(super) notified: HashMap<String, u64>,
     /// The tools a Claude Code session's hooks say are up for an answer
@@ -604,14 +605,16 @@ pub(crate) fn carry_codex_project_hooks(id: &str, grants: crate::codex::project_
     }
 }
 
-pub(crate) fn project_hook_skips(id: &str, skipped: &[crate::codex::project_hooks::SkippedHook]) {
+/// What this start left out of the session's hooks, in place of the last one's.
+pub(crate) fn hook_skips(id: &str, skipped: &crate::codex::project_hooks::Skipped) {
+    let skipped = serde_json::json!(skipped);
     if let Some(session) = reg().lock().unwrap_or_else(|e| e.into_inner()).known.get_mut(id) {
-        if skipped.is_empty() {
-            if let Some(settings) = session.settings.as_object_mut() {
-                settings.remove("skippedProjectHooks");
+        for key in ["skippedProjectHooks", "skippedLibraryHooks"] {
+            if let Some(list) = skipped.get(key) {
+                session.settings[key] = list.clone();
+            } else if let Some(settings) = session.settings.as_object_mut() {
+                settings.remove(key);
             }
-        } else {
-            session.settings["skippedProjectHooks"] = serde_json::json!(skipped);
         }
     }
 }
@@ -758,6 +761,17 @@ pub(super) fn persons_chat_in(r: &Registry, id: &str) -> bool {
 /// `persons_chat_in`, for the tools.
 pub fn is_persons_chat(id: &str) -> bool {
     persons_chat_in(&reg().lock().unwrap_or_else(|e| e.into_inner()), id)
+}
+
+/// `is_persons_chat`, of a call whose token names it still (`stands`): asked
+/// again once a call has waited for the person.
+pub(crate) fn still_persons_chat(id: &str) -> bool {
+    let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    stands(&r, id) && persons_chat_in(&r, id)
+}
+
+pub(crate) fn provider_of(id: &str) -> Option<Provider> {
+    reg().lock().unwrap_or_else(|e| e.into_inner()).known.get(id).map(|k| k.provider)
 }
 
 /// What a helper hears when it reaches past the sessions under it.
@@ -951,7 +965,7 @@ pub(super) fn authorize_send(caller: &str, target: &str) -> Result<Known, String
     // `reap` has let the lock go to remove it: text taken now would start a
     // turn that goes with it, and a question nobody hears the end of.
     if r.auto.get(target).is_some_and(|a| a.deleting) {
-        return Err(format!("{target} is being deleted (autoDelete, idle since its answer); spawn a helper again for more"));
+        return Err(format!("{target} is being deleted (autoDelete, idle too long); spawn a helper again for more"));
     }
     let known = r.known.get(target).cloned().ok_or_else(|| format!("unknown session {target}; luna_session_list lists them"))?;
     if let Err(why) = write_reach(&r, caller, target) {

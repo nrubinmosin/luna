@@ -109,6 +109,7 @@ impl LunaWindow {
             #[cfg(feature = "shots")]
             gallery: None,
         };
+        this._attachment.push(cx.on_focus_lost(window, Self::keyboard_lost));
         crate::library::signal::watch(&this.models, cx);
         this.follow_focus(cx);
         this.rescale(window, cx);
@@ -136,6 +137,32 @@ impl LunaWindow {
             self.models = models;
         }
         cx.notify();
+    }
+
+    /// What had the keyboard is no longer drawn: a panel closed, whichever way,
+    /// or a window inside one (the sign-in terminal, a folder picker). gpui
+    /// would send every key from the window's root, above its key context,
+    /// and none of its keys would work. It goes to what is up, else to the
+    /// terminal of the board's active pane, as a dialog's close sends it. Once
+    /// the frame that lost it is drawn: gpui tells of it from inside that
+    /// draw, where a `notify` is dropped and the board would not hear.
+    fn keyboard_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lost = window.focused(cx);
+        cx.defer_in(window, move |this, window, cx| {
+            if window.focused(cx) != lost {
+                return;
+            }
+            let up = this.dialogs.read(cx).keyboard().or_else(|| crate::panels::keyboard(None, window, cx));
+            if let Some(up) = up {
+                window.focus(&up, cx);
+                return;
+            }
+            window.focus(&this.models.home, cx);
+            this.models.workspace.update(cx, |w, cx| {
+                w.focus_home(cx);
+                cx.notify();
+            });
+        });
     }
 
     /// The window at the scale chosen times the system's text size, as far
@@ -176,8 +203,8 @@ impl LunaWindow {
     }
 
     #[cfg(any(test, feature = "shots"))]
-    pub(crate) fn demo_viewer_changed(&self, cx: &mut Context<Self>) {
-        self.models.viewer.update(cx, |viewer, cx| viewer.demo_changed(cx));
+    pub(crate) fn demo_viewer_changed(&self, link_lost: bool, cx: &mut Context<Self>) {
+        self.models.viewer.update(cx, |viewer, cx| viewer.demo_changed(link_lost, cx));
     }
 
     fn layout(&mut self, n: usize, cx: &mut Context<Self>) {
@@ -244,6 +271,8 @@ impl LunaWindow {
 
 impl Render for LunaWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "shots")]
+        crate::term::bench::frames::frame();
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderWindow);
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);

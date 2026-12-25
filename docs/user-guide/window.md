@@ -18,7 +18,7 @@ follows the system preference for reduced motion. Screen readers are unsupported
 **Size.** The window follows the display's scaling (Windows' "Scale" for each
 monitor, including a move to a monitor with another), and on Windows its
 "Text size" (Settings, Accessibility) as well, as the 0.19 window did. On
-top of both, **Window scale** in Settings (80% to 250%, 100% to start)
+top of both, **Size of everything** in Settings (80% to 250%, 100% to start)
 makes everything in the window bigger or smaller, the terminals included:
 Ctrl+= (or Ctrl++) and Ctrl+- step it, Ctrl+0 puts it back to 100% (Cmd on
 macOS). The
@@ -81,7 +81,7 @@ profile, including programs with other exe names.
   again, use the NVIDIA Control Panel's **Program Settings** for that profile.
 - **Not now** asks again the next time Luna starts.
 - **Don't ask again** hides the notice on future starts. You can still
-  turn G-SYNC off in **Settings → General → Display**.
+  turn G-SYNC off in **Settings → Window**.
 
 The **NVIDIA G-SYNC** row reads the current setting for Luna. If you changed
 Luna's own profile, **Turn off** can reapply Force Off there. When the driver
@@ -196,7 +196,8 @@ one whose sidebar is empty.
 
 **Sidebar.** The current board's chats are grouped by target, then launch
 folder. Use the arrow beside a target to fold its list. A stopped
-environment has a **Start** button. Click a folder header to fold it or open it. Its **+** starts a
+environment has a **Start** button, and one in trouble **Open in
+Environments**, which leads to [its page](environments.md). Click a folder header to fold it or open it. Its **+** starts a
 new chat in that folder on that target. **+ New chat** lets you
 [choose the target](chats.md#creating-a-chat) and start a stopped
 environment. The pin beside it keeps the list
@@ -237,7 +238,9 @@ The **…** menu always offers **Copy Luna ID**, **Copy session ID**,
 **Move to pane N** and **Swap with pane N** to arrange chats on the board.
 **Minimize** takes the chat off the board. As a pane narrows, the helper
 counts shorten and effort, context, Minimize and then model move into **…**.
-Folder and account names can shorten with an ellipsis. The menu offers
+The model, effort, account and context are shown whole while the bar has room
+for them, and shorten with an ellipsis where it has not; a long folder name
+can be cut sooner. The menu offers
 **Open folder** when its chip is hidden. Header **Close** and menu
 **Delete** open the same confirmation as the sidebar's **Delete**.
 Press **Shift+F6** to focus the pane controls, **Tab** to move between them,
@@ -290,11 +293,50 @@ Ctrl+- or Ctrl+0, so the window takes them wherever the keyboard is.
 Claude Code's undo is Ctrl+_ (Ctrl+Shift+-), which goes to it; Ctrl+- is
 the window's, as it is Windows Terminal's.
 
+When Library, Settings, Accounts, a chat's properties or a dialog closes, by
+Esc, its ✕ or a button, the keyboard goes back to the active pane. A dialog
+closed over one of those windows gives it back to that window.
+
 While a target's core is unavailable, its chats show **no core** and
 Ctrl+Shift+W skips them. Chats on other targets keep working.
 
 A chat that starts waiting sends a desktop notification if enabled in Settings.
 With multiple targets the notification names the target. Click it to open that chat.
+
+### Chats that ask you something
+
+A chat can end its turn with a question in its report. If the report's last
+line says so, Luna shows the chat as waiting for you, in the list, in its pane
+and in the status bar, and Ctrl+Shift+W goes to it. By default it looks for
+`AWAITING OPERATOR` and for `QUESTIONS: 1` or more, at the start of that line,
+after `STATUS:`, or after a ` · ` in it. Change the texts or turn this off in
+**Settings → New chats**. Ask your agents to end their reports
+that way, for example in your instructions file.
+
+- A chat that works on with a question open (`STATUS: WORKING · QUESTIONS: 1`)
+  stays **working**, with a yellow **1 question** beside it.
+- The status bar counts the questions of all chats in a pill of their own, those
+  that wait for the answer and those that work on.
+- The notification says with how many questions, and whether the chat waits or
+  goes on, where the report says either: `STATUS: SESSION COMPLETE · QUESTIONS: 1`,
+  or `QUESTIONS: 1` alone, says neither. A chat that waits notifies you each
+  time. Any other does when it has more questions than before, or the first
+  since you last wrote; so a bare `QUESTIONS: 1` in one report after another
+  notifies you once.
+- It ends when you write to the chat, a command file or a skill
+  (`/review`, `$review` in Codex) included, when a newer report has a status line
+  without a question (`STATUS: WORKING`, `STATUS: SESSION COMPLETE`), or with
+  **Clear question** in the chat's menu, in the list or the pane. Luna's own
+  notices typed into the chat do not end it, nor does a message from another
+  session, a command such as `/model`, or a report with no status line. After a clear, the same question repeated by a chat that goes on
+  stays away.
+- It stays when the chat's CLI ends and when Luna restarts, without a second
+  notification, whether you open the chat again or not. A fork of the
+  conversation keeps it too.
+- Helpers are not marked: their parent chat hears their questions. A chat whose
+  helpers still work is.
+- It keeps neither the PC awake nor
+  [an action set for when every session is done](power.md) waiting.
 
 ## The status bar
 
@@ -304,11 +346,15 @@ In a window narrower than 800 px the chat counts say `work`, `wait`, and `bg`.
 Idle and background counts appear there only when positive. The update's
 and the CLIs' chips gather under a **...** button.
 
-- **Working, waiting, idle, and background chats**: the dots are colored when
-  the count is positive. A chat counts as background when its turn has ended
-  and its CLI still has a background job running. The counts follow the core:
+- **Working, waiting, idle, and background chats**: each dot is the one the
+  chat list marks that state with, and gray while the count is zero. A chat
+  counts as background when its turn has ended and its CLI still has a
+  background job running. The counts follow the core:
   a session whose state is unknown (such as a shell with no hooks) counts as
-  working, as it keeps the PC awake. **Waiting** counts chats across all
+  working, as it keeps the PC awake. A chat whose CLI starts with a prompt of
+  its own (folder trust, a review of hooks, a sign-in) counts as waiting, and
+  a Codex chat ready for its first prompt as idle, though it keeps the PC
+  awake. **Waiting** counts chats across all
   connected targets. Click it or press Ctrl+Shift+W to go to the next one,
   even on another target. The other chat counts follow the focused target
   and show zero while it is disconnected.
@@ -402,8 +448,10 @@ foreground and background keep their colors.
 
 When Luna turns from light to dark or back, a running Claude Code chat in an
 environment, or on This PC under Linux or macOS, changes its own colors with
-it, if its theme (`/theme`) is set to auto. On Windows, a Claude Code chat on This PC cannot tell: auto is dark
-there. Codex takes its colors as it starts and keeps them.
+it, if its theme (`/theme`) is set to auto. On Windows, a Claude Code chat on
+This PC cannot see Luna's colors for itself, so with the theme at auto, or at
+**Luna**, Luna keeps a small theme file in the account for it ([what Luna writes](accounts.md#what-luna-passes-at-every-start)).
+Codex takes its colors as it starts and keeps them.
 
 - **Ctrl+Backspace** deletes the word before the cursor, on This PC and in a
   Docker environment alike.
@@ -412,9 +460,16 @@ there. Codex takes its colors as it starts and keeps them.
   first, then use Tab or Shift+Tab.
 - **Copy:** select with the mouse (drag; a double-click takes a word, a
   triple-click a line). Ctrl+C over a selection copies it and clears it; with
-  nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert also
-  copy. Selecting alone copies nothing. Hold Shift to select where the CLI
-  takes the mouse.
+  nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert copy and
+  clear it too. Where the CLI takes the mouse, as both do in a chat, a plain drag
+  selects in the CLI and Shift+drag in Luna's terminal. To copy a command,
+  drag without Shift: the CLI knows which line breaks it only drew, and a
+  command it wrapped over several rows comes out as one line. Shift+drag
+  copies the rows as you see them, each on a line of its own, and says so
+  when there is more than one. Selecting with Shift alone copies nothing;
+  whether a plain drag copies by itself is
+  [Copy on select](settings.md#sections), and Ctrl+C copies it otherwise (in
+  a Docker chat, see [Terminal input and clipboard](chats.md#terminal-input-and-clipboard)).
 - **Paste:** Ctrl+V, Ctrl+Shift+V or Shift+Insert (Cmd+V on macOS). Text goes
   in as a paste the CLI can tell from typing, without the control characters
   it may hold (all but tabs and line breaks), so a pasted text never acts as

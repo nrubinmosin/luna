@@ -1,10 +1,10 @@
 //! Guest-owned bases and pending returns. Only an acknowledgment of
 //! the exact submitted version can release a dirty item for replacement.
+use super::super::{Overview, Status};
 use super::*;
 
 const JOURNAL: &str = "guest.json";
 const ENVIRONMENT_JOURNAL: &str = "guest-environment.json";
-const INSTALL: &str = "pending-bases.json";
 
 // The content may be published before guest.json is durable. Record
 // precisely which new bases this delivery can establish before moving
@@ -121,6 +121,12 @@ impl Journal {
             }
         }
         Ok((journal, migrate))
+    }
+
+    /// The versions of edits This PC has yet to answer.
+    fn waiting(&self) -> BTreeSet<String> {
+        let sent = self.pending.values().flat_map(|op| [&op.base, &op.submitted]);
+        sent.chain(self.proposed.values().map(|p| &p.submitted)).filter(|digest| !digest.is_empty()).cloned().collect()
     }
 
     fn take_environment(&mut self) -> EnvironmentJournal {
@@ -390,6 +396,12 @@ impl Journal {
     }
 }
 
+/// `Vault::expire` for an environment's own archives. Under the Library lock.
+pub(super) fn expire(vault: &Vault, now: std::time::SystemTime) -> Result<Vec<String>> {
+    let waiting = Journal::load(vault)?.waiting();
+    vault.expire(&waiting.iter().map(String::as_str).collect(), now)
+}
+
 pub(super) fn pending_keys(dirs: &Dirs, local: &Manifest) -> Result<BTreeSet<String>> {
     let Some(vault) = Vault::existing(dirs)? else { return Ok(BTreeSet::new()) };
     let journal = Journal::load(&vault)?;
@@ -475,7 +487,16 @@ pub(super) fn update(dirs: &Dirs, offer: &Offer, environment_text: bool) -> Resu
     let vault = Vault::open(dirs)?;
     let (mut journal, migrate) = Journal::read(&vault)?;
     let before = hash(&journal);
+    let waited = journal.waiting();
     let skipped = journal.reconcile(dirs, &vault, offer.manifest.as_ref(), &offer.decisions, environment_text)?;
+    // The base of an edit may have been archived long before it, and an edit
+    // sent and answered between two looks was never seen waiting: its count
+    // begins again here, while the journal still names it.
+    for digest in waited.difference(&journal.waiting()) {
+        if let Err(error) = vault.blob(digest).and_then(|content| vault.archive(content.as_ref())) {
+            crate::log::warn("library", &format!("Cannot renew archive {digest}: {error}"));
+        }
+    }
     if migrate || before != hash(&journal) {
         journal.save(&vault)?;
     }
@@ -533,7 +554,7 @@ pub(crate) fn capture(dirs: &Dirs) -> Result<()> {
 #[cfg(target_os = "linux")]
 static INVENTORY: std::sync::Mutex<Option<Inventory>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
-pub(crate) fn remember(overview: &super::super::Overview) {
+fn remember(overview: &Overview) {
     if crate::core_volume::root().is_some() && overview.source_problem.is_none() {
         *INVENTORY.lock().unwrap_or_else(|e| e.into_inner()) = overview.removal_confirmation.as_ref().map(|r| Inventory {
             token: r.token.clone(),
@@ -551,6 +572,89 @@ pub(crate) fn remember(overview: &super::super::Overview) {
         });
     }
 }
+
+/// What the last pass here did not do. A look finds a copy missing and not
+/// why: it is on its way unless that pass tried and could not.
+#[derive(Debug, Default, PartialEq)]
+struct Left {
+    /// The copies it could not write, each with why.
+    failed: BTreeMap<String, String>,
+    /// It wrote none at all.
+    paused: bool,
+    /// It ended as a whole before it could say what it did: why.
+    broken: Option<String>,
+}
+
+fn paused(overview: &Overview) -> bool {
+    overview.source_problem.is_some() || overview.removal_confirmation.is_some()
+}
+
+impl Left {
+    fn by(overview: &Overview) -> Self {
+        let failed = overview.places.iter().filter(|p| p.status == Status::Failed);
+        let failed = failed.map(|p| (p.dest.clone(), p.problem.clone().unwrap_or_default())).collect();
+        Self { failed, paused: paused(overview), broken: None }
+    }
+
+    fn tell(&self, overview: &mut Overview) {
+        let paused = paused(overview);
+        // A look that is paused itself says why at its top.
+        let broken = self.broken.as_ref().filter(|_| !paused);
+        for place in overview.places.iter_mut().filter(|p| p.status == Status::Missing) {
+            match self.failed.get(&place.dest).or(broken) {
+                Some(why) => (place.status, place.problem) = (Status::Failed, Some(why.clone())),
+                None => place.due = !paused,
+            }
+        }
+    }
+}
+
+/// What the last pass left, each test's its own.
+#[cfg(target_os = "linux")]
+fn last<T>(f: impl FnOnce(&mut Option<Left>) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        static LEFT: std::sync::Mutex<Option<Left>> = std::sync::Mutex::new(None);
+        f(&mut LEFT.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    #[cfg(test)]
+    tests::LEFT.with(|left| f(&mut left.borrow_mut()))
+}
+
+/// Keeps what a pass left; whether that is other than what the one before did.
+#[cfg(target_os = "linux")]
+fn keep(left: Left) -> bool {
+    last(|last| {
+        let news = last.as_ref() != Some(&left);
+        *last = Some(left);
+        news
+    })
+}
+
+/// A pass has ended, or failed as a whole: the window reads the environment
+/// again where the copies stand otherwise than it was last told.
+#[cfg(target_os = "linux")]
+pub(super) fn passed(seen: std::result::Result<&Overview, &String>) {
+    if crate::core_volume::root().is_none() && !cfg!(test) {
+        return;
+    }
+    let (left, changed) = match seen {
+        Ok(overview) => {
+            remember(overview);
+            (Left::by(overview), !overview.written.is_empty() || !overview.removed.is_empty())
+        }
+        Err(why) => (Left { broken: Some(why.clone()), ..Default::default() }, false),
+    };
+    if keep(left) || changed {
+        crate::emit::to_ui("library://laid-out", ());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn expect(overview: &mut Overview) {
+    last(|left| left.as_ref().unwrap_or(&Left::default()).tell(overview));
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn respond(bytes: &[u8], connection: u64, environment_text: bool) -> Result<Vec<u8>> {
     if crate::core_volume::root().is_none() {
@@ -560,7 +664,7 @@ pub(crate) fn respond(bytes: &[u8], connection: u64, environment_text: bool) -> 
     if offer.known.len() > MAX_ITEMS * 2 || offer.decisions.len() > MAX_ITEMS || offer.confirm.as_ref().is_some_and(|s| !hex(s, 64)) {
         return Err(INVALID.into());
     }
-    let _guard = super::super::lock()?;
+    let _guard = super::super::overview::lock_to_lay_out()?;
     let dirs = Dirs::current();
     static NEWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if NEWEST.fetch_max(connection, std::sync::atomic::Ordering::Relaxed) > connection {
@@ -643,6 +747,11 @@ pub(crate) fn export(data: &std::path::Path) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        pub(super) static LEFT: std::cell::RefCell<Option<Left>> = const { std::cell::RefCell::new(None) };
+    }
+
     #[test]
     fn a_rolled_back_guest_has_no_unknown_base_or_pending_environment_edit() {
         let fixture = super::super::super::testkit::Fixture::new("environment-journal-rollback");
@@ -668,6 +777,100 @@ mod tests {
         assert!(rolled_back.operations(&old_inventory, &rolled_back.source).is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Pending override");
         assert_eq!(Journal::load(&vault).unwrap().pending[ENVIRONMENT_TEXT_KEY], receipt.edits[0].op);
+    }
+
+    /// A new account's copies are on their way until a pass that could not
+    /// write one says why, and none is while the library is paused.
+    #[test]
+    fn a_missing_copy_is_due_unless_the_last_pass_could_not_write_it() {
+        use crate::library::{overview::overview_for, testkit, LibrarySettings};
+        let f = testkit::Fixture::new("due-copies");
+        std::fs::create_dir_all(&f.dirs.data).unwrap();
+        f.skill("review", "v1");
+        f.instructions("main", "Be brief.\n");
+        let lib =
+            LibrarySettings { instructions: testkit::first(testkit::all()), skills: testkit::skills(&["review"]), ..Default::default() };
+        let see = |act: bool| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), act, None).unwrap();
+        let told = |left: &Left, mut o: Overview| {
+            left.tell(&mut o);
+            o.places.into_iter().map(|p| (p.status, p.due, p.problem)).collect::<Vec<_>>()
+        };
+        let mut pass = see(false);
+        assert!(pass.places.len() > 2 && pass.places.iter().all(|p| p.status == Status::Missing && !p.due));
+        let due = (Status::Missing, true, None);
+        assert!(told(&Left::default(), see(false)).iter().all(|p| *p == due));
+        (pass.places[0].status, pass.places[0].problem) = (Status::Failed, Some("disk full".into()));
+        let after = told(&Left::by(&pass), see(false));
+        assert_eq!(after[0], (Status::Failed, false, Some("disk full".into())));
+        assert!(after[1..].iter().all(|p| *p == due));
+        let mut held = see(false);
+        held.source_problem = Some("The library folder is not there.".into());
+        assert!(Left::by(&held) != Left::default(), "and that is news");
+        assert!(told(&Left::default(), held).iter().all(|p| *p == (Status::Missing, false, None)));
+        let done = see(true);
+        assert!(Left::by(&done) == Left::default() && told(&Left::default(), done).iter().all(|p| p.0 == Status::Current));
+    }
+
+    /// A pass that failed as a whole, over the lock, the settings or its own
+    /// ledger, leaves no copy on its way: each missing one says why, until a
+    /// pass comes through.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pass_that_failed_as_a_whole_says_why_no_copy_came() {
+        use crate::library::{library_overview, library_sync, overview, testkit, DATA_AT, LOCK_AT, SAVE_FAILS};
+        let f = testkit::Fixture::new("due-broken");
+        f.skill("review", "v1");
+        let data = f.dirs.data.clone();
+        std::fs::create_dir_all(data.join("no-lock")).unwrap();
+        let lock_at = |name: &str| LOCK_AT.with(|l| *l.borrow_mut() = Some(data.join(name)));
+        lock_at("lock");
+        DATA_AT.with(|p| *p.borrow_mut() = Some(data.clone()));
+        let settings = data.join("settings.json");
+        let good = serde_json::json!({
+            "accountsRoot": f.base.join("accounts"),
+            "library": { "source": f.dirs.root, "skills": { "review": ["all"] } }
+        })
+        .to_string();
+        std::fs::write(&settings, &good).unwrap();
+        let look = || {
+            let mut seen = library_overview().unwrap();
+            expect(&mut seen);
+            assert!(!seen.places.is_empty());
+            seen.places.into_iter().map(|p| (p.status, p.due, p.problem)).collect::<Vec<_>>()
+        };
+        let coming = |seen: Vec<_>| seen.iter().all(|p| *p == (Status::Missing, true, None));
+        let says = |why: String| look().iter().all(|p| *p == (Status::Failed, false, Some(why.clone())));
+        assert!(coming(look()));
+
+        // Refused the lock, by Sync's way and by a session's start's.
+        lock_at("no-lock");
+        let by_sync = library_sync(None).err().unwrap();
+        assert!(by_sync.contains("no lock on") && says(by_sync));
+        last(|left| *left = None);
+        let by_start = overview(true).err().unwrap();
+        assert!(says(by_start));
+        lock_at("lock");
+
+        std::fs::write(&settings, &good[..28]).unwrap();
+        let unread = library_sync(None).err().unwrap();
+        let paused = look();
+        assert!(paused.iter().all(|p| *p == (Status::Missing, false, None)), "said once, at the top: {paused:?}");
+        std::fs::write(&settings, &good).unwrap();
+        assert!(unread.contains("settings.json") && says(unread.clone()));
+        assert!(!keep(Left { broken: Some(unread), ..Default::default() }), "the same again is no news");
+
+        SAVE_FAILS.with(|fails| fails.set(true));
+        let unsaved = library_sync(None).err().unwrap();
+        SAVE_FAILS.with(|fails| fails.set(false));
+        assert!(unsaved.contains("will not write"), "{unsaved}");
+        assert!(last(|left| left.as_ref().unwrap().broken == Some(unsaved)) && look().iter().all(|p| !p.1));
+
+        library_sync(None).unwrap();
+        assert!(last(|left| *left == Some(Left::default())), "nothing is left undone");
+        assert!(look().iter().all(|p| p.0 == Status::Current));
+        LOCK_AT.with(|l| *l.borrow_mut() = None);
+        DATA_AT.with(|p| *p.borrow_mut() = None);
+        crate::settings::forget_for_test();
     }
 
     #[test]

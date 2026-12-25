@@ -396,7 +396,7 @@ impl FileStore {
         let more = || until.is_none_or(|until| Instant::now() < until);
         let pause = || std::thread::sleep(Duration::from_millis(100));
         loop {
-            let file = match std::fs::File::options().create(true).truncate(false).write(true).open(&path) {
+            let file = match crate::secret::open_private(&path) {
                 Ok(file) => file,
                 // A `release` has it open to delete it, for a moment.
                 Err(e) if released_now(&e) && more() => {
@@ -1326,6 +1326,19 @@ pub fn undo_from_args() -> bool {
     true
 }
 
+/// Why an undo run as administrator does nothing. `other_token`: the account
+/// has an ordinary token to uninstall with, which one with User Account Control
+/// off has not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn undo_refusal(other_token: bool) -> &'static str {
+    if other_token {
+        "the undo runs as administrator; uninstall Luna without administrator rights"
+    } else {
+        "Luna changes none as administrator, and this Windows account has no other rights; \
+         NVIDIA Control Panel, Manage 3D settings, Program Settings undoes them"
+    }
+}
+
 /// The undo holds the same lock as startup from before it reads the
 /// records and loads the database until it saves the changes. With no
 /// record it still looks for Luna's profile by the exe's own path. Not as
@@ -1336,7 +1349,8 @@ pub fn undo_from_args() -> bool {
 #[cfg(windows)]
 fn undo(data: &Path) -> Undone {
     if crate::elevation::refusal().is_some() {
-        return Undone::Refused("the undo runs as administrator; uninstall Luna without administrator rights".into());
+        use crate::elevation::Os;
+        return Undone::Refused(undo_refusal(crate::elevation::System.me().is_none_or(|token| token.split)).into());
     }
     let store = FileStore::in_data(data);
     let lock = match store.lock(Some(UNDO_WAIT)) {
@@ -3126,6 +3140,19 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_is_private_from_the_moment_it_is_made() {
+        let data = crate::secret::open_dir_for_test("gsync");
+        let store = FileStore::in_data(&data);
+        drop(store.lock(None).unwrap());
+        assert!(crate::secret::is_private_for_test(&data.join(LOCK)));
+        // One an earlier Luna made is taken as it is.
+        std::fs::remove_file(data.join(LOCK)).unwrap();
+        std::fs::write(data.join(LOCK), "").unwrap();
+        drop(store.lock(None).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn the_file_store_keeps_the_record_private() {
         let dir = scratch("store");
         let store = FileStore::in_data(&dir);
@@ -3271,6 +3298,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_undo_as_administrator_asks_for_no_rights_the_account_lacks() {
+        assert!(undo_refusal(true).contains("uninstall Luna without administrator rights"));
+        let only = undo_refusal(false);
+        assert!(!only.contains("without administrator rights") && only.contains("NVIDIA Control Panel"), "{only}");
+    }
+
     /// Luna's uninstaller removes the profile only after its running check
     /// closed the window, and with the core stopped (windows/hooks.nsh).
     #[test]
@@ -3281,7 +3315,7 @@ mod tests {
         let stopped = section.find("!insertmacro NSIS_HOOK_PREUNINSTALL").expect("the core's stop");
         let undone = section.find("Call un.LunaNvidiaUndo").expect("the undo");
         assert!(checked < stopped && stopped < undone, "the window closed, then the core stopped, then the undo");
-        assert!(undone < section.find("Delete \"$INSTDIR\\${MAINBINARYNAME}.exe\"").expect("the exe removed"));
+        assert!(undone < section.find("LunaRemove \"un.\" \"$INSTDIR\\${MAINBINARYNAME}.exe\"").expect("the exe removed"));
         let hooks = include_str!("../../windows/hooks.nsh");
         let undo = &hooks[hooks.find("Function un.LunaNvidiaUndo").expect("the undo's function")..];
         let undo = &undo[..undo.find("FunctionEnd").unwrap()];

@@ -176,12 +176,11 @@ fn drained(why: &str) -> String {
 pub fn exit_with_session() {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetMessageTime, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CHAR, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
-        WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_KEYDOWN, WM_POWERBROADCAST, WM_SYSKEYDOWN,
+        EnumThreadWindows, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CHAR, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
+        WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_KEYDOWN, WM_POWERBROADCAST, WM_SYSKEYDOWN,
     };
 
     /// Only has to be stable and unique among this window's subclasses.
@@ -206,12 +205,7 @@ pub fn exit_with_session() {
         }
         let input = matches!(msg, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN | WM_IME_COMPOSITION);
         let _activity = ui::doing(if input { ui::Activity::KeyDispatch } else { ui::Activity::NativeMessage });
-        let _input_time = input.then(|| {
-            // SAFETY: both functions read timestamps without pointers. The
-            // message clock is the low 32 bits of the system tick count.
-            let age = unsafe { (GetTickCount64() as u32).wrapping_sub(GetMessageTime() as u32) };
-            ui::keys::input_time(u64::from(if age <= 60_000 { age } else { 0 }) * 1000)
-        });
+        let _input_time = input.then(ui::keys::input_time);
         match msg {
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => ui::modal(true),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => ui::modal(false),

@@ -20,6 +20,7 @@
 //! the person's pane resumes that thread (`carried_into`). A Claude Code
 //! session reads its layers afresh at every start: a chat's replace a helper's.
 
+use crate::agents::delivery::Reader;
 use crate::agents::lost::undelivered_text;
 use crate::agents::notifier::hand_off;
 use crate::agents::persist::HELPER_SETTINGS;
@@ -234,7 +235,8 @@ fn tell(id: &str, taken: &TakenOver, unsent: Vec<crate::background::Queued>) {
             crate::agents::undelivered_left(id, &dropped);
             continue;
         };
-        news.push((caller, format!("{opening}{}", dropped_line(id, &dropped))));
+        let line = format!("{opening}{}", dropped_line(Reader(&caller), id, &dropped));
+        news.push((caller, line));
     }
     reg().lock().unwrap_or_else(|e| e.into_inner()).news.extend(news);
     crate::background::save();
@@ -242,13 +244,13 @@ fn tell(id: &str, taken: &TakenOver, unsent: Vec<crate::background::Queued>) {
 
 /// What a line says of a caller's text that never reached the helper: the file it
 /// is in, read with the line.
-fn dropped_line(id: &str, dropped: &[crate::background::Queued]) -> String {
+fn dropped_line(caller: Reader, id: &str, dropped: &[crate::background::Queued]) -> String {
     if dropped.is_empty() {
         return String::new();
     }
     let texts: Vec<String> = dropped.iter().map(|q| q.text.clone()).collect();
     let n = if texts.len() == 1 { "1 message".to_string() } else { format!("{} messages", texts.len()) };
-    match note_file(id, &undelivered_text(&texts)) {
+    match note_file(caller, id, &undelivered_text(&texts)) {
         Some(path) => format!(" Never delivered, and it will not be: {n} you had queued for it, word for word in {}", path.display()),
         None => format!(" Never delivered, and it will not be: {n} you had queued for it."),
     }
@@ -422,6 +424,12 @@ mod tests {
             reg().lock().unwrap().news.retain(|(c, _)| *c != parent);
             crate::background::gone_for_test(&id);
             forget(&id);
+            {
+                let r = reg().lock().unwrap();
+                assert!(!r.handovers.contains_key(&id) && !r.hands_changed.contains_key(&id), "its counts go with it");
+            }
+            assert!(!owe_from_at(&parent, &id, 2, 0, before, &asked), "nor is a session deleted meanwhile owed for");
+            assert!(!reg().lock().unwrap().owed.contains_key(&(parent.clone(), id.clone())));
             forget(&parent);
         }
     }

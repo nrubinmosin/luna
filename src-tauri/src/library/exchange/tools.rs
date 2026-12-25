@@ -4,7 +4,6 @@ use super::*;
 use crate::settings::RunsOn;
 use serde_json::{json, Value};
 
-const TEXT_BYTES: usize = 60_000;
 type Diagnostics = BTreeMap<String, &'static str>;
 
 pub(super) fn read_source(dirs: &Dirs) -> Result<(Option<Dir>, Manifest, Diagnostics)> {
@@ -26,6 +25,8 @@ pub(super) fn read_source(dirs: &Dirs) -> Result<(Option<Dir>, Manifest, Diagnos
 }
 
 pub(crate) fn list() -> std::result::Result<Value, String> {
+    // Never read, they do not say where the library is or who gets what of it.
+    crate::settings::known()?;
     let _guard = super::super::lock_to_read();
     list_at(&Dirs::current()).map_err(|e| e.to_string())
 }
@@ -119,7 +120,25 @@ pub(crate) fn get(key: &str, path: Option<&str>) -> std::result::Result<Value, S
     get_at(&Dirs::current(), key, path).map_err(|e| e.to_string())
 }
 
+/// An item and one file's text. A system text here is one the person has a
+/// text of their own for: where it says something else than Luna's, or cannot
+/// be given, Luna's own comes with it, so that a newer Luna's words are not
+/// lost to whoever rewrites it.
 fn get_at(dirs: &Dirs, key: &str, path: Option<&str>) -> Result<Value> {
+    let mut found = item_at(dirs, key, path)?;
+    if let Some(name) = key.strip_prefix("system/") {
+        let same = match found["text"].as_str() {
+            Some(text) => system::says_lunas(name, text)?,
+            None => false,
+        };
+        if !same {
+            found["luna"] = json!(system::luna_text(name)?);
+        }
+    }
+    Ok(found)
+}
+
+fn item_at(dirs: &Dirs, key: &str, path: Option<&str>) -> Result<Value> {
     let path = file_name(key, path)?;
     let (root, current, reasons) = read_source(dirs)?;
     let path_name = display_path(key, &path);
@@ -136,7 +155,8 @@ fn get_at(dirs: &Dirs, key: &str, path: Option<&str>) -> Result<Value> {
     for (name, encoded) in &content.0 {
         let bytes = STANDARD.decode(encoded)?;
         files.push(json!({"path":display_path(key,name), "size":bytes.len()}));
-        if *name == path && bytes.len() <= TEXT_BYTES {
+        // One too long for an answer goes to a file as it is answered (mcp/size.rs).
+        if *name == path {
             read = host::decode(&bytes);
         }
     }
@@ -227,6 +247,9 @@ impl Change {
         let mut expected = current.items.clone();
         if let Some(bytes) = &bytes {
             bytes.checked(&key)?;
+            if let Some(why) = brings(old, Some(bytes))?.refused_to_session() {
+                return Err(why.into());
+            }
             expected.insert(key.clone(), bytes.clone());
         } else {
             expected.remove(&key);
@@ -296,12 +319,19 @@ mod tests {
         let current = Manifest::empty();
         let author = Proposal { session: "one".into(), label: "One".into(), why: "test".into() };
         let args = |key, path| json!({"key":key,"action":"write","files":[{"path":path,"text":"hello"}]});
-        for key in ["../secret", "skills/../secret", "skills/NUL.txt", "instructions/a.md:stream", "C:/file", "system/arbitrary"] {
+        for key in
+            ["../secret", "skills/../secret", "skills/NUL.txt", "instructions/a.md:stream", "C:/file", "system/arbitrary", "hooks/guard"]
+        {
             assert!(Change::parse(&args(key, "SKILL.md")).is_err(), "{key}");
         }
         for path in ["../secret", "/top", "C:/file", "\\server\\path", "data/a:stream", "a/.git/x", "a/COM¹.txt"] {
             assert!(Change::parse(&args("skills/demo", path)).is_err(), "{path}");
             assert!(file_name("skills/demo", Some(path)).is_err(), "{path}");
+        }
+        // A hook would run without asking: no session proposes one.
+        for (action, files) in [("write", args("hooks/guard", "guard.sh")["files"].clone()), ("delete", Value::Null)] {
+            let hook = json!({"key":"hooks/guard","action":action,"files":files,"why":"test"});
+            assert!(propose("test", &hook).is_err(), "{action}");
         }
         let collision = json!({"key":"skills/demo","action":"write","files":[
             {"path":"SKILL.md","text":"hello"},{"path":"a/one","text":"one"},{"path":"A/two","text":"two"}
@@ -320,13 +350,13 @@ mod tests {
         f.skill("demo", "Read me");
         let demo = f.dirs.skills().join("demo");
         fs::write(demo.join("image"), [0, 255]).unwrap();
-        fs::write(demo.join("large"), vec![b'a'; TEXT_BYTES + 1]).unwrap();
+        fs::write(demo.join("large"), vec![b'a'; MAX_FILE]).unwrap();
         let found = get_at(&f.dirs, "skills/demo", None).unwrap();
         assert!(found["text"].as_str().unwrap().contains("Read me"));
         assert_eq!(found["version"], source(&f.dirs).unwrap().1.hashes["skills/demo"]);
-        for path in ["image", "large"] {
+        for (path, text) in [("image", None), ("large", Some(MAX_FILE))] {
             let found = get_at(&f.dirs, "skills/demo", Some(path)).unwrap();
-            assert!(found.get("text").is_none());
+            assert_eq!(found["text"].as_str().map(str::len), text, "any text whole, and nothing of a binary file");
             assert!(found["files"].as_array().unwrap().iter().any(|file| file["path"] == path && file["size"].as_u64().unwrap() > 0));
         }
         fs::write(demo.join("large"), vec![b'a'; MAX_FILE + 1]).unwrap();
@@ -345,5 +375,30 @@ mod tests {
         assert!(refused["files"].as_array().unwrap().is_empty());
         assert!(refused.get("text").is_none());
         unlink_dir(&link);
+    }
+
+    #[test]
+    fn a_changed_system_text_is_read_beside_lunas_own() {
+        let f = Fixture::new("tools-system");
+        fs::create_dir(&f.dirs.data).unwrap();
+        let own = system::luna_text(system::ROLE_LEAD).unwrap();
+        assert!(get_at(&f.dirs, "system/role-lead", None).is_err(), "nothing of it is in the Library");
+        let changed = f.dirs.root.join("system/role-lead");
+        fs::create_dir_all(&changed).unwrap();
+        fs::write(changed.join("TEXT.md"), "Lead as I say.").unwrap();
+        let found = get_at(&f.dirs, "system/role-lead", None).unwrap();
+        assert_eq!((&found["text"], &found["luna"]), (&json!("Lead as I say."), &json!(own)));
+        // Saved back to Luna's words, by an editor with line ends of its own too.
+        for same in [own.to_owned(), own.replace("\r\n", "\n").replace('\n', "\r\n")] {
+            fs::write(changed.join("TEXT.md"), &same).unwrap();
+            let found = get_at(&f.dirs, "system/role-lead", None).unwrap();
+            assert!(found["text"] == json!(same) && found.get("luna").is_none(), "{found}");
+        }
+        // One that will not do is not served, and Luna's own is what is.
+        fs::write(changed.join("TEXT.md"), [0xff, 0xfe]).unwrap();
+        let found = get_at(&f.dirs, "system/role-lead", None).unwrap();
+        assert!(found.get("text").is_none() && found["luna"] == json!(own), "{found}");
+        f.skill("demo", "Read me");
+        assert!(get_at(&f.dirs, "skills/demo", None).unwrap().get("luna").is_none());
     }
 }

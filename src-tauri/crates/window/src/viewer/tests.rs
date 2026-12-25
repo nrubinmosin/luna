@@ -117,17 +117,233 @@ fn viewer_links_only_use_the_local_reader_and_show_rejections(cx: &mut TestAppCo
 
     let current = file("README.md");
     let parent = Path::new(&current).parent().unwrap().parent().unwrap().join("notes.txt");
-    assert_eq!(markdown_target("../notes.txt#title", &current).unwrap(), parent.to_str().unwrap());
-    assert_eq!(markdown_target("#notes", &current).unwrap(), current);
-    assert_eq!(markdown_target("./a/%2e%2e/notes.txt", &current).unwrap(), file("notes.txt"));
+    assert_eq!(markdown_target("../notes.txt#title", &current, cfg!(windows)).unwrap(), parent.to_str().unwrap());
+    assert_eq!(markdown_target("#notes", &current, cfg!(windows)).unwrap(), current);
+    assert_eq!(markdown_target("./a/%2e%2e/notes.txt", &current, cfg!(windows)).unwrap(), file("notes.txt"));
     let uri = if cfg!(windows) { "file:///C:/work/docs/../notes.txt#title" } else { "file:///work/docs/../notes.txt#title" };
-    assert_eq!(markdown_target(uri, &current).unwrap(), file("notes.txt"));
+    assert_eq!(markdown_target(uri, &current, cfg!(windows)).unwrap(), file("notes.txt"));
     host.fail(cmd::READ_TEXT_FILE, Some("not a text file"));
     cx.update(|window, cx| viewer.update(cx, |v, cx| v.follow("./notes%20here.txt", window, cx)));
     cx.run_until_parked();
     let path = file("notes here.txt");
     viewer.read_with(cx, |v, _| assert_eq!(v.opened(), Some((path.as_str(), None, Some("not a text file")))));
     assert_eq!(host.calls_of(cmd::READ_TEXT_FILE)[1], json!({ "path": path }));
+}
+
+fn guest_viewer(cx: &mut TestAppContext) -> (Arc<FakeHost>, Entity<Viewer>, &mut gpui::VisualTestContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    let (_, inbox) = mailbox();
+    let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
+    let viewer = models.viewer.clone();
+    let workspace = models.workspace.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
+    // The editor of This PC is set, and still not offered.
+    cx.update(|_, cx| {
+        workspace.update(cx, |w, cx| {
+            w.take_prefs(crate::panels::Prefs { editor: "code".into(), ..w.prefs().clone() }, cx);
+        })
+    });
+    (host, viewer, cx)
+}
+
+#[gpui::test]
+fn a_guest_files_links_and_actions_stay_in_the_guest(cx: &mut TestAppContext) {
+    let (host, viewer, cx) = guest_viewer(cx);
+    host.answer(cmd::READ_GUEST_TEXT_FILE, json!({ "text": "# Read me" }));
+    let readme = "/home/agent/projects/site/README.md";
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(readme.into(), None, window, cx)));
+    cx.run_until_parked();
+
+    for (link, path) in [
+        ("docs/a.md", "/home/agent/projects/site/docs/a.md"),
+        ("../../../notes.txt", "/home/agent/notes.txt"),
+        ("/etc/hosts", "/etc/hosts"),
+        ("file:///C:/Windows/win.ini", "/C:/Windows/win.ini"),
+    ] {
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.follow(link, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(host.calls_of(cmd::READ_GUEST_TEXT_FILE).last(), Some(&json!({ "path": path })), "{link}");
+    }
+    let reads = host.calls_of(cmd::READ_GUEST_TEXT_FILE).len();
+    for link in ["C:/Windows/win.ini", "//server/share/a.txt", "https://example.test/a.txt"] {
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.follow(link, window, cx)));
+        viewer.read_with(cx, |v, _| assert!(v.view.as_ref().unwrap().notice.is_some(), "{link}"));
+    }
+    assert_eq!(host.calls_of(cmd::READ_GUEST_TEXT_FILE).len(), reads);
+
+    // The actions behind the buttons it does not show send nothing either.
+    host.fail(cmd::READ_GUEST_TEXT_FILE, Some("not a text file"));
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open("/home/agent/logo.png".into(), None, window, cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        viewer.update(cx, |v, cx| {
+            v.open_folder(cx);
+            v.open_editor(cx);
+            v.open_elsewhere(cmd::OPEN_TEXT_FILE_EDITOR, "", cx);
+        })
+    });
+    cx.run_until_parked();
+    for local in [cmd::READ_TEXT_FILE, cmd::OPEN_TEXT_FILE_FOLDER, cmd::OPEN_TEXT_FILE_EDITOR] {
+        assert!(host.calls_of(local).is_empty(), "{local}");
+    }
+    host.fail(cmd::READ_GUEST_TEXT_FILE, Some(&"long ".repeat(4096)));
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open("/home/agent/a.txt".into(), None, window, cx)));
+    cx.run_until_parked();
+    viewer.read_with(cx, |v, _| assert_eq!(v.opened().unwrap().2.unwrap().len(), GUEST_ERROR_MAX));
+}
+
+fn stale(viewer: &Entity<Viewer>, cx: &gpui::VisualTestContext) -> Option<Stale> {
+    viewer.read_with(cx, |v, _| v.view.as_ref().unwrap().stale)
+}
+
+/// The text shown, and what the viewer says under it.
+fn shown(viewer: &Entity<Viewer>, cx: &gpui::VisualTestContext) -> (Option<String>, Option<String>) {
+    viewer.read_with(cx, |v, _| {
+        let view = v.view.as_ref().unwrap();
+        let text = view.read.as_ref().and_then(|read| read.as_ref().ok()).map(|doc| doc.file.text.to_string());
+        (text, view.notice.as_ref().map(ToString::to_string))
+    })
+}
+
+fn after_a_check(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.executor().advance_clock(CHANGE_CHECK);
+    cx.run_until_parked();
+}
+
+/// The link of an environment comes and goes, and This PC's with its core.
+/// What is shown stays, the viewer says it no longer looks, and Reload and
+/// links go over the link there is now.
+#[gpui::test]
+fn a_file_outlives_the_link_it_was_read_on(cx: &mut TestAppContext) {
+    for paths in [crate::SessionPaths::GuestLinux(1), crate::SessionPaths::ThisPc] {
+        let host = FakeHost::new();
+        host.session_paths_as(paths);
+        host.reconnect(1);
+        let read = if paths.is_guest() { cmd::READ_GUEST_TEXT_FILE } else { cmd::READ_TEXT_FILE };
+        let (_, inbox) = mailbox();
+        let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
+        let viewer = models.viewer.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
+        let (name, other) =
+            if paths.is_guest() { ("/work/README.md".into(), "/work/other.md".into()) } else { (file("README.md"), file("other.md")) };
+        host.answer(read, json!({ "text": "before", "modified": "old" }));
+        host.answer("test_file_modified", json!("old"));
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(name.clone(), None, window, cx)));
+        after_a_check(cx);
+        assert_eq!(stale(&viewer, cx), None);
+
+        host.disconnect();
+        after_a_check(cx);
+        assert_eq!(stale(&viewer, cx), Some(Stale::Unchecked));
+        let reload = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| viewer.update(cx, |v, cx| v.reload(window, cx)));
+            cx.run_until_parked();
+        };
+        host.fail(read, Some("not there yet"));
+        reload(cx);
+        let notice = Some("Could not reload the file. not there yet".into());
+        assert_eq!(shown(&viewer, cx), (Some("before".into()), notice), "a failed Reload takes nothing away");
+        assert_eq!(stale(&viewer, cx), Some(Stale::Unchecked), "and is offered again");
+
+        host.reconnect(2);
+        host.fail(read, None);
+        host.answer(read, json!({ "text": "after", "modified": "new" }));
+        host.answer("test_file_modified", json!("new"));
+        reload(cx);
+        assert_eq!(shown(&viewer, cx), (Some("after".into()), None));
+        after_a_check(cx);
+        assert_eq!(stale(&viewer, cx), None, "it is watched again");
+
+        // A link and the path's copy, clicked right after another reconnect.
+        host.reconnect(3);
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.copy_path(cx)));
+        cx.run_until_parked();
+        assert_eq!(shown(&viewer, cx).1.as_deref(), Some("Path copied."));
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.follow("other.md", window, cx)));
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| assert_eq!(v.opened(), Some((other.as_str(), None, None))));
+
+        // Another machine under the same window is not the file's.
+        let reads = host.calls_of(read).len();
+        host.session_paths_as(crate::SessionPaths::GuestLinux(9));
+        reload(cx);
+        assert_eq!((host.calls_of(read).len(), shown(&viewer, cx).0.as_deref()), (reads, Some("after")));
+        host.session_paths_as(paths);
+    }
+}
+
+/// A core held up by a filesystem is asked less and less often.
+#[gpui::test]
+fn a_guest_check_that_fails_is_asked_again_ever_later(cx: &mut TestAppContext) {
+    let (host, viewer, cx) = guest_viewer(cx);
+    host.answer(cmd::READ_GUEST_TEXT_FILE, json!({ "text": "notes", "modified": "old" }));
+    host.fail("test_file_modified", Some("The environment did not answer in time."));
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open("/home/agent/notes.txt".into(), None, window, cx)));
+    let mut asked = Vec::new();
+    for tick in 1..=127 {
+        let before = host.calls_of("test_file_modified").len();
+        after_a_check(cx);
+        if host.calls_of("test_file_modified").len() > before {
+            asked.push(tick);
+        }
+    }
+    assert_eq!(asked, [1, 3, 7, 15, 31, 63, 95, 127], "twice as long each time, a minute at most");
+    // One answer brings the usual pace back.
+    host.fail("test_file_modified", None);
+    host.answer("test_file_modified", json!("old"));
+    for _ in 0..32 {
+        after_a_check(cx);
+    }
+    let before = host.calls_of("test_file_modified").len();
+    after_a_check(cx);
+    assert_eq!(host.calls_of("test_file_modified").len(), before + 1);
+    assert_eq!(stale(&viewer, cx), None);
+}
+
+/// Only Windows parts the folders of This PC at a backslash.
+#[test]
+fn a_file_is_named_by_the_rules_of_its_machine() {
+    let here = crate::SessionPaths::ThisPc;
+    assert_eq!(file_name(here, r"/work/a\b.md"), if cfg!(windows) { "b.md" } else { r"a\b.md" });
+    assert_eq!(file_name(crate::SessionPaths::GuestLinux(1), r"/work/a\b.md"), r"a\b.md");
+    assert_eq!(extension(here, "/work/.profile"), None);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_guest_file_shows_no_button_of_this_pc(cx: &mut TestAppContext) {
+    let (host, viewer, cx) = guest_viewer(cx);
+    host.answer(cmd::READ_GUEST_TEXT_FILE, json!({ "text": "# Read me" }));
+    for (path, copy) in [("/home/agent/README.md", "viewer-copy-path"), ("/home/agent/logo.png", "viewer-error-copy")] {
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(path.into(), None, window, cx)));
+        cx.run_until_parked();
+        for id in ["viewer-folder", "viewer-open-editor", "viewer-error-folder", "viewer-error-editor"] {
+            assert!(cx.debug_bounds(id).is_none(), "{id} for {path}");
+        }
+        assert!(cx.debug_bounds(copy).is_some(), "{copy} for {path}");
+        host.fail(cmd::READ_GUEST_TEXT_FILE, Some("not a text file"));
+    }
+}
+
+#[gpui::test]
+fn a_guest_file_reads_as_changed_by_its_answer_and_not_by_a_failed_check(cx: &mut TestAppContext) {
+    let (host, viewer, cx) = guest_viewer(cx);
+    let time = json!("2026-01-02T03:04:05Z");
+    host.answer(cmd::READ_GUEST_TEXT_FILE, json!({ "text": "notes", "modified": time }));
+    cx.update(|window, cx| viewer.update(cx, |v, cx| v.open("/home/agent/notes.txt".into(), None, window, cx)));
+    host.answer("test_file_modified", time);
+    after_a_check(cx);
+    assert_eq!(stale(&viewer, cx), None);
+    host.fail("test_file_modified", Some("The environment is still reading other files."));
+    after_a_check(cx);
+    assert_eq!(stale(&viewer, cx), None);
+    host.fail("test_file_modified", None);
+    host.answer("test_file_modified", serde_json::Value::Null);
+    after_a_check(cx);
+    after_a_check(cx);
+    assert_eq!(stale(&viewer, cx), Some(Stale::Changed), "a file that went away");
 }
 
 #[gpui::test]
@@ -345,13 +561,13 @@ fn viewer_retains_the_snapshot_until_reload(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.executor().advance_clock(CHANGE_CHECK);
     cx.run_until_parked();
-    assert!(viewer.read_with(cx, |v, _| v.view.as_ref().unwrap().changed));
+    assert_eq!(stale(&viewer, cx), Some(Stale::Changed));
     assert_eq!(host.calls_of("test_file_modified"), vec![serde_json::Value::Null]);
     assert_eq!(host.calls_of(cmd::READ_TEXT_FILE).len(), 1);
     host.answer(cmd::READ_TEXT_FILE, json!({ "text": "after", "modified": "new" }));
     cx.update(|window, cx| viewer.update(cx, |v, cx| v.reload(window, cx)));
     cx.run_until_parked();
-    assert!(!viewer.read_with(cx, |v, _| v.view.as_ref().unwrap().changed));
+    assert_eq!(stale(&viewer, cx), None);
     assert_eq!(host.calls_of(cmd::READ_TEXT_FILE).len(), 2);
 }
 

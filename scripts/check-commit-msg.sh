@@ -40,13 +40,26 @@
 
 LC_ALL=C
 export LC_ALL
+# A reader that is gone (| head) must not end the check before its verdict: git
+# for Windows takes a hook killed that way for one that passed.
+trap '' PIPE
 
 robot=$(printf '\360\237\244\226')
 types='feat|fix|docs|chore|refactor|test|build|ci|perf|style'
 
-# Characters, not bytes: with LC_ALL=C a shell counts bytes, so the UTF-8
-# continuation bytes go first and one byte per character stays.
-length() { printf '%s' "$1" | tr -d '\200-\277' | wc -c | tr -d ' '; }
+# A process costs tens of milliseconds under Git for Windows, so a line that
+# cannot match is told by the shell alone, and only the rest reach grep.
+
+# Sets chars to the characters in $1, not its bytes: with LC_ALL=C a shell
+# counts bytes, so the UTF-8 continuation bytes go first and one byte per
+# character stays. A line with none is counted as it is.
+continuation="[$(printf '\200')-$(printf '\277')]"
+length() {
+    case $1 in
+        *$continuation*) chars=$(printf '%s' "$1" | tr -d '\200-\277' | wc -c | tr -d ' ') ;;
+        *) chars=${#1} ;;
+    esac
+}
 
 matches() { printf '%s\n' "$1" | grep -qE "$2"; }
 matches_i() { printf '%s\n' "$1" | grep -qiE "$2"; }
@@ -98,11 +111,18 @@ check_message() {
             *"$robot"*) why='robot emoji' ;;
         esac
         if [ -z "$why" ]; then
-            if matches_i "$line" '^[[:space:]]*co-authored-by[[:space:]]*:'; then
-                why='Co-Authored-By trailer'
-            elif matches "$line" '^[[:space:]#]*Generated with ([A-Z[]|https?://)'; then
-                why='"Generated with" attribution'
-            fi
+            case $line in
+                *[Aa][Uu][Tt][Hh][Oo][Rr][Ee][Dd]*)
+                    if matches_i "$line" '^[[:space:]]*co-authored-by[[:space:]]*:'; then why='Co-Authored-By trailer'; fi
+                    ;;
+            esac
+        fi
+        if [ -z "$why" ]; then
+            case $line in
+                *'Generated with '*)
+                    if matches "$line" '^[[:space:]#]*Generated with ([A-Z[]|https?://)'; then why='"Generated with" attribution'; fi
+                    ;;
+            esac
         fi
         if [ -n "$why" ]; then
             printf '  line %s (AI attribution, %s): %s\n' "$n" "$why" "$line"
@@ -129,10 +149,13 @@ check_message() {
                     form=no
                     ;;
             esac
-            if matches "$subject" '^Luna [0-9]+\.[0-9]+\.[0-9]+$'; then form=no; fi
+            case $subject in
+                'Luna '*) if matches "$subject" '^Luna [0-9]+\.[0-9]+\.[0-9]+$'; then form=no; fi ;;
+            esac
             [ "$form" = yes ] || continue
-            if [ "$(length "$subject")" -gt 72 ]; then
-                printf '  line %s (subject longer than 72 characters, %s): %s\n' "$n" "$(length "$subject")" "$line"
+            length "$subject"
+            if [ "$chars" -gt 72 ]; then
+                printf '  line %s (subject longer than 72 characters, %s): %s\n' "$n" "$chars" "$line"
                 bad=1
             fi
             case $subject in
@@ -141,10 +164,16 @@ check_message() {
                     bad=1
                     ;;
             esac
-            if matches_i "$subject" "^($types)(\([^)]*\))?!?: "; then
+            prefixed=no
+            case $subject in
+                *': '*) if matches_i "$subject" "^($types)(\([^)]*\))?!?: "; then prefixed=yes; fi ;;
+            esac
+            capital=no
+            case $subject in [ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*) capital=yes ;; esac
+            if [ "$prefixed" = yes ]; then
                 printf '  line %s (type prefix; say what the change does, the type is in the sentence): %s\n' "$n" "$line"
                 bad=1
-            elif ! matches "$subject" '^([A-Z0-9]|\.?[a-z][a-z0-9]*[-_./][^ ]*)'; then
+            elif [ "$capital" = no ] && ! matches "$subject" '^\.?[a-z][a-z0-9]*[-_./][^ ]*'; then
                 printf '  line %s (subject starts with a lowercase word; start with a capital, a digit or a path-like name): %s\n' "$n" "$line"
                 bad=1
             fi
@@ -155,11 +184,12 @@ check_message() {
             printf '  line %s (line 2 is not blank; a blank line separates the subject from the body): %s\n' "$n" "$line"
             bad=1
         fi
-        if [ "$(length "$line")" -gt 72 ]; then
+        length "$line"
+        if [ "$chars" -gt 72 ]; then
             case $line in
                 *://* | [[:space:]]*) ;; # a URL, an indented line
                 *' '*)
-                    printf '  line %s (body line longer than 72 characters, %s; wrap it): %s\n' "$n" "$(length "$line")" "$line"
+                    printf '  line %s (body line longer than 72 characters, %s; wrap it): %s\n' "$n" "$chars" "$line"
                     bad=1
                     ;;
             esac

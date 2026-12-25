@@ -276,6 +276,11 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Image load and uploaded filesystem import | Allow after checking destination names. Refuse remote import and loads lacking `manifest.json` or containing `repositories` |
 | Image push, commit, image prune, build prune and engine-wide BuildKit calls | Refuse |
 
+A refusal of an unmapped bind reports the source as the Docker request spells
+it, with control characters escaped and long paths truncated. It explains the
+projects-folder limit for guest paths and suggests `TMPDIR` under projects for
+temporary sources. Windows paths keep their own diagnostic.
+
 The engine creates a missing named volume itself during a container create,
 with no label to tell whose it is. The proxy creates it first, with the
 environment's label and a stamp, and the receipt recorded before the call, so
@@ -319,8 +324,10 @@ contain pre-existing hard links whose contents are visible inside the
 mount. Luna does not check the link count of every file in a directory
 tree. Unverifiable paths fail closed.
 
-The host registry keeps each environment's host-read folders. Settings
-can edit the list. When the sidecar accepts **Remember for this
+The host registry keeps each environment's host-read folders. Its page in the
+Environments panel can edit the list. A folder or network is taken back
+whatever state the environment is in, a journaled removal included; none is
+given to one that is being removed. When the sidecar accepts **Remember for this
 environment**, the core saves the eligible folders from its own Windows
 check for that request ID. The host matches grants by directory identity
 (volume serial and file ID).
@@ -359,8 +366,8 @@ Existing containers keep their mount configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
-options and foreign targets. Layout 2 installs no Docker guard hook for
-either CLI, including chat, helper and login paths. Only the proxy asks in
+options and foreign targets. Luna installs no Docker hook in either CLI,
+including chat, helper and login paths. Only the proxy asks in
 Luna. Provider permissions and This PC behavior are unchanged. Docker
 errors name the refused operation, reason and a safer alternative.
 Restart policies can bring workloads back without another approval.
@@ -611,6 +618,15 @@ before answering on the original pipe. A lost window or sidecar link
 cancels the claim. The native process admits at most 16 simultaneous
 questions and one per environment. The guest UI and guest control link
 carry neither these questions nor answers.
+
+The dialog (`crates/window/src/dialogs/held.rs`) comes up under whatever the
+person is doing. So its two yeses, **Allow once** and **Remember for this
+environment**, take a click or a key only once it has been up for 500 ms and
+the end of the request has been in view, and its keyboard goes by the rule of
+every such question (`dialogs/keys.rs`,
+[Native window](native-window.md#dialogs)). While a yes that is kept is being
+saved, neither Deny, Esc nor the close box takes the dialog down, so that a save
+that failed is always told; one with no answer after ten seconds counts as failed.
 
 The private `/control/control.sock` checks Linux SO_PEERCRED against
 `control_uid`. Use the sidecar UID for the native exec client. Send

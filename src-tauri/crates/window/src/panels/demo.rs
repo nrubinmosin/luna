@@ -71,9 +71,12 @@ pub fn accounts() -> Value {
     ])
 }
 
+#[cfg(test)]
 pub const PROJECT_GROUP: &str = r"E:\Projects\Studio\Shop";
+#[cfg(test)]
 pub const PROJECT_REPO: &str = r"E:\Projects\Studio\Shop\shop-app";
 
+#[cfg(test)]
 pub fn folder_scope_overview() -> Value {
     let mut o = overview();
     o["folders"] = json!([
@@ -85,9 +88,12 @@ pub fn folder_scope_overview() -> Value {
     o
 }
 
+#[cfg(test)]
 pub const GUEST_PROJECT: &str = "/home/agent/projects/Shop";
+#[cfg(test)]
 pub const GUEST_REPO: &str = "/home/agent/projects/Shop/shop-app";
 
+#[cfg(test)]
 pub fn guest_folder_scope_overview() -> Value {
     let mut o = folder_scope_overview();
     o["root"] = json!("/home/agent/library");
@@ -102,6 +108,7 @@ pub fn guest_folder_scope_overview() -> Value {
 
 /// A library split by where its entries run: an account file of each place,
 /// and skills of one place beside one of both.
+#[cfg(test)]
 pub fn runs_on_overview() -> Value {
     let mut o = overview();
     o["instructions"][0]["runsOn"] = json!("thisPc");
@@ -123,6 +130,7 @@ pub fn runs_on_overview() -> Value {
 
 /// One file split in two: `main` for both places, and `pc-rules`, for This PC
 /// only, chosen for all accounts beside it.
+#[cfg(test)]
 pub fn split_overview() -> Value {
     let mut o = runs_on_overview();
     o["instructions"] = json!([
@@ -138,6 +146,7 @@ pub fn split_overview() -> Value {
 }
 
 /// The same as an environment has it, which is sent nothing of This PC's own.
+#[cfg(test)]
 pub fn guest_runs_on_overview() -> Value {
     let mut o = runs_on_overview();
     let guest = guest_folder_scope_overview();
@@ -155,6 +164,68 @@ pub fn guest_runs_on_overview() -> Value {
         { "skill": "deploy-check", "target": account, "status": "current" }
     ]);
     o
+}
+
+/// The CLIs a core runs: their states and the versions it keeps.
+pub fn clis(host: &FakeHost) {
+    // Claude Code keeps a version to go back to; Codex's is one older than
+    // any this Luna runs.
+    host.respond(cmd::CLI_STATUS, |args| {
+        let (provider, version, path) = match args["provider"].as_str() {
+            Some("codex") => ("codex", "0.171.0", "C:\\luna\\codex-cli\\current\\codex.exe"),
+            _ => ("claude", "2.1.330", "C:\\luna\\claude-cli\\current\\claude.exe"),
+        };
+        json!({ "provider": provider, "phase": "idle", "version": version, "path": path, "latest": version, "got": 0, "total": null,
+                "error": null, "note": null, "checkedAtMs": 1_763_540_000_000u64 })
+    });
+    host.respond(cmd::CLI_VERSIONS, |args| {
+        let row = |version: &str, current: bool, below: bool| {
+            json!({ "dir": version, "version": version, "current": current, "previous": !current, "inUse": current, "belowFloor": below, "bad": null })
+        };
+        match args["provider"].as_str() {
+            Some("codex") => json!({
+                "provider": "codex",
+                "versions": [row("0.171.0", true, false), row("0.168.0", false, true)],
+                "bad": {},
+                "canary": null,
+                "wayBack": { "dir": "0.168.0", "version": "0.168.0", "refusal": "0.168.0 is older than 0.169.0, the oldest this Luna runs" },
+            }),
+            _ => json!({
+                "provider": "claude",
+                "versions": [row("2.1.330", true, false), row("2.1.328", false, false)],
+                "bad": {},
+                "canary": null,
+                "wayBack": { "dir": "2.1.328", "version": "2.1.328", "refusal": null },
+            }),
+        }
+    });
+}
+
+/// CLIs that ask for the person: Claude Code went back from a new version by
+/// itself, and Codex has no copy that works. As the core leaves them (cli.rs):
+/// the version gone back from is swept, with only its mark kept, and nothing
+/// is left to go back to.
+pub fn troubled_clis(host: &FakeHost) {
+    const FAILED: &str = "rolled back: 2 of the 3 sessions started on Claude Code 2.1.330 failed soon after starting";
+    host.respond(cmd::CLI_STATUS, |args| match args["provider"].as_str() {
+        Some("codex") => json!({ "provider": "codex", "phase": "error", "error": "the release server did not answer" }),
+        _ => {
+            json!({ "provider": "claude", "phase": "idle", "version": "2.1.328", "latest": "2.1.330", "checkedAtMs": 1_763_540_000_000u64,
+                    "note": format!("2.1.330, the newest release, was turned away ({FAILED}); staying on 2.1.328 until a newer one is out") })
+        }
+    });
+    host.respond(cmd::CLI_VERSIONS, |args| match args["provider"].as_str() {
+        Some("codex") => json!({ "provider": "codex", "versions": [] }),
+        _ => json!({
+            "provider": "claude",
+            "versions": [
+                { "dir": "2.1.328", "version": "2.1.328", "current": true },
+                { "dir": "2.1.321", "version": "2.1.321", "inUse": true }
+            ],
+            "bad": { "2.1.330": FAILED },
+            "wayBack": null,
+        }),
+    });
 }
 
 /// Every command of the panels' answered as a person's Luna might.
@@ -273,10 +344,16 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "C:\\Users\\me\\luna-accounts", "isDefault": true }));
     host.answer(cmd::SET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
     let helpers = json!({ "maxHelpers": 32, "min": 1, "max": 64,
-        "delegateAutoCompactTokens": 0, "leadHandoff": { "on": true, "threshold": 60 } });
+        "delegateAutoCompactTokens": 0, "agentSettings": true, "leadHandoff": { "on": true, "threshold": 60 } });
     for c in [cmd::HELPER_SETTINGS, cmd::SET_MAX_HELPERS] {
         host.answer(c, helpers.clone());
     }
+    let switched = helpers.clone();
+    host.respond(cmd::SET_AGENT_SETTINGS, move |args| {
+        let mut updated = switched.clone();
+        updated["agentSettings"] = args["on"].clone();
+        updated
+    });
     host.respond(cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS, move |args| {
         let mut updated = helpers.clone();
         updated["delegateAutoCompactTokens"] = args["tokens"].clone();
@@ -288,34 +365,9 @@ pub fn answer_all(host: &FakeHost) {
     host.respond(cmd::SET_TRUST_CODEX_HOOKS, |args| args["on"].clone());
     host.answer(cmd::COPY_ON_SELECT, json!("off"));
     host.respond(cmd::SET_COPY_ON_SELECT, |args| args["value"].clone());
-    // Claude Code keeps a version to go back to; Codex's is one Luna turned away.
-    host.respond(cmd::CLI_STATUS, |args| {
-        let (provider, version, path) = match args["provider"].as_str() {
-            Some("codex") => ("codex", "0.171.0", "C:\\luna\\codex-cli\\current\\codex.exe"),
-            _ => ("claude", "2.1.330", "C:\\luna\\claude-cli\\current\\claude.exe"),
-        };
-        json!({ "provider": provider, "phase": "idle", "version": version, "path": path, "latest": version, "got": 0, "total": null,
-                "error": null, "note": null, "checkedAtMs": 1_763_540_000_000u64 })
-    });
-    host.respond(cmd::CLI_VERSIONS, |args| {
-        let row = |version: &str, current: bool, previous: bool, bad: Value| {
-            json!({ "dir": version, "version": version, "current": current, "previous": previous, "inUse": current, "belowFloor": false, "bad": bad })
-        };
-        match args["provider"].as_str() {
-            Some("codex") => json!({
-                "provider": "codex",
-                "versions": [row("0.171.0", true, false, Value::Null), row("0.170.0", false, true, json!("rolled back by hand"))],
-                "canary": null,
-                "wayBack": { "dir": "0.170.0", "version": "0.170.0", "refusal": "0.170.0 was turned away (rolled back by hand)" },
-            }),
-            _ => json!({
-                "provider": "claude",
-                "versions": [row("2.1.330", true, false, Value::Null), row("2.1.328", false, true, Value::Null)],
-                "canary": null,
-                "wayBack": { "dir": "2.1.328", "version": "2.1.328", "refusal": null },
-            }),
-        }
-    });
+    host.answer(cmd::WAITING_TEXTS, json!(crate::dto::WaitingTexts::default()));
+    host.respond(cmd::SET_WAITING_TEXTS, |args| args["value"].clone());
+    clis(host);
     host.answer(cmd::CLI_ROLL_BACK, json!({ "from": "2.1.330", "to": "2.1.328" }));
     host.answer(cmd::CLI_UPDATE_NOW, Value::Null);
     host.answer(
@@ -349,6 +401,20 @@ pub fn answer_all(host: &FakeHost) {
     );
     host.answer(cmd::ACCOUNT_IDENTITY, json!({ "path": "C:\\Users\\me\\luna-accounts\\anthropic\\work", "id": "f00d:01" }));
     host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[0]["path"], "id": "f00d:01" }));
+    host.answer(
+        cmd::ACCOUNT_HOOKS,
+        json!([{ "file": "settings.json", "revision": "opened", "hooks": [], "error": null, "cut": false, "off": false, "willOverwriteOnSync": false }]),
+    );
+    host.answer(
+        cmd::CLAUDE_TRUSTED_FOLDERS,
+        json!([
+            { "folder": "E:\\Projects\\Studio", "without": "asks" },
+            { "folder": "E:\\Projects\\Studio\\Shop\\shop-app", "without": { "through": "E:\\Projects\\Studio" } },
+            { "folder": "\\\\files\\team\\site", "without": "unknown" },
+            { "folder": "e:/projects/old", "without": "unused" }
+        ]),
+    );
+    host.answer(cmd::CLAUDE_UNTRUST_FOLDER, json!(true));
     host.answer(cmd::DELETE_ACCOUNT_CHECKED, Value::Null);
     let sync = json!({ "claude": "work", "codex": null, "onStart": false });
     for c in [cmd::SETTINGS_SYNC_STATE, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START] {
@@ -369,84 +435,66 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("properties-state", vec!["properties c-parser", "property-section state"]),
         ("properties-command", vec!["properties c-parser", "property-expand-command"]),
         ("properties-library", vec!["properties props-helper", "property-section library"]),
-        ("library", vec!["panel library"]),
-        ("library-skill", vec!["panel library", "select skill review"]),
-        ("library-instructions", vec!["panel library", "select instructions terse"]),
-        ("library-where", vec!["panel library", "menu lib-where"]),
-        ("library-environment-where", vec!["panel library", "menu lib-where"]),
-        ("library-environment-folder", vec!["panel library", "library-guest-place work /home/agent/projects/Shop/shop-app"]),
-        ("library-environment-browser", vec!["panel library", "library-guest-place work"]),
-        ("library-except", vec!["panel library", "library-except"]),
-        ("library-preview-account", vec!["panel library", "menu lib-preview-account"]),
-        ("library-preview-role", vec!["panel library", "menu lib-preview-role"]),
-        ("library-runs-on", vec!["panel library", "select skill deploy-check", "library-runs-on"]),
-        ("library-runs-on-system", vec!["panel library", "select system environment"]),
-        ("library-runs-on-placement", vec!["panel library"]),
-        ("library-runs-on-split", vec!["panel library"]),
-        ("library-runs-on-folder", vec!["panel library", "select folder E:\\Projects\\luna", "library-placement-end"]),
-        ("library-runs-on-overview", vec!["panel library", "library-overview"]),
-        ("library-runs-on-review", vec!["panel library", "library-incoming"]),
-        (
-            "library-environment-runs-on-folder",
-            vec!["panel library", "library-guest-place work /home/agent/projects/Shop/shop-app", "library-placement-end"],
-        ),
-        ("library-environment-runs-on-place", vec!["panel library", "menu lib-preview-place"]),
-        ("library-environment-runs-on-preview", vec!["panel library", "library-preview-place work", "library-placement-end"]),
-        ("library-environment-runs-on-stopped", vec!["panel library", "library-preview-place staging"]),
-        (
-            "library-create",
-            vec![
-                "panel library",
-                "select folder E:\\Projects\\A very long project folder for narrow placement menus",
-                "library-create a-skill-name-long-enough-to-exercise-the-name-field",
-            ],
-        ),
-        ("library-split", vec!["panel library", "select skill review", "library-split"]),
-        ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
-        ("library-folder-project", vec!["panel library", r"select folder E:\Projects\Studio\Shop"]),
-        ("library-folder-widen", vec!["panel library", r"select folder E:\Projects\Studio\Shop\shop-app"]),
-        ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
-        ("library-incoming", vec!["panel library", "library-incoming"]),
-        ("library-review-confirm", vec!["panel library", "library-incoming", "library-accept-all open"]),
-        ("library-review-saved", vec!["panel library", "library-incoming", "library-accept-all", "library-saved"]),
-        ("library-review-empty", vec!["panel library", "library-incoming"]),
-        ("library-overview", vec!["panel library", "library-overview"]),
-        ("library-problems", vec!["panel library", "library-problems"]),
-        ("library-paused", vec!["panel library"]),
-        ("library-replacement", vec!["panel library"]),
-        ("library-unfinished", vec!["panel library"]),
-        ("library-source-missing", vec!["panel library"]),
         ("settings", vec!["panel settings"]),
-        ("settings-environments", vec!["panel settings"]),
-        ("settings-environments-empty-grants", vec!["panel settings"]),
-        ("settings-environments-downloading", vec!["panel settings"]),
-        ("settings-environments-replacing", vec!["panel settings"]),
-        ("settings-environments-legacy", vec!["panel settings"]),
-        ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
-        ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
-        ("settings-environments-stop", vec!["panel settings", "environment stop work"]),
-        ("settings-environments-update", vec!["panel settings", "environment update work"]),
-        ("settings-environments-stopping", vec!["panel settings", "environment stop work", "environment-confirm yes"]),
-        ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
-        ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
-        ("settings-environments-trouble", vec!["panel settings"]),
-        ("settings-editor", vec!["panel settings"]),
-        ("settings-editor-default", vec!["panel settings"]),
+        ("environments", vec!["panel environments", "environment show work"]),
+        ("environments-no-folders", vec!["panel environments", "environment show work"]),
+        ("environments-none", vec!["panel environments"]),
+        ("environments-name", vec!["panel environments", "environment new"]),
+        ("environments-more", vec!["panel environments", "environment more work"]),
+        ("environments-making", vec!["panel environments", "environment show research"]),
+        ("environments-updating", vec!["panel environments", "environment show work"]),
+        ("environments-older", vec!["panel environments", "environment show work"]),
+        ("environments-remove-older", vec!["panel environments", "environment remove work"]),
+        ("environments-remove", vec!["panel environments", "environment remove work"]),
+        ("environments-stop", vec!["panel environments", "environment stop work"]),
+        ("environments-update", vec!["panel environments", "environment update work"]),
+        ("environments-stopping", vec!["panel environments", "environment stop work", "environment-confirm yes"]),
+        ("environments-forget", vec!["panel environments", "environment forget archive"]),
+        ("environments-other-engine", vec!["panel environments", "environment forget previous"]),
+        ("environments-trouble", vec!["panel environments"]),
+        ("environments-half-made", vec!["panel environments", "environment show sandbox"]),
+        ("environments-broke-off", vec!["panel environments", "environment show parser"]),
+        ("environments-docker", vec!["panel environments", "environment show research"]),
+        ("settings-window", vec!["panel settings", "page window"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
-        ("settings-agents", vec!["panel settings", "page agents"]),
-        ("settings-agents-browser", vec!["panel settings", "page agents", "environment trust-folder work"]),
+        ("settings-helpers", vec!["panel settings", "page helpers"]),
+        ("settings-unread-page", vec!["panel settings", "page helpers"]),
+        ("settings-unread-once", vec!["panel settings", "page helpers"]),
+        ("settings-trust", vec!["panel settings", "page trust"]),
+        ("settings-trust-browser", vec!["panel settings", "page trust", "trust-folder work"]),
+        ("settings-pc", vec!["panel settings", "page pc"]),
+        ("settings-accounts-root", vec!["panel settings", "page pc", "settings-ask accounts-root"]),
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
+        ("settings-restart", vec!["panel settings", "page updates", "settings-ask restart"]),
+        ("settings-back", vec!["panel settings", "page updates", "settings-ask claude"]),
+        ("settings-back-stopped", vec!["panel settings", "page updates", "settings-ask claude staging"]),
+        ("settings-updates-environments", vec!["panel settings", "page updates"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),
         ("accounts-targets", vec!["panel accounts", "accounts-target This PC"]),
-        ("accounts-guest", vec!["panel accounts", "accounts-target work"]),
+        ("accounts-guest", vec!["panel accounts", "accounts-target work", "account 1"]),
+        ("accounts-stopped", vec!["panel accounts", "accounts-target staging"]),
+        ("accounts-closed", vec!["panel accounts", "account-closed codex/office"]),
+        ("accounts-page", vec!["panel accounts", "account 0"]),
+        ("accounts-codex", vec!["panel accounts", "account 3"]),
+        ("accounts-refused", vec!["panel accounts", "account 1"]),
+        ("accounts-more", vec!["panel accounts", "account 0", "accounts-menu more"]),
+        ("accounts-folder", vec!["panel accounts", "accounts-menu folder"]),
+        ("accounts-root", vec!["panel accounts", "accounts-root other"]),
+        ("accounts-first", vec!["panel accounts"]),
+        ("accounts-unlisted", vec!["panel accounts"]),
+        ("accounts-shared", vec!["panel accounts", "account-shared claude"]),
+        ("accounts-copy-ask", vec!["panel accounts", "account-shared claude", "accounts-copy claude"]),
+        ("accounts-shared-gone", vec!["panel accounts", "account-shared claude"]),
+        ("accounts-signed-out", vec!["panel accounts", "account 1"]),
+        ("accounts-late", vec!["panel accounts", "accounts-root own", "yes"]),
+        ("accounts-add-elsewhere", vec!["panel accounts", "accounts-target staging", "adding claude lab"]),
         ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
         ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
         ("accounts-paste-sources", vec!["panel accounts", "paste-settings 0"]),
         ("accounts-paste-review", vec!["panel accounts", "accounts-target This PC", "paste-settings 0", "paste-settings source work"]),
-        ("accounts-add", vec!["panel accounts", "adding"]),
-        ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
-        ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),
+        ("accounts-add", vec!["panel accounts", "adding codex lab"]),
+        ("accounts-parent", vec!["panel accounts", "account-shared claude", "accounts-menu parent"]),
         ("accounts-rename", vec!["panel accounts", "rename 0"]),
         ("accounts-delete", vec!["panel accounts", "delete 0"]),
         ("accounts-signin", vec!["panel accounts", "signin 2"]),
@@ -461,17 +509,6 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
                 "paste-settings apply",
             ],
         ),
-        ("accounts-hooks", vec!["panel accounts", "hooks open 0"]),
-        ("accounts-hooks-none", vec!["panel accounts", "hooks open 0"]),
-        ("accounts-hooks-codex", vec!["panel accounts", "hooks open 2"]),
-        ("accounts-hooks-unloaded", vec!["panel accounts", "hooks open 2"]),
-        ("accounts-hooks-form", vec!["panel accounts", "hooks open 0", "hooks edit 0", "hooks timeout 45"]),
-        ("accounts-hooks-events", vec!["panel accounts", "hooks open 2", "hooks add", "hooks events"]),
-        (
-            "accounts-hooks-conflict",
-            vec!["panel accounts", "hooks open 2", "hooks add", "hooks event Stop", "hooks command notify-send done", "hooks save"],
-        ),
-        ("accounts-hooks-remove", vec!["panel accounts", "hooks open 2", "hooks remove 0"]),
         ("accounts-editor-json", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-toml", vec!["panel accounts", "edit-account 2"]),
         ("accounts-editor-invalid", vec!["panel accounts", "edit-account 0", "config text {", "config save"]),
@@ -535,6 +572,7 @@ pub fn account_editor(host: &FakeHost, scene: &str) {
     }
 }
 
+#[cfg(test)]
 pub fn account_hooks(host: &FakeHost, scene: &str) {
     let hook = |event: &str, group: usize, handler: usize, kind: &str, runs: &str| {
         json!({
@@ -549,16 +587,14 @@ pub fn account_hooks(host: &FakeHost, scene: &str) {
         hook
     };
     let file = |name: &str, sync: bool, hooks: Vec<Value>| json!({ "file": name, "revision": "opened", "hooks": hooks, "error": null, "cut": false, "off": false, "willOverwriteOnSync": sync });
-    let files = if scene == "accounts-hooks-none" {
-        vec![file("settings.json", false, Vec::new())]
-    } else if matches!(scene, "accounts-hooks" | "accounts-hooks-form") {
+    let files = if scene == "claude" {
         vec![file(
             "settings.json",
             true,
             vec![
                 with(
                     hook("PreToolUse", 0, 0, "command", "python3 C:\\Users\\me\\hooks\\check_command.py --strict"),
-                    json!({ "matcher": "Bash|Edit", "timeout": "30", "fields": ["statusMessage Checking the command"] }),
+                    json!({ "matcher": "Bash|Edit", "timeout": "30", "fields": ["statusMessage Checking the command"], "others": "a1" }),
                 ),
                 with(
                     hook("Stop", 0, 0, "command", "pwsh -NoProfile -File \"C:\\Users\\me\\hooks\\notify.ps1\""),
@@ -566,13 +602,13 @@ pub fn account_hooks(host: &FakeHost, scene: &str) {
                 ),
                 with(
                     hook("PostToolUse", 0, 0, "http", "https://hooks.example.com/tools"),
-                    json!({ "matcher": "Write", "timeout": "5", "fields": ["headers {…}"] }),
+                    json!({ "matcher": "Write", "timeout": "5", "fields": ["headers {…}"], "others": "b2" }),
                 ),
             ],
         )]
     } else {
         host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[2]["path"], "id": "c0de:01" }));
-        let mut files = vec![
+        vec![
             file(
                 "config.toml",
                 false,
@@ -583,26 +619,14 @@ pub fn account_hooks(host: &FakeHost, scene: &str) {
                 ],
             ),
             file("hooks.json", false, vec![with(hook("PreToolUse", 0, 0, "mcp_tool", "policy/check"), json!({ "matcher": "^shell$" }))]),
-        ];
-        if scene == "accounts-hooks-unloaded" {
-            files[0]["hooks"] = json!([with(
-                hook("Stop", 0, 0, "command", "pwsh -NoProfile -File C:\\hooks\\notify.ps1"),
-                json!({ "runsKey": "commandWindows", "fields": ["command sh ~/hooks/notify.sh"] })
-            )]);
-            files[0]["hooks"]
-                .as_array_mut()
-                .unwrap()
-                .push(with(hook("Stop", 1, 0, "prompt", "Is the work done?"), json!({ "editable": false })));
-            files[1]["notLoaded"] = json!("it has `$schema` at the top, where Codex takes only `description` and `hooks`");
-        }
-        files
+        ]
     };
     // The first hook on Stop gone, the two after it take the places before theirs.
     let effect = |runs: &str, fate: &str| json!({ "event": "Stop", "runs": runs, "own": false, "fate": fate });
     let effects = match scene {
         // More than the question has room for in a small window, some with a
         // command too long for its line.
-        "accounts-hooks-remove" => {
+        "codex-remove" => {
             let mut effects = vec![effect("date >> ~/codex.log", "onNeedsReview"), effect("python3 ~/hooks/check_secrets.py", "off")];
             effects.extend(
                 ["off", "onNeedsReview", "needsReview", "needsReview", "needsReview", "approved"]
@@ -644,6 +668,17 @@ pub fn account_cards(host: &FakeHost) {
                 { "label": "5 hours", "used": 0.02, "resetsAt": "2026-12-02T20:38:00Z" },
                 { "label": "Weekly", "used": 0.05, "resetsAt": "2026-12-08T19:11:00Z" }
             ] }),
+    );
+    let hook = |event: &str, matcher: Option<&str>, runs: &str| {
+        json!({
+            "at": { "event": event, "group": 0, "handler": 0 }, "matcher": matcher, "kind": "command", "runs": runs, "timeout": null,
+            "fields": [], "editable": true, "removable": true, "missing": null, "review": null
+        })
+    };
+    let hooks = [hook("PreToolUse", Some("Bash"), "python3 check_command.py --strict"), hook("Stop", None, "pwsh -File notify.ps1")];
+    host.answer(
+        cmd::ACCOUNT_HOOKS,
+        json!([{ "file": "settings.json", "revision": "opened", "hooks": hooks, "error": null, "cut": false, "off": false, "willOverwriteOnSync": false }]),
     );
     host.answer(cmd::SETTINGS_SYNC_STATE, json!({ "claude": "main", "codex": null, "onStart": true }));
     host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"]));

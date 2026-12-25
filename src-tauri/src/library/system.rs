@@ -192,6 +192,13 @@ pub(super) fn luna_text(name: &str) -> Result<&'static str, String> {
     text_of(name).map(|t| t.luna)
 }
 
+/// Whether `text` says what Luna's own of `name` does. Line ends aside: an
+/// editor turns them into its own.
+pub(super) fn says_lunas(name: &str, text: &str) -> Result<bool, String> {
+    let unix = |text: &str| text.replace("\r\n", "\n");
+    Ok(unix(text) == unix(luna_text(name)?))
+}
+
 /// The most of an override the editor opens: one larger than Luna serves
 /// (`TextKind::max_bytes`) still opens, to be cut down to size.
 pub(super) const EDIT_MAX_BYTES: u64 = 1024 * 1024;

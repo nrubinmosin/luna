@@ -19,7 +19,7 @@
 - [Power and shutdown-when-done](user-guide/power.md)
 - [Updates](user-guide/updates.md): Luna and the CLIs
 - [Settings](user-guide/settings.md): what each page holds and where it went
-- [Docker environments](user-guide/settings.md#environments): choosing a
+- [Docker environments](user-guide/environments.md): making one, choosing a
   target, updates, and [Docker approvals](user-guide/settings.md#docker-commands-in-an-environment)
 
 ## Architecture
@@ -102,6 +102,7 @@
 | [0047](adr/0047-where-library-entries-run.md) | This PC decides where a library entry runs, and every core holds to it | Accepted |
 | [0048](adr/0048-chats-run-on-the-clis-own-settings.md) | Start a chat with the settings a person picked, and nothing else | Accepted |
 | [0049](adr/0049-shared-hooks-run-only-what-the-person-approved.md) | A shared hook runs only what the person approved in the window | Accepted |
+| [0050](adr/0050-a-chat-gives-nothing-without-a-click.md) | A chat reads Luna's settings, and gives nothing without a click | Accepted |
 
 New decisions start from the [template](adr/0000-template.md).
 

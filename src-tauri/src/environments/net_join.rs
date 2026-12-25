@@ -66,7 +66,7 @@ pub(super) fn add_networks(grants: &mut Grants, networks: Vec<NetworkGrant>) -> 
             grant.name = network.name;
         } else {
             if grants.network_joins.len() >= MAX_GRANTS {
-                return Err("This environment has too many network grants. Revoke an unused grant in Settings.".into());
+                return Err("This environment has too many network grants. Take an unused network back in Environments.".into());
             }
             grants.network_joins.push(network);
         }

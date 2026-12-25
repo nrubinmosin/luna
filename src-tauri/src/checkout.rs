@@ -520,7 +520,9 @@ fn pane_linked_repo(
     Some((project.to_owned(), repo))
 }
 
-fn pane_path(folder: &Path) -> Option<PathBuf> {
+/// `folder` where its text says that it is a plain path on a disk of this
+/// machine. Nothing there is looked at.
+pub(crate) fn pane_path(folder: &Path) -> Option<PathBuf> {
     let text = folder.to_str()?;
     if text.starts_with("//") {
         return None;

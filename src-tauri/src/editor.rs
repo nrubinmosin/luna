@@ -1,4 +1,4 @@
-//! The editor of Settings › General: its command as a program and arguments,
+//! The editor of Settings → Window: its command as a program and arguments,
 //! for Open in editor (native/files/editor.rs) and for the CLIs' own Ctrl+G,
 //! which opens the prompt in the editor `VISUAL` names (`for_chat`).
 

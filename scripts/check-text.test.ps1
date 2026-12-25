@@ -218,11 +218,25 @@ try {
         if ((Get-Content -LiteralPath $stderr -Raw).Trim() -cne $expected) { throw 'Unexpected findings summary' }
     }
 
-    Check 'the tracked tree has zero findings when checked from a subdirectory' {
+    Check 'a new file is checked before it is added, an ignored one is not' {
+        $repo = Join-Path $work 'new files'
+        [void][IO.Directory]::CreateDirectory($repo)
+        git -C $repo init -q
+        if ($LASTEXITCODE) { throw 'git init failed' }
+        [IO.File]::WriteAllText((Join-Path $repo '.gitignore'), "ignored.md`n")
+        foreach ($name in 'tracked.md', 'new.md', 'ignored.md') { [IO.File]::WriteAllText((Join-Path $repo $name), 'colour') }
+        git -C $repo add tracked.md
+        $names = @(Get-TreeTextPaths $repo | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object)
+        Assert-Findings $names @('.gitignore', 'new.md', 'tracked.md')
+        $found = @(Find-FileTextIssues (Get-TreeTextPaths $repo))
+        if ($found.Count -ne 2) { throw "Expected a finding in the tracked and the new file, got [$($found -join '; ')]" }
+    }
+
+    Check 'the tree has zero findings when checked from a subdirectory' {
         Push-Location $work
         try {
             $found = @(pwsh -NoProfile -File "$PSScriptRoot/check-text.ps1")
-            if ($LASTEXITCODE) { throw "Tracked tree check exited $($LASTEXITCODE) with [$($found -join '; ')]" }
+            if ($LASTEXITCODE) { throw "Tree check exited $($LASTEXITCODE) with [$($found -join '; ')]" }
             Assert-Findings $found
         } finally {
             Pop-Location

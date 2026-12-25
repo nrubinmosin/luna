@@ -53,6 +53,9 @@ pub struct Defaults {
     /// The effort of `model`.
     pub effort: Setting,
     pub permission_mode: Option<Setting>,
+    /// Some file lets a tool go unasked, whatever the mode asks before
+    /// (`lets_go`).
+    pub allow_rules: bool,
     /// A file Luna could not read, so what it sets is not here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
@@ -121,6 +124,15 @@ fn read_mode(source: &str, cfg: &Value) -> Result<Option<Setting>, ()> {
     Ok(Some(Setting::new(mode, source)))
 }
 
+/// Whether a file has something go without being asked for: a rule under
+/// `permissions.allow`, which Claude Code takes together from all its files,
+/// or `sandbox.autoAllowBashIfSandboxed`, off where no file turns it on
+/// (2.1.357).
+fn lets_go(cfg: &Value) -> bool {
+    cfg.pointer("/permissions/allow").and_then(Value::as_array).is_some_and(|rules| !rules.is_empty())
+        || cfg.pointer("/sandbox/autoAllowBashIfSandboxed") == Some(&Value::Bool(true))
+}
+
 /// Whether it is a mode Luna knows Claude Code to take.
 fn is_mode(word: &str) -> bool {
     word == MANUAL_MODE || PERMISSION_MODES.contains(&word)
@@ -146,7 +158,7 @@ pub(crate) fn read_settings(path: &Path) -> Option<Value> {
     read_settings_checked(path).ok().flatten()
 }
 
-fn read_settings_checked(path: &Path) -> Result<Option<Value>, ()> {
+pub(super) fn read_settings_checked(path: &Path) -> Result<Option<Value>, ()> {
     let Some(raw) = crate::boundary::read_settings_file(path, crate::boundary::SETTINGS_MAX).map_err(|_| ())? else {
         return absent(path);
     };
@@ -568,7 +580,9 @@ fn resolve_under(account_path: &str, folder: &str, managed: &Path) -> (Defaults,
     };
     let mut model = None;
     let mut effort_files: Vec<EffortFile> = Vec::new();
+    let mut allow_rules = false;
     let modes = read_layers(account_path, folder, managed, |source, cfg| {
+        allow_rules |= lets_go(cfg);
         if let Some(s) = take(source, cfg.get("model")) {
             model = Some(s);
         }
@@ -584,6 +598,7 @@ fn resolve_under(account_path: &str, folder: &str, managed: &Path) -> (Defaults,
         effort_by_model: listed.iter().map(|m| (m.id().to_owned(), efforts.of(m.id()))).collect(),
         model,
         permission_mode: modes.said.map(|(mode, _)| mode),
+        allow_rules,
         unread: modes.unread.map(|file| file.display().to_string()),
     };
     (defaults, efforts)
@@ -695,6 +710,24 @@ pub(crate) mod tests {
     pub(crate) fn mkfifo(path: &Path) {
         let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// A rule in any of the files counts, a lower one's too: Claude Code
+    /// takes them together.
+    #[test]
+    fn a_rule_that_lets_something_go_unasked_is_told() {
+        let root = std::env::temp_dir().join(format!("luna-defaults-allow-{}", std::process::id()));
+        let (account, folder, managed) = (root.join("account"), root.join("project"), root.join("managed"));
+        let told = |of_account: &str, of_project: &str| {
+            write(&account.join("settings.json"), of_account);
+            write(&folder.join(".claude").join("settings.json"), of_project);
+            resolve_under(account.to_str().unwrap(), folder.to_str().unwrap(), &managed).0.allow_rules
+        };
+        let rule = r#"{ "permissions": { "allow": ["Bash(npm test:*)"] } }"#;
+        assert!(told(rule, "{}") && told("{}", rule));
+        assert!(told(r#"{ "sandbox": { "autoAllowBashIfSandboxed": true } }"#, "{}"));
+        assert!(!told(r#"{ "permissions": { "allow": [], "deny": ["Read(.env)"], "defaultMode": "default" } }"#, "{}"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What the files name is shown as it is written, a mode or a model Luna

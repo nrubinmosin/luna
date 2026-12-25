@@ -48,7 +48,8 @@ pub(crate) struct RecoveryOffer {
 pub(crate) struct Row {
     pub record: EnvironmentRecord,
     pub supported: bool,
-    pub needs_seed_refresh: bool,
+    /// The core in it is not of this build, or not known to be.
+    pub needs_core_refresh: bool,
     pub fingerprint: String,
     pub removing: bool,
     pub status: &'static str,
@@ -333,7 +334,11 @@ impl Drop for IdleSeal {
     }
 }
 
-pub(super) const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
+// An open chat's CLI may be at work without a word to Luna, so an idle one
+// counts like any other (`idle`), Claude Code's as Codex's.
+pub(super) const BUSY: &str =
+    "This environment is in use. An open chat counts, even an idle one: end it with /exit. Let sign-ins, helpers, and removals finish. \
+     If Luna cannot open its chats, stop its container in Docker Desktop instead.";
 pub(super) const OUTSIDE_WORK: &str = "A process outside Luna's sessions is still running: ";
 
 #[cfg(any(test, target_os = "linux", all(windows, luna_test)))]

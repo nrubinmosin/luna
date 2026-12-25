@@ -415,7 +415,7 @@ pub(super) fn backup_slot(dirs: &Dirs, from: &Path) -> Result<PathBuf, String> {
     let tail: Vec<String> = from.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let tail: String = tail.into_iter().rev().collect::<Vec<_>>().join("-").chars().filter(|c| !matches!(c, ':' | '\\' | '/')).collect();
     let backups = dirs.backups();
-    std::fs::create_dir_all(&backups).map_err(|e| format!("{}: {e}", backups.display()))?;
+    crate::secret::own_dir(&backups).map_err(|e| format!("{}: {e}", backups.display()))?;
     // A link there (a junction to an archive, say) would take the backups,
     // and their sweep, wherever it leads.
     backups_are_lunas(dirs)?;
@@ -592,6 +592,15 @@ mod tests {
         assert_eq!(std::fs::read(one.join("review").join("SKILL.md")).unwrap(), b"first");
         assert_eq!(std::fs::read(two.join("review").join("SKILL.md")).unwrap(), b"second");
         assert_eq!(std::fs::read(one.join("from.txt")).unwrap(), a.to_string_lossy().as_bytes());
+    }
+
+    #[test]
+    fn the_backups_folder_is_private_from_the_moment_it_is_made() {
+        let dirs = open_data("backups");
+        let saved = back_up(&dirs, &dirs.data.join("CLAUDE.md"), &Files::from([(String::new(), b"mine".to_vec())])).unwrap();
+        assert!(crate::secret::is_private_for_test(&dirs.backups()));
+        assert_eq!(std::fs::read(saved.join("CLAUDE.md")).unwrap(), b"mine");
+        std::fs::remove_dir_all(&dirs.data).unwrap();
     }
 
     /// 0.19's blobs go at the first save of a ledger 0.19 wrote, all of

@@ -62,7 +62,6 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
         event::PTY_INPUT_REFUSED => crate::models::InputRefused::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::HELPERS => typed::<Vec<crate::dialogs::rows::Helper>>(value),
         event::PTY_REMOVING => typed::<Vec<workspace::Removing>>(value),
-        event::DOCKER_GUARD_ASK => crate::dialogs::valid_docker_ask(value),
         event::HELPER_APPROVAL => crate::dialogs::approval::valid_wire(value),
         panels::event::CLI_STATUS => settings::CliStatus::deserialize(value).is_ok_and(|v| v.provider.is_some() && v.path.len() <= 4096),
         panels::event::CLI_CANARY => {
@@ -74,7 +73,7 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
             }
             Canary::deserialize(value).is_ok_and(|v| panels::Provider::ALL.contains(&v.provider) && v.version.len() <= 128)
         }
-        panels::event::ACCOUNT_HEALTH => value.is_null(),
+        panels::event::ACCOUNT_HEALTH | event::LIBRARY_LAID_OUT => value.is_null(),
         _ => false,
     }
 }
@@ -171,6 +170,8 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "list_accounts" => typed::<Vec<workspace::Account>>(value),
         "folder_children" => typed::<crate::guest_folders::Page>(value),
         "project_folder_create" => value.is_null(),
+        "read_guest_text_file" => crate::viewer::valid_guest_file(value),
+        "guest_text_file_modified" => value.is_null() || value.as_str().is_some_and(crate::viewer::valid_modified),
         "library_folder_overview" | "library_set_folder" | "library_set_folder_skill" => library_folder_overview(value),
         "library_move_folder_rules" => value.is_null(),
         "library_widen_folder" => crate::library::Widened::deserialize(value).is_ok_and(|w| {
@@ -215,7 +216,9 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "account_settings_paste" => {
             ["beforeLogin", "preview", "current", "select", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
         }
-        "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
+        "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" | "set_agent_settings" => {
+            typed::<settings::HelperSettings>(value)
+        }
         "agent_blocked_accounts" => typed::<Vec<String>>(value),
         "copy_on_select" | "set_copy_on_select" => {
             value.as_str().is_some_and(|mode| settings::COPY_ON_SELECT.iter().any(|(key, _)| *key == mode))
@@ -227,8 +230,10 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "codex_models" => typed::<Vec<choice::CodexModel>>(value),
         "chat_folder_check" => typed::<dialogs::create::FolderCheck>(value),
         "saved_title" => typed::<Option<workspace::SavedTitle>>(value),
-        "claude_folder_trusted" | "trust_codex_hooks" | "set_trust_codex_hooks" => value.is_boolean(),
+        "trust_codex_hooks" | "set_trust_codex_hooks" | "claude_untrust_folder" => value.is_boolean(),
+        "claude_folder_trusted" => dto::ClaudeTrust::read(value).is_some(),
         "codex_folder_trusted" => typed::<dto::CodexFolderTrust>(value),
+        "claude_trusted_folders" => typed::<Vec<dto::ClaudeTrustedFolder>>(value),
         "codex_trusted_roots" | "edit_codex_trusted_root" => typed::<Vec<String>>(value),
         "cli_roll_back" => typed::<settings::RolledBack>(value),
         "session_modes" => value.is_string(),
@@ -242,7 +247,9 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
             Root::deserialize(value).is_ok_and(|v| v.is_default && v.path.starts_with('/') && v.path.len() <= 4096)
         }
         "orphan_live" => value.is_boolean(),
+        "waiting_texts" | "set_waiting_texts" => typed::<dto::WaitingTexts>(value),
         "kill_session"
+        | "clear_question"
         | "kill_orphan"
         | "background_delete"
         | "background_kill"
@@ -250,7 +257,6 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         | "account_usage"
         | "delete_account_checked"
         | "claude_trust_folder"
-        | "docker_guard_answer"
         | "helper_approval_answer"
         | "cli_update_now" => value.is_null(),
         _ => return None,
@@ -265,8 +271,12 @@ mod tests {
     fn guest_event_cannot_invoke_desktop() {
         for name in [
             event::CORE_STATE,
+            event::SETTINGS_UNREAD,
             event::ENVIRONMENT_DELIVERY,
+            event::LIBRARY_HOOKS_TOLD,
             event::LIBRARY_INCOMING,
+            event::SETTINGS_CHANGED,
+            event::SETTINGS_NOT_MADE,
             event::NOTIFY,
             event::START_OVER,
             event::STATE_SAVED,
@@ -277,6 +287,9 @@ mod tests {
         ] {
             assert!(!valid_event(name, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         }
+        // It says that a pass ended, and nothing of what it did.
+        assert!(valid_event(event::LIBRARY_LAID_OUT, &Value::Null, 64));
+        assert!(!valid_event(event::LIBRARY_LAID_OUT, &serde_json::json!({ "written": [] }), 64));
         assert!(valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         let timing = serde_json::json!({
             "id": 13, "received_us": 1000, "read_us": 4000, "receive_to_write_us": 2000, "write_to_read_us": 1000,
@@ -386,6 +399,54 @@ mod tests {
         ] {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
             assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_guest_file_has_the_shape_and_size_the_viewer_reads() {
+        use serde_json::json;
+        let file = |text: &str, size: u64| {
+            json!({"text":text,"lineCount":text.lines().count(),"modified":"2026-01-02T03:04:05Z","size":size,
+                "encoding":"UTF-8","encodingNote":null})
+        };
+        let good = file("one\ntwo\n", 8);
+        assert!(valid_reply("read_guest_text_file", &good));
+        assert!(valid_reply("read_guest_text_file", &file("", 0)));
+        for (field, value) in [
+            ("text", json!(7)),
+            ("text", json!("one\0\ntwo")),
+            ("text", json!("x\n".repeat(16))),
+            ("lineCount", json!(3)),
+            ("size", json!(crate::FILE_MAX + 1)),
+            ("size", json!(-1)),
+            ("modified", json!("soon")),
+            ("modified", json!(null)),
+            ("encoding", json!("a\u{202e}b")),
+            ("encodingNote", json!("n".repeat(257))),
+            ("path", json!("/etc/hosts")),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(!valid_reply("read_guest_text_file", &bad), "{field}");
+        }
+        for bad in [Value::Null, json!("text"), json!([]), json!({}), json!({"text":"only"})] {
+            assert!(!valid_reply("read_guest_text_file", &bad), "{bad}");
+        }
+        let largest = "x".repeat(crate::FILE_MAX as usize);
+        assert!(valid_reply("read_guest_text_file", &file(&largest, crate::FILE_MAX)));
+        // No longer than so many bytes can decode to.
+        for (encoding, longest) in [("UTF-8", 8), ("UTF-16 LE", 12), ("UTF-16 BE", 12), ("Windows-1252", 24)] {
+            for (length, valid) in [(longest, true), (longest + 1, false)] {
+                let mut reply = file(&"x".repeat(length), 8);
+                reply["encoding"] = json!(encoding);
+                assert_eq!(valid_reply("read_guest_text_file", &reply), valid, "{length} of {encoding}");
+            }
+        }
+
+        assert!(valid_reply("guest_text_file_modified", &json!("2026-01-02T03:04:05.123456789Z")));
+        assert!(valid_reply("guest_text_file_modified", &Value::Null));
+        for bad in [json!("soon"), json!("2".repeat(65)), json!(1), good] {
+            assert!(!valid_reply("guest_text_file_modified", &bad));
         }
     }
 

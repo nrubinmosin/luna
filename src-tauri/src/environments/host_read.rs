@@ -208,7 +208,7 @@ pub(super) fn edit(id: &EnvironmentId, path: String, add: bool) -> Result<(), St
     let root = crate::paths::data_dir();
     if add {
         let folder = Policy::current()?.grant_folder(&path)?;
-        Store::edit_grants(&root, id, |_| true, |grants| add_folders(grants, [folder]))
+        give(&root, id, folder)
     } else {
         Store::edit_grants(
             &root,
@@ -220,6 +220,10 @@ pub(super) fn edit(id: &EnvironmentId, path: String, add: bool) -> Result<(), St
             },
         )
     }
+}
+
+pub(super) fn give(root: &Path, id: &EnvironmentId, folder: String) -> Result<(), String> {
+    Store::give_grants(root, id, |_| true, |grants| add_folders(grants, [folder]))
 }
 
 pub(super) fn verify_folders(folders: &[String]) -> Result<Vec<String>, String> {

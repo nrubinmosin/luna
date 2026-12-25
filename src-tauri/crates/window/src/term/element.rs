@@ -8,6 +8,8 @@
 //! cache), and every glyph is painted on its own cell in its own color.
 
 use super::TermPane;
+#[cfg(feature = "shots")]
+use super::bench::frames;
 use super::boxdraw::{self, Prim};
 use super::colors::{self, ForegroundContrast, Rgb24, TermPalette};
 use super::io::{Io, PtySize};
@@ -26,10 +28,10 @@ use gpui::prelude::{ParentElement, Styled};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity,
     FocusHandle, Font, FontId, FontStyle, FontWeight, GlobalElementId, GlyphId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, MouseUpEvent, PathBuilder, Pixels, Point, Style, TextRun, UnderlineStyle, Window, fill, font,
-    outline, point, px, quad, relative, size,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent, Style,
+    TextRun, UnderlineStyle, Window, fill, font, outline, point, px, quad, relative, size,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -111,7 +113,7 @@ pub fn metrics(window: &Window, font_size: Pixels) -> Metrics {
     Metrics { font_size, scale, cell_w, line_h, ascent, descent }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct SCell {
     c: char,
     fg: Rgb24,
@@ -121,6 +123,7 @@ struct SCell {
     flags: Flags,
 }
 
+#[derive(PartialEq)]
 struct Snap {
     cols: usize,
     rows: usize,
@@ -242,12 +245,60 @@ fn clip_viewport_edge(runs: &mut [BackgroundRun], occupied: Option<&[Range<usize
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 struct GlyphOp {
     origin: Point<Pixels>,
     font_id: FontId,
     id: GlyphId,
     color: Hsla,
     emoji: bool,
+}
+
+/// One row of the grid as last drawn.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
+struct Row {
+    glyphs: Vec<GlyphOp>,
+    shapes: Vec<(Prim, Hsla)>,
+    lines: Vec<(Bounds<Pixels>, Hsla)>,
+    wavy: Vec<(Point<Pixels>, Pixels, Hsla)>,
+}
+
+/// A pane's rows as its last frame drew them. A row whose cells are the same
+/// at the same place is painted again as it is, not shaped again: a CLI's
+/// spinner changes one, and another pane's output, which draws the whole board,
+/// none.
+#[derive(Default)]
+pub struct Drawn {
+    at: Option<(Point<Pixels>, Metrics)>,
+    /// What the rows were made from.
+    snap: Option<Snap>,
+    rows: Vec<Row>,
+    /// Another frame is asked for: until it has read the Term, there is
+    /// nothing to compare.
+    pub owed: bool,
+    /// The target the link strip shows.
+    #[cfg(test)]
+    pub link: Option<String>,
+    /// Rows shaped so far, for the tests that hold them to what changed.
+    #[cfg(test)]
+    pub shaped: usize,
+}
+
+impl Drawn {
+    /// Whether the last frame shows the Term as it is now, so that another
+    /// would draw the same: output can change nothing on screen (the window
+    /// title a CLI animates, the cursor hidden and shown again). A link's
+    /// target is not among what is compared.
+    pub fn shows(&self, term: &Term<impl EventListener>, palette: &TermPalette, focused: bool) -> bool {
+        self.snap.as_ref().is_some_and(|snap| *snap == Snap::read(term, palette, focused))
+    }
+
+    /// Each row's glyphs, shapes and lines, with their places and colors.
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<String> {
+        self.rows.iter().map(|row| format!("{row:?}")).collect()
+    }
 }
 
 pub struct PaintState {
@@ -258,9 +309,6 @@ pub struct PaintState {
     quads: Vec<(Bounds<Pixels>, Hsla)>,
     link: Vec<(Hitbox, Bounds<Pixels>, Hsla)>,
     link_target: Option<AnyElement>,
-    shapes: Vec<(Prim, Hsla)>,
-    glyphs: Vec<GlyphOp>,
-    wavy: Vec<(Point<Pixels>, Pixels, Hsla)>,
     cursor: Vec<gpui::PaintQuad>,
     marked: Option<(gpui::ShapedLine, Point<Pixels>, Bounds<Pixels>)>,
     line_h: Pixels,
@@ -276,8 +324,9 @@ pub struct TermElement {
     pub marked: Option<String>,
     pub font_size: Pixels,
     pub palette: &'static TermPalette,
+    pub drawn: Rc<RefCell<Drawn>>,
     #[cfg(feature = "shots")]
-    pub bench: Option<Rc<std::cell::RefCell<super::bench::FrameStats>>>,
+    pub bench: Option<Rc<RefCell<super::bench::FrameStats>>>,
 }
 
 impl IntoElement for TermElement {
@@ -342,16 +391,33 @@ impl gpui::Element for TermElement {
         let cols = ((bounds.size.width / m.cell_w).floor() as usize).max(2);
         let rows = ((bounds.size.height / m.line_h).floor() as usize).max(1);
         let focused = self.focus.is_focused(window);
+        let seen = focused && window.is_window_active();
         let mut geom = Geom { origin: bounds.origin, cell_w: m.cell_w, line_h: m.line_h, cols, rows, cursor: None, scale };
         let pane = self.view.read(cx);
-        let links = pane.links_open() && super::links::modifier(window.modifiers());
+        let links = super::links::modifier(window.modifiers());
         let cell = links.then(|| geom.link_cell(window.mouse_position())).flatten();
-        let (snap_, link, trace) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell));
+        #[cfg(feature = "shots")]
+        let copying = frames::part(frames::Part::Copy);
+        let (snap_, link, trace) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell, seen));
+        #[cfg(feature = "shots")]
+        drop(copying);
+        #[cfg(feature = "shots")]
+        if focused {
+            frames::cursor(snap_.cursor.map(|(col, _, _)| col));
+        }
         let preview_offset = link.as_ref().map_or(0, |link| pane.link_preview_offset(link));
         geom.cursor = snap_.cursor.map(|(c, r, _)| (c, r));
         self.geom.set(geom);
+        #[cfg(feature = "shots")]
+        let building = frames::part(frames::Part::Build);
         let mut st = self.build(&snap_, bounds, m, focused, window);
+        #[cfg(feature = "shots")]
+        drop(building);
         st.trace = trace;
+        #[cfg(test)]
+        {
+            self.drawn.borrow_mut().link = link.as_ref().map(super::links::Link::preview_text);
+        }
         if let (Some(link), Some((_, row))) = (link, cell) {
             st.link = link_rows(&link, cols, bounds.origin, m, &snap_, window);
             let mut strip = link_target_strip(&link.preview_text(), geom.link_preview_size(row), preview_offset, bounds, m, &snap_);
@@ -360,6 +426,10 @@ impl gpui::Element for TermElement {
             strip.prepaint_at(point(bounds.left(), y), window, cx);
             st.link_target = Some(strip);
         }
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.snap = Some(snap_);
+        drawn.owed = false;
+        drop(drawn);
         st
     }
 
@@ -374,6 +444,8 @@ impl gpui::Element for TermElement {
         cx: &mut App,
     ) {
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::PaintTerminal);
+        #[cfg(feature = "shots")]
+        let _part = frames::part(frames::Part::Paint);
         window.handle_input(&self.focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
         // A drop ends on the button's release, wherever it is: by position,
         // not by gpui's hover, which a drop from outside does not move.
@@ -384,52 +456,76 @@ impl gpui::Element for TermElement {
                 view.update(cx, |p, cx| p.drag_released(inside, window, cx));
             }
         });
+        // On the way down, before whatever takes them for its own (the
+        // board's divider stops them there): a copy key is granted a write
+        // only straight after a selection. The pointer alone is on its way
+        // anywhere, and takes nothing back: the CLIs keep their selection
+        // under it.
+        let view = self.view.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                view.update(cx, |p, _| p.gesture_in_window());
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                view.update(cx, |p, _| p.gesture_in_window());
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && e.pressed_button.is_some() {
+                view.update(cx, |p, _| p.dragged_in_window());
+            }
+        });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(fill(bounds, st.default_bg));
-            for quad in st.backgrounds.drain(..) {
-                window.paint_quad(quad);
-            }
-            for (b, c) in st.quads.drain(..) {
-                window.paint_quad(fill(b, c));
-            }
+            let drawn = self.drawn.borrow();
             let hovered = st.link.iter().any(|(hit, _, _)| hit.is_hovered(window));
-            for (hit, underline, color) in st.link.drain(..) {
-                window.set_cursor_style(CursorStyle::PointingHand, &hit);
-                if hovered {
-                    window.paint_quad(fill(underline, color));
+            // A layer for the fills and one for the glyphs: outside one, gpui
+            // looks up what each glyph overlaps and may give neighbors draw
+            // calls of their own.
+            window.paint_layer(bounds, |window| {
+                window.paint_quad(fill(bounds, st.default_bg));
+                for quad in st.backgrounds.drain(..) {
+                    window.paint_quad(quad);
                 }
-            }
-            for (prim, color) in st.shapes.drain(..) {
-                match prim {
-                    Prim::Rect(b, a) => window.paint_quad(fill(b, color.opacity(a))),
-                    Prim::Line(from, to, w) => {
-                        let mut pb = PathBuilder::stroke(w);
-                        pb.move_to(from);
-                        pb.line_to(to);
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, color);
-                        }
-                    }
-                    Prim::Curve(from, ctrl, to, w) => {
-                        let mut pb = PathBuilder::stroke(w);
-                        pb.move_to(from);
-                        pb.curve_to(to, ctrl);
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, color);
-                        }
+                for (b, c) in st.quads.drain(..) {
+                    window.paint_quad(fill(b, c));
+                }
+                for (b, c) in drawn.rows.iter().flat_map(|row| &row.lines) {
+                    window.paint_quad(fill(*b, *c));
+                }
+                for (hit, underline, color) in st.link.drain(..) {
+                    window.set_cursor_style(CursorStyle::PointingHand, &hit);
+                    if hovered {
+                        window.paint_quad(fill(underline, color));
                     }
                 }
+                for (prim, color) in drawn.rows.iter().flat_map(|row| &row.shapes) {
+                    if let Prim::Rect(b, a) = prim {
+                        window.paint_quad(fill(*b, color.opacity(*a)));
+                    }
+                }
+            });
+            // Not in a layer: gpui takes the paths of one for apart, and would
+            // blend the soft edges of two that touch (a cross, a corner and
+            // its line) twice.
+            for (prim, color) in drawn.rows.iter().flat_map(|row| &row.shapes) {
+                paint_stroke(prim, *color, window);
             }
-            for g in st.glyphs.drain(..) {
-                let _ = if g.emoji {
-                    window.paint_emoji(g.origin, g.font_id, g.id, st.font_size)
-                } else {
-                    window.paint_glyph(g.origin, g.font_id, g.id, st.font_size, g.color)
-                };
-            }
-            for (origin, width, color) in st.wavy.drain(..) {
-                let style = UnderlineStyle { thickness: px(1.), color: Some(color), wavy: true };
-                window.paint_underline(origin, width, &style);
+            window.paint_layer(bounds, |window| {
+                for g in drawn.rows.iter().flat_map(|row| &row.glyphs) {
+                    let _ = if g.emoji {
+                        window.paint_emoji(g.origin, g.font_id, g.id, st.font_size)
+                    } else {
+                        window.paint_glyph(g.origin, g.font_id, g.id, st.font_size, g.color)
+                    };
+                }
+            });
+            for (origin, width, color) in drawn.rows.iter().flat_map(|row| &row.wavy) {
+                let style = UnderlineStyle { thickness: px(1.), color: Some(*color), wavy: true };
+                window.paint_underline(*origin, *width, &style);
             }
             for q in st.cursor.drain(..) {
                 window.paint_quad(q);
@@ -447,6 +543,23 @@ impl gpui::Element for TermElement {
         if let Some(b) = &self.bench {
             b.borrow_mut().paint_end(Instant::now());
         }
+    }
+}
+
+fn paint_stroke(prim: &Prim, color: Hsla, window: &mut Window) {
+    let (width, from) = match *prim {
+        Prim::Rect(..) => return,
+        Prim::Line(from, _, width) | Prim::Curve(from, _, _, width) => (width, from),
+    };
+    let mut path = PathBuilder::stroke(width);
+    path.move_to(from);
+    match *prim {
+        Prim::Line(_, to, _) => path.line_to(to),
+        Prim::Curve(_, ctrl, to, _) => path.curve_to(to, ctrl),
+        Prim::Rect(..) => {}
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
     }
 }
 
@@ -511,7 +624,7 @@ impl TermElement {
         m: Metrics,
         focused: bool,
         now: Instant,
-        (pane, cell): (&TermPane, Option<(usize, usize)>),
+        (pane, cell, seen): (&TermPane, Option<(usize, usize)>, bool),
     ) -> (Snap, Option<super::links::Link>, u64) {
         #[cfg(feature = "shots")]
         let asked = Instant::now();
@@ -538,7 +651,7 @@ impl TermElement {
         }
 
         let snapshot = Snap::read(&term, self.palette, focused);
-        let trace = if focused { crate::diagnostics::keys::snapshot(pane.parser.route()) } else { 0 };
+        let trace = crate::diagnostics::keys::frame(pane.parser.route(), seen);
         let candidate = cell.and_then(|(col, row)| pane.file_in_grid(&term, col, row));
         drop(term);
         #[cfg(feature = "shots")]
@@ -550,6 +663,13 @@ impl TermElement {
 }
 
 impl Snap {
+    /// Row `r`'s cells and combining marks.
+    fn row(&self, r: usize) -> (&[SCell], &[(usize, Vec<char>)]) {
+        let cells = r * self.cols..(r + 1) * self.cols;
+        let at = |cell| self.zerowidth.partition_point(|(i, _)| *i < cell);
+        (&self.cells[cells.clone()], &self.zerowidth[at(cells.start)..at(cells.end)])
+    }
+
     fn read(term: &Term<impl EventListener>, p: &TermPalette, focused: bool) -> Self {
         let cols = term.columns();
         let rows = term.screen_lines();
@@ -707,14 +827,21 @@ impl TermElement {
             quads: Vec::new(),
             link: Vec::new(),
             link_target: None,
-            shapes: Vec::new(),
-            glyphs: Vec::new(),
-            wavy: Vec::new(),
             cursor: Vec::new(),
             marked: None,
             line_h: m.line_h,
         };
-        let mut zw_iter = s.zerowidth.iter().peekable();
+        let mut drawn = self.drawn.borrow_mut();
+        let at = Some((bounds.origin, m));
+        let before = drawn.snap.take().filter(|b| drawn.at == at && (b.cols, b.rows) == (s.cols, s.rows));
+        drawn.at = at;
+        drawn.rows.resize_with(s.rows, Row::default);
+        let Drawn {
+            rows: kept,
+            #[cfg(test)]
+            shaped,
+            ..
+        } = &mut *drawn;
         let mut text = String::new();
         let mut runs: Vec<TextRun> = Vec::new();
         // (byte offset in `text`, column, color) of each shaped cell.
@@ -729,7 +856,7 @@ impl TermElement {
         for r in 0..s.rows {
             let y0 = y_at(r);
             let y1 = y_at(r + 1);
-            let row = &s.cells[r * s.cols..(r + 1) * s.cols];
+            let (row, marks) = s.row(r);
 
             // Base colors merge across rows. The alternate screen keeps its
             // ordinary square runs, including selection and cursor.
@@ -761,25 +888,39 @@ impl TermElement {
                 std::mem::swap(&mut above, &mut below);
             }
 
-            // Glyphs, decorations, box drawing.
+            // Glyphs, decorations, box drawing: as they were, if the cells are.
+            if before.as_ref().is_some_and(|b| b.row(r) == (row, marks)) {
+                continue;
+            }
+            let kept = &mut kept[r];
+            #[cfg(test)]
+            {
+                *shaped += 1;
+            }
+            kept.glyphs.clear();
+            kept.shapes.clear();
+            kept.lines.clear();
+            kept.wavy.clear();
+            let mut zw_iter = marks.iter().peekable();
             text.clear();
             runs.clear();
             starts.clear();
             // (start col, end col, color, kind): 1 underline, 2 double, 3 curly, 4 strikeout.
             let mut deco: Option<(usize, usize, Rgb24, u8)> = None;
-            let flush = |deco: &mut Option<(usize, usize, Rgb24, u8)>, st: &mut PaintState| {
+            let (lines, wavy) = (&mut kept.lines, &mut kept.wavy);
+            let mut flush = |deco: &mut Option<(usize, usize, Rgb24, u8)>| {
                 if let Some((a, b, color, kind)) = deco.take() {
                     let (x0, x1) = (x_at(a), x_at(b));
                     let under = snap(y0 + baseline + 2.0, scale).min(y1 - thin);
                     let line = |y: f32| (Bounds::new(point(px(x0), px(y)), size(px(x1 - x0), px(thin))), hsla(color));
                     match kind {
-                        1 => st.quads.push(line(under)),
+                        1 => lines.push(line(under)),
                         2 => {
-                            st.quads.push(line(under - 2.0 * thin));
-                            st.quads.push(line(under));
+                            lines.push(line(under - 2.0 * thin));
+                            lines.push(line(under));
                         }
-                        3 => st.wavy.push((point(px(x0), px(under - thin)), px(x1 - x0), hsla(color))),
-                        _ => st.quads.push(line(snap(y0 + baseline - m.ascent.as_f32() * 0.3, scale))),
+                        3 => wavy.push((point(px(x0), px(under - thin)), px(x1 - x0), hsla(color))),
+                        _ => lines.push(line(snap(y0 + baseline - m.ascent.as_f32() * 0.3, scale))),
                     }
                 }
             };
@@ -804,7 +945,7 @@ impl TermElement {
                     match &mut deco {
                         Some((_, end, dc, dk)) if *end == col && *dc == color && *dk == k => *end = col + width,
                         _ => {
-                            flush(&mut deco, &mut st);
+                            flush(&mut deco);
                             deco = Some((col, col + width, color, k));
                         }
                     }
@@ -825,7 +966,7 @@ impl TermElement {
                     let mut prims = Vec::new();
                     boxdraw::draw(ch, x_at(col), y0, x_at(col + span), y1, scale, &mut prims);
                     let color = hsla(cell.fg);
-                    st.shapes.extend(prims.into_iter().map(|p| (p, color)));
+                    kept.shapes.extend(prims.into_iter().map(|p| (p, color)));
                     continue;
                 }
                 let style = f.contains(Flags::BOLD) as usize + 2 * f.contains(Flags::ITALIC) as usize;
@@ -848,7 +989,7 @@ impl TermElement {
                 }
                 starts.push((start, col, hsla(cell.fg)));
             }
-            flush(&mut deco, &mut st);
+            flush(&mut deco);
 
             if !text.is_empty() {
                 let layout = ts.layout_line(&text, m.font_size, &runs, None);
@@ -870,7 +1011,7 @@ impl TermElement {
                                 0.0
                             }
                         };
-                        st.glyphs.push(GlyphOp {
+                        kept.glyphs.push(GlyphOp {
                             origin: point(px(ox + col as f32 * cw + dx), px(y0 + baseline + g.position.y.as_f32())),
                             font_id: run.font_id,
                             id: g.id,

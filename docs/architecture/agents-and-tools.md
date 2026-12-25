@@ -38,9 +38,10 @@ unrestricted from every other.
 | `agents/handover.rs` | a helper the person opens as a chat, handed over for good (`take_over`) |
 | `agents/answer.rs`, `wait.rs`, `list.rs` | `luna_session_answer`, `luna_session_wait`, `luna_session_list` |
 | `agents/authority.rs` | whether a session runs unrestricted (`lets_itself`), what a spawn comes to (`of_spawn`) and its refusal's words |
-| `agents/operator.rs` | a request to the operator: shown in the windows, waited for up to `OPERATOR_WAIT`, answered once |
+| `agents/operator.rs` | a request to the operator, about a helper or a chat's changes to Luna's settings: shown in the windows, waited for up to `OPERATOR_WAIT`, answered once |
 | `agents/escalate.rs` | a helper's permission no session above it may allow, put to the operator as it is held |
 | `agents/teardown.rs` | kill, delete, the person's guarded delete (`delete_by_user`, `at_stake`), `reap` (autoDelete), `forget` |
+| `agents/question.rs` | what a person's chat's last report asks of them, by its last line ([below](#what-a-report-asks-its-person)) |
 | `agents/persist.rs` | ties across cores: a helper's in `helpers.json`, the person's chats' debts, held sends, spawns under way and untold lines in `chat-ties.json` |
 | `agents/spawn/` | `luna_session_spawn`: `account.rs` (account lists), `background.rs`, `folder.rs` (where the caller works, who else is there), `settle.rs` (spawns that never completed) |
 | `agents/notifier/` | the notifier loop; `lines.rs` what a notice says; `usage.rs` quota news |
@@ -163,6 +164,7 @@ their usual CLI settings.
 | `luna_session_answer` with `allow`, or on a CLI's own list | descendants only, whatever mode either runs in |
 | `luna_session_spawn` | a background helper in the mode it names or the effective default, never in, below or above the data dir (links resolved, a worktree's project folder checked too: `agents/admission.rs`); what a Codex one asks comes to its caller |
 | `luna_notification_send`, `luna_power_set` | a person's chat only (`persons_chat_only`): a helper's word reaches the person through the chat above it |
+| `luna_settings_get`, `luna_setting_set` | a person's chat on This PC only, while **Let chats read and change Luna's settings** is on (`mcp/settings.rs`, `mcp/settings/set.rs`, [ADR-0050](../adr/0050-a-chat-gives-nothing-without-a-click.md)). A call's changes are made all or none, by one write, each against the value the chat read; with one among them that gives anybody more than now, the whole list waits for the operator's yes, whoever calls (`agents/operator.rs` `ask_for_settings`), which is good for the list as it was shown and no other. An open page of the window reads again (`settings://changed`) |
 
 Every descendant is a background helper: a chat the window runs has no parent,
 so no agent interrupts, stops, deletes or approves for it.
@@ -311,11 +313,14 @@ a trusted root. For `.codex directory outside codexTrustedRoots`, check
 the hook source in the main checkout. Luna refreshes grants under trusted
 roots and in account-trusted projects at each start by default. Skips
 include `project layer not trusted by Codex` and `hook launch state exceeds
-8192 bytes`. With **Trust hooks in trusted Codex folders** off, the
+8192 bytes`. With `trustCodexHooks` off, the
 original grants under Settings roots limit later starts. Other reasons are
 `added after the session started` and `changed since the session started`.
 When the initial size omissions exceeded the pin's record, an unknown
 handler gets `not granted at session start (launch state limit reached)`.
+For both CLIs `skippedLibraryHooks` names each hook of the Library that is
+ticked for the account and does not run, with a `reason` that holds no path
+([Hooks](library.md#hooks)).
 Luna makes and removes no worktree
 ([ADR-0030](../adr/0030-scope-of-0-20.md)): a caller that wants isolation
 makes one with `git worktree add` and passes it as `folder`, and `luna_session_spawn`
@@ -534,6 +539,8 @@ held, and held modes are not compared
   taken back with the id alone. The answer is the window command
   `helper_approval_answer`, taken once. The wait is on the MCP request's
   thread or the watcher's, with no lock held and outside power admission. A
+  chat's changes to Luna's settings go the same way as `changes`, in place of
+  `details`: from This PC's core alone, one list of a chat at a time. A
   session may have 4 open and a core 16; past that a spawn is refused unseen
   and a watched ask waits for room, 120 s at most, then is denied. Each core counts its own, a Docker
   environment's apart from This PC's. With no window process This PC's core
@@ -592,16 +599,32 @@ person's. `send` into a session on a blocking dialog refuses.
 
 - `read` comes from the transcript (Claude Code: user/assistant without
   `tool_result`; Codex: `response_item` messages) with a byte cursor over whole
-  lines. A result is held to 60,000 characters (`MAX_TEXT`; Claude Code cuts an
-  MCP result past 25,000 tokens): from `since` it keeps the oldest messages
-  that fit and moves the cursor to where they end; with `last` the newest;
-  `leftOut` counts the rest.
+  lines. Held to one answer's size (below): from `since` it keeps the oldest
+  messages that fit and moves the cursor to where they end; with `last` the
+  newest, and `restSince` is where the ones left out begin; `rest` counts them.
+  A message with no room by itself is cut and names a file with the whole.
+- **Every answer is held to 30,000 bytes** (`mcp/size.rs` `ANSWER`), as Codex
+  keeps 10,000 tokens of a result, at four bytes each, and cuts out its middle,
+  and Claude Code puts one past 25,000 tokens or 50,000 characters in a file
+  ([CLI compatibility](../cli-compatibility.md)). Counted is the text the CLI is
+  handed: the JSON with its escapes, in bytes, and the screens beside it. A tool
+  with a cursor ends its page there (`read`, `luna_session_list`). All others
+  pass `size::answered` on the way out: screens keep their last lines and
+  replies their start, sharing the room; a wait on several keeps each session's
+  row and takes what is long out of it (`rows`); then the longest field goes, a
+  list down to the rows that fit and anything else entirely, since a Library text
+  that ends early could be written back as the whole. `leftOut` counts what is
+  missing by field. The whole is in a private file beside the notices' answers to
+  the caller (`said::note_file`), which the answer names; where none can be written, a cut
+  reply names `luna_message_list`. An error is held to 8,000 bytes,
+  as Claude Code keeps 5,000 characters of each end of one over some 11,000.
+  `luna_settings_get` counts what it leaves out and writes no file (ADR-0050).
 - `screen` is the pty's output drawn by `vt100` at the pty's size, the
   terminal kept per session (`pty::Drawn`): the last 40 lines a person would
   see.
 - `wait(turn_done)` counts turn ends (the record's `turnsEnded`, `activity::Life`) and
-  returns everything said past the debt's transcript offset, report first;
-  past `MAX_TEXT` it names a file with the whole answer. `wait_many` (`ids`,
+  returns everything said past the debt's transcript offset, report first.
+  `wait_many` (`ids`,
   `mode: any|all`) is one `wait` per id on its own thread, at most 16 distinct
   ids. A wait lasts `timeoutSec`, 600 s unless set, held to 1 to 1,800 s.
 - `send` waits up to 12 s after Enter for a turn to begin.
@@ -716,7 +739,8 @@ looks in a row (idle, not starting, not typed into for 20 s) it types one line
 turn, stopped on a prompt (once per stop) or exited.
 
 - The answer is everything said past the debt's offset (`replies_since`),
-  written to `<data>/agents/<id>-<sha256, 128 bits>.md` (named by content),
+  written to `<data>/agents/<reader>/<id>-<sha256, 128 bits>.md` (the caller's
+  folder, `notes_of`; the helper's id; named by content),
   report first (`report_of`: the longest message of the last turn, or with every
   one under 400 characters the last; when that short turn is one the CLI started
   by itself (`Said::by_cli`, a background job's end), the longest message of the
@@ -731,7 +755,8 @@ turn, stopped on a prompt (once per stop) or exited.
   the whole; it starts the autoDelete count over (`looked`), and with `ack` a
   report of all of an owed answer, its turn over, hands it over as a whole read
   does (`hand_over`, undone by a cancel); else nothing. It reads as a read does: its cursor stops before a line still
-  being written, the report is cut at 60,000 characters, and a `since` that finds
+  being written, a report too long for one answer is cut and its file holds it
+  whole, which an `ack` collects too, and a `since` that finds
   nothing finds nothing (only a read with no cursor falls back to a resumed
   conversation's last word).
 - A `wait` still out for that answer (`waits`) delivers it instead; if it has
@@ -768,7 +793,7 @@ turn, stopped on a prompt (once per stop) or exited.
   leaves the turn unmarked, so later notices can proceed. Caller notice
   expiry leaves a report cursor available for a transcript line still being
   written.
-- Lines no debt brings (a helper taken over, an auto-delete, a queued text
+- Lines no debt brings (a helper taken over, a queued text
   refused, or a system notice) wait for a caller a restart has yet to bring back for as
   long as any caller is waited for (`CALLER_RETURN_MS`), and are saved with
   `chat-ties.json` until told.
@@ -955,8 +980,13 @@ turn, stopped on a prompt (once per stop) or exited.
 - Luna types one thing at a time per terminal (`TypingInto`): notices on their
   own threads, held sends on `luna-held`, `send` and `answer` in the call's
   thread (waiting up to 25 s for their turn; a send not let in is held, an
-  answer refused). A second Enter for one the CLI missed never goes over keys
-  typed since. `type_text` holds a person's keys back (`hold_keys`) from its
+  answer refused). A second Enter for one the CLI missed goes only while the
+  composer still holds the text (`still_holds`), so never into a dialog or a
+  draft come up since, and never over keys typed since. A CLI at its composer
+  that has said nothing yet is in no turn (`turn_on`), whatever its record
+  reads: its Enter is looked into like an idle chat's. Where no turn is seen to
+  begin, a composer empty again says the CLI has the text (`Typed::Taken`,
+  `taken: true` to the caller). `type_text` holds a person's keys back (`hold_keys`) from its
   look at the draft to the Enter; they go on after, into an empty composer.
 - **Drafts.** `write_session` counts a likely draft from keystrokes
   (`pty::draft_after`), never from a write marked `reply` (the native
@@ -981,7 +1011,15 @@ turn, stopped on a prompt (once per stop) or exited.
   history search's next match; `puts_draft_aside`), and a draft cut out of its
   composer by other keys does not come back with its pastes and images: so a
   notice or send is never typed over it. The text is held (`Registry::held`, `deliver_held`, `held: true`), as is
-  a send into a chat typed in within 5 s. For an otherwise idle Codex chat
+  a send into a chat typed in within 5 s, and a send or notice to one whose CLI
+  stands on a prompt it starts with (`at_start_prompt`: folder trust, Codex's
+  review of hooks), until the person has answered it and the composer is up.
+  Until a Claude Code is heard from, only its composer lets text in: its
+  start-up prompts follow each other with nothing in between. Until either CLI
+  is, the composer has to stand for `COMPOSER_STANDS` first, and an Enter is
+  not pressed if such a prompt has come up since the text went in
+  (`enter_would_answer`): the text is then held, or, at the second Enter,
+  reported as not started. For an otherwise idle Codex chat
   with no clear prompt, the notifier counts the lines it would deliver
   without sending them or settling the debt. `sessions_meta` carries `draft`,
   `held` and `promptHidden` for the row tag and the pane balloon.
@@ -993,11 +1031,11 @@ turn, stopped on a prompt (once per stop) or exited.
   cleared, and its turn is asked to stop, killed where the CLI cannot be
   asked; the answer may be `queued` while the old turn is still ending
   ([background helpers](background-helpers.md)).
-- A message past 8,000 characters reaches a chat as a file
-  under `<data>/agents/` (a `Read` allow rule in a Claude Code chat's
-  `--settings` when it has tools, an `--add-dir` for a Claude Code helper with
-  tools or an agent above; Codex sandboxes read anywhere, but `read-only`, with its
-  network or without, is off Windows denied `core/` (F3) — `workspace-write` and
+- A message past 8,000 characters reaches a chat as a file in its own folder
+  under `<data>/agents/` (open to it by a `Read` allow rule in the `--settings`
+  of a Claude Code chat or helper with tools; who reads that session's messages
+  with `luna_message_list` gets the words, `delivery::spilled`; Codex sandboxes read anywhere, but
+  `read-only`, with its network or without, is off Windows denied `core/` (F3) — `workspace-write` and
   every Windows sandbox still read it, the latter through the data folder's
   private DACL), swept after a week.
 
@@ -1027,7 +1065,14 @@ A silent settlement keeps its unread cursor without holding up a lead.
 The notifier marks unread answers before checking whether their caller can
 take a notice. Unread text holds auto-delete until it is read or 24 hours elapse, even
 after the notifier stops waiting for a caller to reopen after a restart.
-A helper an agent killed mid-turn is left alone. On by default.
+A helper an agent stopped mid-turn (`Auto::stopped_at`) is given 72 idle hours
+instead of 30 minutes, until its next turn begins (`turn_began`): what it was in
+the middle of is there to go on from, but not for good. That count is saved with
+its ties and goes on in the next core, which leaves it at least 30 minutes; any
+other helper's starts over with a core. On by default; one spawned with
+`autoDelete: false` never goes by itself, stopped or not. An auto-delete is told
+as any delete is: `luna_run_list` has the helper as `auto-deleted`, and a call on
+its id says it is gone. No line is sent to its parent.
 
 The person's Delete on a helper, or on a chat with its helpers ticked
 (`delete_by_user`), refuses one at work (a turn, an ask held, what its turns
@@ -1065,3 +1110,57 @@ release has no code that reads these variables for it, and a session given
 the id `dev` there is an ordinary one, so no environment and no session can
 have a caller that stands in for the person.
 `scripts/test-build.ps1 -Run -DevCaller` sets them ([development](../development.md)).
+
+## What a report asks its person
+
+A chat's turn can be over with a question in its report, which the lifecycle
+record rightly calls ended. `agents/question.rs` reads the last line of each
+finished message (Claude Code's `end_turn`, Codex's `final_answer` or
+`task_complete.last_agent_message`) of the person's own chats and holds it
+against `waitingTexts` in `settings.json`. A part of the line between `·`
+counts as its start does, `STATUS:` or Markdown marks before it or not. A text
+listed with `STATUS:` matches only after one; marks round a listed text do not
+count; one holding `·`, or no words, is refused. A text ending in a colon takes
+a number: 0 is no question, and one past 999 counts as 999. A line quoted or
+in code, and a text elsewhere in the message, say nothing. `Question::waits` is
+a listed text without a number, `goes_on` a `STATUS: WORKING` beside the
+number. With another status, or a bare `QUESTIONS: 2`, neither is said.
+Settings this process never read list nothing.
+
+The fold over the transcript, one per chat (`Reports`):
+
+| Message | What it does |
+| --- | --- |
+| the person's own, a command or skill they gave the model among them (not one a schedule gave: Claude Code's `turnOrigin`) | ends the question |
+| text Luna typed (a notice, another session's send), or what the CLI brings from another session, a subagent or a teammate | nothing |
+| a command the CLI carries out itself (`/model`) | nothing |
+| a report whose last line asks | the question stands on that report (`Question::key`) |
+| a report whose last line is a status without a question | ends it |
+| any other report | nothing |
+
+`Question::tell` names the report last worth a notification: each one that says
+the chat waits, and one that says only how many questions there are when that
+number grew, or is the first since the person wrote. A chat that goes on
+reports the same question every few minutes. **Clear question** hides it until
+the next such report. What was asked before Luna first read a resumed
+conversation is shown and not told (`tell` empty). Another conversation in the
+chat (`/clear`, `/resume`) leaves the question behind; a fork (`/branch`,
+Codex's `/fork`) keeps it, told as it was. Both CLIs' readers have a
+`heard_from` of their own for this. A Codex message with no `phase`, read
+before its turn's end, comes again once `task_complete` names it.
+
+`sessions_meta` carries it beside the status, or alone (`ChatLook::question`)
+for a chat whose session does not run: a CLI's exit or a new core answers
+nothing, so the core reads on in the transcript it read last, and the window
+shows, counts and tells the question as it does a running chat's. Once that
+transcript is gone from its folder, so is the question. A resumed Claude Code
+chat moves to a conversation only when its registry entry is found by its pid
+or the session resumed, not by the folder (`surely_its`): another chat's
+there can look like its own until it has written one. The window shows a chat at rest
+with a question as waiting, and one at work as working with a mark. The
+lifecycle record, and with it `power/`, does not know of it (ADR-0030's
+amendment of 2026-12-24). The fold's state, with the cursor past the last
+message that changed it, is kept in `chat-ties.json` (`questions`), and the
+window keeps the `tell` it last told with the chat (`questionTold`): a restart
+of either tells nothing twice. A core killed before it saved reads the last
+report again, and may.

@@ -7,7 +7,8 @@
 //! the polling runs only while a file is named. A line runs once it is whole,
 //! its newline written: one read while it is being appended waits for it.
 //!
-//! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation.
+//! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation, each
+//!   key pressed and let go of.
 //! - `text some words`: each character typed.
 //! - `links`: the UI links and current board target in the log.
 //! - `board-target this-pc` or `board-target work`: focus that target on the board.
@@ -17,15 +18,21 @@
 //! - `put 2 3`: the list's third chat into pane 2, as a pane's menu does;
 //!   `swap 1 2`, `unseat 1` likewise; `toboard`: the peek's To board.
 //! - `dump`: the board's state into Luna's log, for the script to read, with
-//!   what has the keyboard (the peek's frame, a terminal, the window).
+//!   what has the keyboard (the peek's frame, a terminal, the window), what each
+//!   row shows, and its question's words.
+//! - `clear-question 2`: Clear question, as in the second chat's menu.
 //! - `close`: the window closes, as its close button would.
 //! - `quit`: the app is asked to quit, as the host's `Request::Quit` asks
 //!   (workspace.rs `quit`), without the tray's stop of the core.
+//! - `theme`: the title bar's theme button pressed.
 //! - `notices`: the notices above the board, each key with its text, into
 //!   Luna's log.
 //! - `notice save retry`: a notice's button pressed (`retry`, `ok`, or
 //!   `quit` for Quit anyway, or a choice of its own: `notice gsync
 //!   turn-off`).
+//! - `core-restart`: the banner's Restart the core.
+//! - `settings-unread`: what the banner says of settings that do not read, into
+//!   Luna's log; `settings-unread open`, `retry` and `defaults`: its buttons.
 //! - `status`: the status bar's state into Luna's log (counts, accounts and
 //!   their windows, the update, the power rule, the orphans), for the script
 //!   to read; `awake on` / `awake off`: the keep-awake switch; `arm 1800`:
@@ -40,8 +47,8 @@
 //!   `orphans kill-keep`: the second row's, once Show has listed them. A
 //!   script waits for a frame between a press and the next it brings.
 //! - `terms`: each terminal open, its session, where it stands and what its
-//!   strip says (waiting for the core or for its CLI's download), into
-//!   Luna's log.
+//!   strip says (waiting for the core or for its CLI's download, or, for the few
+//!   seconds it is up, what a copy came to), into Luna's log.
 //! - `panels`: what panel is up, and the sign-in window's session, into
 //!   Luna's log.
 //! - `dialogs`: what dialog is up, and the new-chat one's state, into
@@ -50,7 +57,8 @@
 //!   folder <path>`, `newchat create`, `dialog quick`, `dialog delete 2`,
 //!   `deletechat yes`, `dialog helpers`, ...
 //! - the panels' own (panels/mod.rs `drive`): `panel library`, `select skill
-//!   review`, `save`, `setting sound off`, `cli-check claude`, ...
+//!   review`, `save`, `setting sound off`, `cli-check claude`,
+//!   `library-says` (the page of the hook that is up, into Luna's log), ...
 
 use crate::root::LunaWindow;
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, Keystroke, Modifiers, OperatingSystem};
@@ -155,7 +163,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     pane.update(cx, |p, cx| p.focus(window, cx));
                 }
             }
-            "row" | "put" | "swap" | "unseat" | "toboard" | "dump" => {
+            "row" | "clear-question" | "put" | "swap" | "unseat" | "toboard" | "dump" => {
                 let ws = view.read(cx).models().workspace.clone();
                 let board = view.read(cx).board.read(cx);
                 let keyboard = if board.peek_focus.is_focused(window) {
@@ -174,11 +182,21 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                 let chats = catalog.state.chats().count();
                 let folders = catalog.state.folders.len();
                 let statuses = catalog.state.chats().map(|c| c.status.word()).collect::<Vec<_>>();
-                let editing = if verb == "row" { ws } else { owner };
+                let rows: Vec<_> = catalog
+                    .state
+                    .chats()
+                    .map(|c| (catalog.shown_status(c, cx).word(), catalog.live(&c.id).question_tip().unwrap_or_default()))
+                    .collect();
+                let editing = if verb == "row" || verb == "clear-question" { ws } else { owner };
                 editing.update(cx, |w, cx| match (verb, nums.as_slice()) {
                     ("row", [n]) => {
                         if let Some(id) = listed(*n) {
                             w.show_chat(&id, cx);
+                        }
+                    }
+                    ("clear-question", [n]) => {
+                        if let Some(id) = listed(*n) {
+                            w.clear_question(&id, cx);
                         }
                     }
                     ("put", [pane, n]) => {
@@ -196,12 +214,17 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     ("dump", []) => {
                         let s = &w.state;
                         let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i).map(|p| p.id())).collect();
+                        // A target's empty sheet has no chat, but takes the
+                        // keyboard from the panes as any peek does.
+                        let peek = match &s.peek {
+                            Some(crate::state::Peek::Vacant(target)) => format!("Vacant({target:?})"),
+                            _ => format!("{:?}", s.peeked_chat().map(|p| p.id())),
+                        };
                         log::warn!(
-                            "drive: board {} layout {} seats {:?} peek {:?} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?}",
+                            "drive: board {} layout {} seats {:?} peek {peek} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?} rows {rows:?}",
                             s.board + 1,
                             s.layout(),
                             seats,
-                            s.peeked_chat().map(|p| p.id()),
                             s.active_pane + 1,
                             chats,
                             folders,
@@ -250,7 +273,8 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     .iter()
                     .map(|p| {
                         let p = p.read(cx);
-                        format!("{} {:?} {:?} {:?}", p.id(), p.phase(), p.waiting(cx), p.cli_wait(cx))
+                        let input = if p.takes_input() { "takes input" } else { "takes none" };
+                        format!("{} {:?} {:?} {:?} {input} {:?}", p.id(), p.phase(), p.waiting(cx), p.cli_wait(cx), p.copy_said())
                     })
                     .collect();
                 log::warn!("drive: terms {said:?}");
@@ -263,6 +287,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     log::warn!("drive: {verb} {rest} present {found}");
                 }
             }
+            "theme" => view.read(cx).models().clone().cycle_theme(cx),
             "close" => window.remove_window(),
             "panels" => log::warn!("drive: {}", crate::panels::describe(cx)),
             "dialogs" => log::warn!("drive: {}", crate::dialogs::describe(cx)),
@@ -274,6 +299,20 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             "quit" => crate::workspace::quit(cx),
             #[cfg(luna_test)]
             "tray-quit" => view.read(cx).models().host.test_tray_quit(),
+            "core-restart" => {
+                let models = view.read(cx).models().clone();
+                models.restart_core(cx);
+            }
+            "settings-unread" => {
+                let banner = view.read(cx).banner.clone();
+                banner.update(cx, |b, cx| match rest {
+                    "" => log::warn!("drive: settings-unread {:?}", b.unread_text(cx)),
+                    "open" => b.open_settings(cx),
+                    "retry" => b.retry_settings(cx),
+                    "defaults" => b.start_with_defaults(cx),
+                    _ => log::warn!("drive: {line}: not understood"),
+                });
+            }
             "notice" => {
                 let ws = view.read(cx).models().workspace.clone();
                 match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -284,7 +323,12 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     _ => log::warn!("drive: {line}: not understood"),
                 }
             }
-            "keys" | "text" => {
+            "keys" => {
+                for k in keys {
+                    crate::dialogs::strike(k, window, cx);
+                }
+            }
+            "text" => {
                 for k in keys {
                     window.dispatch_keystroke(k, cx);
                 }

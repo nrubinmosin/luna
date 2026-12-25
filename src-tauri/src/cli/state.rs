@@ -157,7 +157,7 @@ pub(crate) struct Held {
 /// Takes `state.lock`. Held only for a read and a write of the record,
 /// never across a download, a probe, a hash or a sweep.
 pub(crate) fn lock_in(root: &Path) -> Result<Held, String> {
-    fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
+    crate::secret::own_dir(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
     let lock = crate::secret::open_private(&root.join(LOCK)).map_err(|e| format!("{LOCK}: {e}"))?;
     lock.lock().map_err(|e| format!("{LOCK}: {e}"))?;
     Ok(Held { _lock: lock, root: root.to_path_buf() })

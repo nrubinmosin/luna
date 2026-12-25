@@ -50,7 +50,7 @@ pub struct ClaudeModel {
     pub efforts: Vec<String>,
     /// What the catalog says of a level, by level.
     pub effort_hints: BTreeMap<String, String>,
-    /// Listed under "More…": an older version, not a family's main model.
+    /// Listed under "Older": an older version, not a family's main model.
     pub more: bool,
 }
 

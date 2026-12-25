@@ -45,7 +45,7 @@
 
 use crate::desktop::{CoreId, GsyncProfileApps, GsyncStatus, Notice, OpenChat};
 use crate::dialogs::{cmd as dialogs_cmd, rows::HELD_AS_HELPER};
-use crate::dto::LinkState;
+use crate::dto::{LinkState, Question};
 use crate::host::{Answer, Host, cmd};
 use crate::models::CoreLink;
 use crate::panels::cmd as panels_cmd;
@@ -172,6 +172,8 @@ pub struct Live {
     pub held: u64,
     /// Codex has no readable prompt for those messages.
     pub prompt_hidden: bool,
+    /// What its last report asks of the person.
+    pub question: Option<Question>,
     /// The current directory reported by the CLI.
     pub cwd: Option<String>,
 }
@@ -185,6 +187,25 @@ impl Live {
             (false, 0) => None,
             (false, n) => Some(format!("{n} held")),
         }
+    }
+
+    /// The mark a row, a pane and the status bar wear beside a chat's state for
+    /// what it asks, `short` where there is no room for the word.
+    pub(crate) fn question_tag(&self, short: bool) -> Option<String> {
+        self.question.as_ref().map(|q| question_label(q.count as usize, short))
+    }
+
+    pub(crate) fn question_tip(&self) -> Option<gpui::SharedString> {
+        let q = self.question.as_ref()?;
+        if q.count == 0 {
+            return Some("Its last report waits for you".into());
+        }
+        let questions = question_label(q.count as usize, false);
+        Some(match (q.waits, q.goes_on) {
+            (true, _) => format!("{questions} for you · waits for you").into(),
+            (false, true) => format!("{questions} for you · goes on meanwhile").into(),
+            (false, false) => format!("{questions} for you").into(),
+        })
     }
 
     fn waiting_for_prompt(&self) -> bool {
@@ -207,6 +228,36 @@ impl Live {
     }
 }
 
+/// The menu item that puts a chat's question away, in the list and the pane.
+pub(crate) const CLEAR_QUESTION: &str = "Clear question";
+pub(crate) const CLEAR_QUESTION_TIP: &str = "Until the chat has something new to ask";
+
+/// `n` questions, in words or, `short`, as a sign with the number.
+pub(crate) fn question_label(n: usize, short: bool) -> String {
+    match (n, short) {
+        (0, true) => "?".into(),
+        (n, true) => format!("? {n}"),
+        (0, false) => "waits for you".into(),
+        (1, false) => "1 question".into(),
+        (n, false) => format!("{n} questions"),
+    }
+}
+
+/// The notification of what a chat's report asks: with how many questions, and
+/// whether it waits or goes on, where the report says either.
+fn question_notice(q: &Question, provider: &str, name: &str) -> (String, String) {
+    let questions = question_label(q.count as usize, false);
+    let waits = q.waits || q.count == 0;
+    let title = if waits { format!("{provider} is waiting") } else { format!("{provider} has {questions}") };
+    let body = match (waits, q.goes_on) {
+        (true, _) if q.count == 0 => format!("\u{201c}{name}\u{201d} waits for you"),
+        (true, _) => format!("\u{201c}{name}\u{201d} waits for you, with {questions}"),
+        (false, true) => format!("\u{201c}{name}\u{201d} goes on, with {questions} for you"),
+        (false, false) => format!("\u{201c}{name}\u{201d} has {questions} for you"),
+    };
+    (title, body)
+}
+
 /// `SessionMetaDto`, as far as the window reads it.
 #[derive(Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -224,6 +275,7 @@ pub struct Meta {
     pub draft: bool,
     pub held: u64,
     pub prompt_hidden: bool,
+    pub question: Option<Question>,
 }
 
 /// `ChatLookDto`: a chat and its session, None when its CLI does not run.
@@ -232,6 +284,9 @@ pub struct Look {
     pub id: String,
     #[serde(default)]
     pub meta: Option<Meta>,
+    /// Without one: what the chat's last report still asks.
+    #[serde(default)]
+    pub question: Option<Question>,
 }
 
 /// What a look was asked under: the core's epoch (models.rs `CoreLink`) and
@@ -412,6 +467,9 @@ pub struct Workspace {
     /// Why the orphan line's last Adopt listed nothing (`say_orphan`), until
     /// dismissed.
     orphan_note: Option<String>,
+    /// What the person allowed a chat to change was not changed
+    /// (`event::SETTINGS_NOT_MADE`), until dismissed.
+    not_made: bool,
     /// Chats off the list whose delete is pending or lost its reply. Keep
     /// their IDs for orphan scans and their names for worktree-removal notices.
     deleting: HashMap<String, DeletingChat>,
@@ -487,7 +545,7 @@ type Then = Box<dyn FnOnce(&mut Workspace, Result<(), String>, &mut Context<Work
 impl Workspace {
     fn on_core(&mut self, cx: &mut Context<Self>) {
         let (up, epoch) = (self.core.read(cx).link().state == LinkState::Up, self.core.read(cx).epoch());
-        if up && matches!(self.environment_start, EnvironmentStart::Failed(_) | EnvironmentStart::Attaching { .. }) {
+        if self.started(cx) && matches!(self.environment_start, EnvironmentStart::Failed(_) | EnvironmentStart::Attaching { .. }) {
             self.environment_start = EnvironmentStart::Idle;
             cx.notify();
         }
@@ -590,6 +648,7 @@ impl Workspace {
             gsync_offer: None,
             gsync_later: false,
             orphan_note: None,
+            not_made: false,
             deleting: HashMap::new(),
             delete_errors: Vec::new(),
             selector_error: None,
@@ -934,6 +993,10 @@ impl Workspace {
         if let Some(text) = &self.orphan_note {
             out.push(n("orphan", text.clone(), false, true));
         }
+        if self.not_made {
+            let text = "The changes you allowed were not made, and nothing in Luna's settings was changed by them.";
+            out.push(n("not-made", text.into(), false, true));
+        }
         if let Some(why) = &self.selector_error {
             out.push(n("selectors", why.clone(), false, true));
         }
@@ -1241,7 +1304,7 @@ impl Workspace {
             return;
         }
         self.ended.insert(id.to_owned());
-        self.live.remove(id);
+        self.rest(id);
         if let Some(c) = self.state.find_mut(id) {
             c.adopt = None;
             c.status = Status::Resting;
@@ -1253,6 +1316,11 @@ impl Workspace {
     /// notices until its OK.
     pub fn say_orphan(&mut self, text: String, cx: &mut Context<Self>) {
         self.orphan_note = Some(text);
+        cx.notify();
+    }
+
+    pub fn changes_not_made(&mut self, cx: &mut Context<Self>) {
+        self.not_made = true;
         cx.notify();
     }
 
@@ -1346,6 +1414,7 @@ impl Workspace {
             "aside" => self.notices.aside = None,
             "gpu" => self.gpu_hint = None,
             "orphan" => self.orphan_note = None,
+            "not-made" => self.not_made = false,
             "delete" => self.delete_errors.clear(),
             "selectors" => self.selector_error = None,
             "import" => return self.dismiss_notice(cx),
@@ -1964,10 +2033,14 @@ impl Workspace {
         self.save_and_seal(then, cx);
     }
 
+    fn started(&self, cx: &App) -> bool {
+        crate::models::reached(self.core.read(cx).link(), cx)
+    }
+
     /// Either the coordinator reply or the UI link can arrive first.
     /// Replacing Attaching drops its timer, including on a later retry.
     pub(crate) fn finish_start(&mut self, error: Option<String>, cx: &mut Context<Self>) {
-        self.environment_start = if self.core_up(cx) {
+        self.environment_start = if self.started(cx) {
             EnvironmentStart::Idle
         } else if let Some(why) = error {
             EnvironmentStart::Failed(why)
@@ -2400,10 +2473,39 @@ impl Workspace {
             let target = models.host.binding().target;
             let ws = if target == own { self } else { models.workspace.read(cx) };
             if ws.core_up(cx) {
-                waiting.extend(ws.state.waiting(&target, |c| ws.shown_status(c, cx)));
+                waiting.extend(ws.state.waiting(&target, |c| ws.shown_status(c, cx) == Status::Waiting || ws.asks(&c.id)));
             }
         }
         waiting
+    }
+
+    /// The chats shown waiting. One that goes on with a question is counted as
+    /// what it does.
+    pub(crate) fn waiting_count(&self, cx: &App) -> usize {
+        self.waiting(cx).iter().filter(|(place, _)| self.question_of(place, cx).is_none_or(|(_, waits)| waits)).count()
+    }
+
+    /// How many questions the chats have for the person, across all connected
+    /// targets: as many as the list shows beside them, whether they wait for
+    /// the answer or go on meanwhile.
+    pub(crate) fn questions(&self, cx: &App) -> usize {
+        self.waiting(cx).iter().filter_map(|(place, _)| self.question_of(place, cx)).map(|(n, _)| n).sum()
+    }
+
+    /// The questions of a chat's report, and whether it is shown waiting. One
+    /// that says no number and waits has none beside its status.
+    fn question_of(&self, place: &crate::state::Place, cx: &App) -> Option<(usize, bool)> {
+        let of = |ws: &Workspace| {
+            let chat = ws.state.find(place.id())?;
+            let question = ws.live.get(&chat.id)?.question.as_ref()?;
+            let waits = ws.shown_status(chat, cx) == Status::Waiting;
+            Some(((question.count as usize).max(usize::from(!waits)), waits))
+        };
+        if place.target() == self.host.binding().target {
+            of(self)
+        } else {
+            of(crate::target_models(&place.target(), cx)?.workspace.read(cx))
+        }
     }
 
     /// Ctrl+Shift+W.
@@ -2583,7 +2685,7 @@ impl Workspace {
     /// sandbox. Keep the saved thread and account for the retry.
     pub(crate) fn choose_codex_full_access(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), Why> {
         self.unfrozen()?;
-        let spec = self.spec_of(id)?;
+        let spec = self.spec_of(id, cx)?;
         if !self.state.session_paths.is_guest() || spec.provider != Provider::Codex {
             return Err("This choice is for a Codex chat in a Docker environment.".into());
         }
@@ -2595,14 +2697,16 @@ impl Workspace {
 
     /// The session a chat's pane starts or reattaches to, as the page's
     /// `startSession` asked for it; the reason when it cannot yet.
-    pub fn spec_of(&self, id: &str) -> Result<SessionSpec, Why> {
+    pub fn spec_of(&self, id: &str, cx: &App) -> Result<SessionSpec, Why> {
         if let Some(reason) = self.list_wait() {
             return Err(reason);
         }
         let chat = self.state.find(id).ok_or_else(|| "This chat is no longer listed.".to_string())?;
         let folder = self.state.folder_of(id).map(|f| f.path.clone()).unwrap_or_default();
         let Some(accounts) = &self.accounts else {
-            return Err("Waiting for the list of accounts: the session starts once it has come.".into());
+            // While Luna's settings do not read there is no list to wait for.
+            let unread = crate::banner::settings_said(self.core.read(cx));
+            return Err(unread.unwrap_or_else(|| "Waiting for the list of accounts: the session starts once it has come.".into()));
         };
         let Some(account) = accounts.iter().find(|a| a.provider == chat.provider && a.name == chat.account) else {
             return Err(format!(
@@ -2637,9 +2741,35 @@ impl Workspace {
     /// The status a row or a pane shows for `chat`: the core's lifecycle
     /// record of it where it has one, else what it did last, while the core
     /// is up to say; `NoCore` while it is not, since whatever it was
-    /// doing may have ended with the core.
+    /// doing may have ended with the core. A chat at rest whose last report
+    /// asks something waits for the person; one at work stays so, the question
+    /// a mark beside it (`Live::question_tag`).
     pub fn shown_status(&self, chat: &Chat, cx: &App) -> Status {
-        if self.core_up(cx) { self.lives.get(&chat.id).copied().unwrap_or(chat.status) } else { Status::NoCore }
+        if !self.core_up(cx) {
+            return Status::NoCore;
+        }
+        match self.lives.get(&chat.id).copied().unwrap_or(chat.status) {
+            Status::Resting if self.asks(&chat.id) => Status::Waiting,
+            status => status,
+        }
+    }
+
+    /// The person has dealt with what `id`'s last report asks.
+    pub(crate) fn clear_question(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(question) = self.live.get_mut(id).and_then(|live| live.question.take()) else { return };
+        cx.notify();
+        let answer = self.host.call(cmd::CLEAR_QUESTION, json!({ "id": id, "key": question.key }));
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = answer.await {
+                    log::warn!("clear_question: {e}");
+                }
+            })
+            .detach();
+    }
+
+    pub(crate) fn asks(&self, id: &str) -> bool {
+        self.live.get(id).is_some_and(|live| live.question.is_some())
     }
 
     /// The core's lifecycle record of each session, as a status by chat id
@@ -2652,6 +2782,29 @@ impl Workspace {
         }
     }
 
+    /// The session of `id` runs no more: only what its last report asks is left.
+    fn rest(&mut self, id: &str) {
+        let question = self.live.remove(id).and_then(|live| live.question);
+        if question.is_some() {
+            self.live.insert(id.to_owned(), Live { question, ..Live::default() });
+        }
+    }
+
+    /// A report's question is told once, by this window or the next, whether the
+    /// chat's session still runs or not. One a guest's budget holds back is told
+    /// by a later look. Whether it was told now.
+    fn tell_question(&mut self, id: &str, cx: &App) -> bool {
+        let Some(chat) = self.state.find(id).cloned() else { return false };
+        let asks = self.live.get(id).and_then(|live| live.question.clone());
+        let Some(q) = asks.filter(|q| !q.tell.is_empty() && chat.question_told.as_ref() != Some(&q.tell)) else { return false };
+        let (title, body) = question_notice(&q, provider_label(chat.provider), &self.notice_name(&chat));
+        if !self.on_notice(title, body, Some(id.to_owned()), cx) {
+            return false;
+        }
+        self.state.find_mut(id).expect("found").question_told = Some(q.tell);
+        true
+    }
+
     /// The session ended (`pty://exit`, of the generation its pane runs,
     /// models.rs): the chat rests, and a pane showing it again starts it
     /// anew. A look asked before it says nothing of the session now.
@@ -2662,7 +2815,7 @@ impl Workspace {
         *self.exits.entry(id.to_owned()).or_default() += 1;
         self.announced.remove(id);
         self.ended.insert(id.to_owned());
-        self.live.remove(id);
+        self.rest(id);
         if let Some(c) = self.state.find_mut(id)
             && c.status != Status::Resting
         {
@@ -2671,6 +2824,12 @@ impl Workspace {
         } else {
             cx.notify();
         }
+    }
+
+    /// Whether `id` has exits counted, and a wait told.
+    #[cfg(test)]
+    pub(crate) fn kept_of(&self, id: &str) -> (bool, bool) {
+        (self.exits.contains_key(id), self.announced.contains(id))
     }
 
     /// Whether `id`'s session ended since its pane started it; taken, so the
@@ -2692,28 +2851,43 @@ impl Workspace {
 
     /// Only This PC issues OS notices. A guest wait is derived here
     /// from a known chat in an admitted poll, never a guest toast command.
-    pub fn on_notice(&mut self, title: String, body: String, chat_id: Option<String>, cx: &App) {
+    /// Whether it was shown.
+    pub fn on_notice(&mut self, title: String, body: String, chat_id: Option<String>, cx: &App) -> bool {
         let origin = self.host.binding();
         if !self.host.attachment_current() {
-            return;
+            return false;
         }
         if origin.target != crate::identity::Target::ThisPc {
             // Alternating polls may report a new wait every few seconds.
             // Keep the budget with this catalog across reader replacements.
             let now = cx.background_executor().now();
             if self.last_guest_notice.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
-                return;
+                return false;
             }
             self.last_guest_notice = Some(now);
         }
         self.show_notice(title, body, chat_id, cx);
+        true
     }
 
-    /// The notification of a core's request about a helper
+    /// A chat's name as a notification says it: a guest's cut short, and
+    /// without what could make it read as other words.
+    fn notice_name(&self, chat: &Chat) -> String {
+        let name = self.state.find(&chat.id).map_or(&chat.name, |c| &c.name);
+        if !self.host.session_paths().is_guest() {
+            return name.clone();
+        }
+        name.chars()
+            .filter(|c| !c.is_control() && !matches!(c,'\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+            .take(80)
+            .collect()
+    }
+
+    /// The notification of a core's request to the person
     /// (dialogs/approval.rs), which shows with the window hidden to the tray.
     /// A guest's has a budget of its own, so that a chat's wait told just
     /// before does not use it up.
-    pub(crate) fn approval_notice(&mut self, cx: &App) {
+    pub(crate) fn approval_notice(&mut self, settings: bool, cx: &App) {
         if self.host.session_paths().is_guest() {
             let now = cx.background_executor().now();
             if self.last_guest_approval.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
@@ -2721,7 +2895,8 @@ impl Workspace {
             }
             self.last_guest_approval = Some(now);
         }
-        self.show_notice(crate::HELPER_APPROVAL_TITLE.into(), crate::HELPER_APPROVAL_BODY.into(), None, cx);
+        let (title, body) = crate::approval_words(settings);
+        self.show_notice(title.into(), body.into(), None, cx);
     }
 
     fn show_notice(&self, title: String, body: String, chat_id: Option<String>, cx: &App) {
@@ -2850,9 +3025,12 @@ impl Workspace {
         self._poll = None;
         let asked: Vec<(String, String)> =
             self.state.chats().filter_map(|c| self.account_path(c).map(|path| (c.id.clone(), path))).collect();
-        // A chat deleted leaves the titles looked up.
+        // A chat deleted leaves the titles looked up, and its exits: only
+        // here, between two rounds, as one under way tells its fence by them.
         let listed: HashSet<&str> = self.state.chats().map(|c| c.id.as_str()).collect();
         self.title_looked.retain(|id| listed.contains(id.as_str()));
+        self.announced.retain(|id| listed.contains(id.as_str()));
+        self.exits.retain(|id, _| listed.contains(id.as_str()));
         if asked.is_empty() {
             return;
         }
@@ -2925,7 +3103,7 @@ impl Workspace {
         if !self.core_up(cx) || self.core.read(cx).epoch() != fence.epoch {
             return Vec::new();
         }
-        let mut by: HashMap<String, Meta> = looks.into_iter().filter_map(|l| Some((l.id, l.meta?))).collect();
+        let mut by: HashMap<String, Look> = looks.into_iter().map(|l| (l.id.clone(), l)).collect();
         let (mut changed, mut redraw) = (false, false);
         let mut titles = Vec::new();
         for (id, path) in asked {
@@ -2933,14 +3111,21 @@ impl Workspace {
             if self.exits.get(id) != fence.exits.get(id) {
                 continue;
             }
-            let Some(meta) = by.remove(id) else {
+            let (meta, question) = by.remove(id).map_or((None, None), |look| (look.meta, look.question));
+            let Some(meta) = meta else {
                 // No live session: anything but resting would be a lie.
                 self.announced.remove(id);
                 if chat.status != Status::Resting {
                     self.state.find_mut(id).expect("found").status = Status::Resting;
                     changed = true;
                 }
-                redraw |= self.live.remove(id).is_some();
+                let live = question.map(|q| Live { question: Some(q), ..Live::default() });
+                if self.live.get(id) != live.as_ref() {
+                    self.live.remove(id);
+                    self.live.extend(live.map(|live| (id.clone(), live)));
+                    redraw = true;
+                }
+                changed |= self.tell_question(id, cx);
                 titles.extend(self.title_to_look(&chat, path));
                 continue;
             };
@@ -2966,6 +3151,7 @@ impl Workspace {
                 draft: meta.draft,
                 held: meta.held,
                 prompt_hidden: meta.prompt_hidden,
+                question: meta.question,
                 cwd: cwd.clone(),
             };
             if self.live.get(id) != Some(&live) {
@@ -2977,18 +3163,7 @@ impl Workspace {
             if next != Status::Waiting {
                 self.announced.remove(id);
             } else if self.announced.insert(id.clone()) {
-                let name = self.state.find(id).map_or(&chat.name, |c| &c.name);
-                let name = if self.host.session_paths().is_guest() {
-                    name.chars()
-                        .filter(|c| {
-                            !c.is_control()
-                                && !matches!(c,'\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                        })
-                        .take(80)
-                        .collect::<String>()
-                } else {
-                    name.clone()
-                };
+                let name = self.notice_name(&chat);
                 self.on_notice(
                     format!("{} is waiting", provider_label(chat.provider)),
                     format!("\u{201c}{name}\u{201d} needs your input"),
@@ -2996,6 +3171,7 @@ impl Workspace {
                     cx,
                 );
             }
+            changed |= self.tell_question(id, cx);
             let c = self.state.find_mut(id).expect("found");
             if next != c.status {
                 c.status = next;

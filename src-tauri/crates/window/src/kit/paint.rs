@@ -78,27 +78,34 @@ pub struct Gel {
     pub sp: f32,
     pub gf: f32,
     pub gh: f32,
-    /// The caustic pooled inside the bottom.
+    /// The caustic pooled inside the bottom, at rest and under the pointer.
     pub gl: f32,
+    pub gl_lit: f32,
+    /// Whether the body brightens under the pointer: not a red one, which is as
+    /// light as the words on it can have it.
+    pub brightens: bool,
     /// A mark's or a toggle's: a shallower caustic with no pool under it, and
     /// a gloss inset further from the sides.
     pub mark: bool,
 }
 
 impl Gel {
-    /// Bright bodies carry dark text and a tall gloss; deep bodies carry
-    /// light text and a short, faint gloss that ends above the text.
+    /// Bright bodies carry dark text, a tall gloss and a caustic that lights
+    /// up under the pointer; deep bodies carry light text, a short, faint
+    /// gloss that ends above the text, and a caustic that stays as it is.
     fn new(c1: Hsla, c2: Hsla, c2s: Option<Hsla>, c3: Hsla, rim: Hsla, text: Hsla, bright: bool) -> Gel {
-        let (sp, gh, gf) = if bright { (0.8, 0.5, 0.3) } else { (0.36, 0.3, 0.1) };
-        Gel { c1, c2, c2s: c2s.unwrap_or_else(|| mix(c2, black(), 0.12)), c3, rim, text, sp, gf, gh, gl: 0.45, mark: false }
+        let (sp, gh, gf, gl_lit) = if bright { (0.8, 0.5, 0.3, 0.8) } else { (0.36, 0.3, 0.1, 0.45) };
+        let c2s = c2s.unwrap_or_else(|| mix(c2, black(), 0.12));
+        Gel { c1, c2, c2s, c3, rim, text, sp, gf, gh, gl: 0.45, gl_lit, brightens: true, mark: false }
     }
 
     /// The plain control: gray in Gruvbox's grays, lighter and darker by
-    /// theme so it steps off the card and the region round it.
+    /// theme so it steps off the card and the region round it. In the dark
+    /// one its bottom is no lighter than its top, for the light text over it.
     pub fn neutral(p: &Palette) -> Gel {
         if p.dark {
-            let mut g = Gel::new(c(gb::DARK3), c(gb::DARK2), None, c(gb::DARK4), c(gb::DARK3), p.text, false);
-            g.sp = 0.34;
+            let mut g = Gel::new(c(gb::DARK3), c(gb::DARK2), None, c(gb::DARK3), c(gb::DARK3), p.text, false);
+            g.sp = 0.2;
             g
         } else {
             let mut g = Gel::new(c(gb::LIGHT4), c(gb::LIGHT3), None, c(gb::LIGHT2), c(gb::DARK4), p.text, true);
@@ -114,15 +121,23 @@ impl Gel {
         Gel::new(mix(blue, black(), 0.28), blue, None, c(gb::BRIGHT_BLUE), c(gb::DARK0_H), p.sel_fg, false)
     }
 
+    /// The chosen one of a row of choices: the same blue with less light at its
+    /// bottom and top, under the pointer too. A segment is lower than a button,
+    /// so both ends reach its words.
+    pub fn segment(p: &Palette) -> Gel {
+        let blue = Gel::primary(p);
+        Gel { c3: mix(blue.c2, blue.c3, 0.55), sp: 0.24, gl_lit: 0.4, ..blue }
+    }
+
     /// The same blue on a face too small for a button's gloss: a box, a
     /// radio or a toggle that is on.
     pub fn mark(p: &Palette) -> Gel {
-        Gel { sp: 0.5, gf: 0.28, gh: 0.42, gl: 0.6, mark: true, ..Gel::primary(p) }
+        Gel { sp: 0.5, gf: 0.28, gh: 0.42, gl: 0.6, gl_lit: 0.8, mark: true, ..Gel::primary(p) }
     }
 
     /// What destroys.
     pub fn danger(p: &Palette) -> Gel {
-        Gel::new(c(gb::FADED_RED), c(gb::NEUTRAL_RED), None, c(gb::BRIGHT_RED), c(gb::DARK0_H), p.sel_fg, false)
+        Gel { rim: c(gb::DARK0_H), ..Gel::error(p) }
     }
 
     /// Bright fills: dark text, the body deep at the top, stepping to the
@@ -145,7 +160,8 @@ impl Gel {
 
     /// Failed: a deep body with light text, as the danger gel is.
     pub fn error(p: &Palette) -> Gel {
-        Gel::new(c(gb::FADED_RED), c(gb::NEUTRAL_RED), None, c(gb::BRIGHT_RED), c(gb::FADED_RED), p.sel_fg, false)
+        let red = Gel::new(c(gb::FADED_RED), c(gb::NEUTRAL_RED), None, c(gb::BRIGHT_RED), c(gb::FADED_RED), p.sel_fg, false);
+        Gel { brightens: false, ..red }
     }
 
     /// Claude Code: the orange gel.
@@ -203,10 +219,12 @@ impl Gel {
 }
 
 /// The list selection bar's two blues, top and bottom, or its grays while
-/// the window is not the active one (Snow Leopard's source list).
+/// the window is not the active one (Snow Leopard's source list). The top is
+/// part of the way to the lighter blue, which its text would not carry.
 pub fn selection(p: &Palette) -> (Hsla, Hsla, Hsla) {
+    let blue = c(gb::FADED_BLUE);
     match (p.active, p.dark) {
-        (true, _) => (c(gb::NEUTRAL_BLUE), c(gb::FADED_BLUE), p.sel_fg),
+        (true, _) => (mix(blue, c(gb::NEUTRAL_BLUE), 0.4), blue, p.sel_fg),
         (false, true) => (c(gb::DARK3), c(gb::DARK2), p.sel_fg),
         (false, false) => (c(gb::LIGHT3), c(gb::LIGHT4), c(gb::DARK0_H)),
     }
@@ -215,6 +233,12 @@ pub fn selection(p: &Palette) -> (Hsla, Hsla, Hsla) {
 /// The text of what is chosen, lit or gray.
 pub fn selected_text(p: &Palette) -> Hsla {
     selection(p).2
+}
+
+/// A reading's text on the plain gel: between `text` and `text_dim`, which
+/// falls short of 4.5:1 there.
+pub fn soft_text(p: &Palette) -> Hsla {
+    mix(p.text_dim, p.text, 0.5)
 }
 
 /// Text on a control that cannot be used now: grayed, in Gruvbox's grays.
@@ -239,11 +263,10 @@ pub fn menu_ground(p: &Palette) -> Hsla {
     if p.dark { c(gb::DARK1) } else { p.surface }
 }
 
-/// The menu's hover gradient stops and its text, including for destructive items.
+/// A menu's lit line, a destructive one's too: the selection bar's two blues
+/// and its text, whether or not the window is the active one.
 pub fn menu_highlight(p: &Palette) -> (Hsla, Hsla, Hsla) {
-    let bottom = c(gb::FADED_BLUE);
-    let top = mix(bottom, c(gb::NEUTRAL_BLUE), 0.4);
-    (top, bottom, p.sel_fg)
+    selection(&Palette { active: true, ..*p })
 }
 
 /// A red with enough contrast for text on the menu's ground.
@@ -369,7 +392,19 @@ pub fn card_shadow(p: &Palette) -> Vec<BoxShadow> {
     stack([shadow(0., 1., 0., 0., l.hi, true), near, far])
 }
 
-/// A sunken thing: a field, a track, a well, a checkbox off. An inset shadow
+/// The line round what is ticked, switched, typed in or opened, so that it is
+/// seen while it is empty: 3:1 on whatever it stands on.
+pub fn edge(p: &Palette) -> Hsla {
+    c(if p.dark { gb::GRAY } else { gb::DARK4 })
+}
+
+/// A sunken control a click or a key changes: a box or a toggle that is off,
+/// a field, a drop-down's face. An inset shadow at its top and a line round it.
+pub fn sunk_edged(p: &Palette) -> Vec<BoxShadow> {
+    stack([shadow(0., 1., 3., 0., light(p).sh2, true), shadow(0., 0., 0., 1., edge(p), false)])
+}
+
+/// A sunken thing: a reading, a list, a row of choices. An inset shadow
 /// at its top, a highlight along its lower lip, and a thin soft ring (seen
 /// in the light theme).
 pub fn sunk(p: &Palette) -> Vec<BoxShadow> {
@@ -520,6 +555,38 @@ mod tests {
             let well = sunk(&p);
             assert_eq!(well.first().unwrap().spread_radius, u(1.), "the soft ring lies under the lit lip");
             assert!(well.last().unwrap().inset, "the shade inside the well lies on top");
+        }
+    }
+
+    /// An empty box, a toggle that is off, a field and a drop-down's face are
+    /// told by the line round them: 3:1 on their own well and on whatever they
+    /// stand on. On a lit row, the well inside the line is what it is seen by.
+    #[test]
+    fn what_a_click_changes_has_a_line_round_it() {
+        use crate::theme::contrast;
+        for p in [Palette::dark(), Palette::light()] {
+            let line = sunk_edged(&p).remove(0);
+            assert!(!line.inset && line.spread_radius == u(1.) && line.color == edge(&p));
+            for ground in [p.well, p.surface, p.board, p.ground, menu_ground(&p), p.title_bg] {
+                let ratio = contrast(line.color, ground);
+                assert!(ratio >= 3., "on {ground:?}, dark={}: {ratio:.2}:1", p.dark);
+            }
+        }
+    }
+
+    /// What is chosen in a list is read from the bar's top to its bottom, as a
+    /// menu's lit line is, lit or gray.
+    #[test]
+    fn a_chosen_row_is_read_at_every_height() {
+        use crate::theme::contrast;
+        for p in [Palette::dark(), Palette::light()] {
+            for active in [true, false] {
+                let (top, bottom, text) = selection(&Palette { active, ..p });
+                for step in 0..=20 {
+                    let ratio = contrast(text, mix(top, bottom, step as f32 / 20.));
+                    assert!(ratio >= 4.5, "at step {step}, active={active}, dark={}: {ratio:.2}:1", p.dark);
+                }
+            }
         }
     }
 

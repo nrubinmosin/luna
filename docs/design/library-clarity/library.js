@@ -24,7 +24,7 @@ function fresh(){return{
  skill('commit-message','Writes a commit message that passes the checks',S('*')),
  skill('code-review','Reviews a change before it is committed',S('*'),{roles:{chat:1,lead:1,helper:0}}),
  skill('release','Cuts a release from start to finish',S('work'),{folders:{luna:S()}}),
- skill('playwright-docker','Drives a browser through Docker',S('*'),{places:{pc:1,env:0}}),
+ skill('browser-shots','Drives a browser through Docker',S('*'),{places:{pc:1,env:0}}),
  skill('deploy-staging','Deploys a branch to staging',S('work','home','lab','box','nc'),{places:{pc:0,env:1}}),
  skill('sql-migrations','Writes and checks database migrations',S(),{folders:{shop:S('*')}}),
  skill('weekly-report','Turns a week of commits into a report',S('home'),{roles:{chat:1,lead:0,helper:0}}),
@@ -43,7 +43,7 @@ function fresh(){return{
  reviews:[
  {id:'r1',item:'commit-message',kind:'skill',from:ENV,by:'helper "Tidy the history"',why:'The check refuses a subject over 72 characters.',verb:'Update',size:'1.2 KB',pages:2,diff:[[' ','# commit-message'],[' ',''],['r','2. Keep the subject short.'],['a','2. Keep the subject to 72 characters at most.'],[' ','3. Say what you checked and what you did not.']],diff2:[['a','4. Leave out trailers such as Co-Authored-By.'],['a','5. Wrap the body at 72 characters.']]},
  {id:'r2',item:'container-rules',kind:'instr',from:ENV,by:'chat "Set up the shop"',why:'pnpm is what the projects use.',verb:'Update',size:'0.4 KB',pages:1,stay:'A newer version is on This PC',conflict:1,diff:[[' ','# Working in a container'],['a','- Use pnpm, not npm.'],['r','- Install what you need. The container is disposable.']]},
- {id:'r3',item:'playwright-docker',kind:'skill',from:ENV,by:'chat "Set up the shop"',why:'It does not work in here.',verb:'Delete',size:'3.1 KB',pages:1,refuse:'This skill is for This PC only, so an environment cannot delete it. You can only reject this.',stay:'It is for This PC only',diff:[['r','# playwright-docker'],['r','1. Read the project\'s own rules first.']]},
+ {id:'r3',item:'browser-shots',kind:'skill',from:ENV,by:'chat "Set up the shop"',why:'It does not work in here.',verb:'Delete',size:'3.1 KB',pages:1,refuse:'This skill is for This PC only, so an environment cannot delete it. You can only reject this.',stay:'It is for This PC only',diff:[['r','# browser-shots'],['r','1. Read the project\'s own rules first.']]},
  {id:'r4',item:'sql-migrations',kind:'skill',from:PC,by:'chat "Nightly migration"',why:'A picture of the table order helps.',verb:'Update',size:'48 KB',pages:1,stay:'A session is waiting for your answer',waits:'1:40',binary:'order.png',diff:[['a','See order.png for the order of the tables.']]},
  {id:'r5',item:'api-mocks',kind:'skill',from:ENV,by:'helper "Mock the payment API"',why:'Three helpers wrote the same mock.',verb:'New',size:'0.9 KB',pages:1,isNew:1,diff:[['a','# api-mocks'],['a',''],['a','Start the mock with docker compose up mock.']]}]
 }}

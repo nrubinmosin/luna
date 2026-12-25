@@ -1,5 +1,7 @@
 //! File references in the cells under the pointer. Hover parses the grid;
-//! a deliberate click asks the host to check the file.
+//! a deliberate click asks the host to check the file. Paths follow the rules
+//! of the machine that holds the file, which is not always the one that runs
+//! the window: an environment's are Linux paths on Windows too.
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
@@ -8,7 +10,6 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode};
 use gpui::Modifiers;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
 
 const MAX_CELLS: usize = 4096;
 const MAX_PATH: usize = 4096;
@@ -49,7 +50,14 @@ pub(super) fn modifier(mods: Modifiers) -> bool {
     if cfg!(target_os = "macos") { mods.platform } else { mods.control }
 }
 
-pub(super) fn at(term: &Term<impl EventListener>, col: usize, row: usize, folder: &str, history_truncated: bool) -> Option<Link> {
+pub(super) fn at(
+    term: &Term<impl EventListener>,
+    col: usize,
+    row: usize,
+    folder: &str,
+    history_truncated: bool,
+    windows: bool,
+) -> Option<Link> {
     if col >= term.columns() || row >= term.screen_lines() {
         return None;
     }
@@ -93,7 +101,7 @@ pub(super) fn at(term: &Term<impl EventListener>, col: usize, row: usize, folder
         return None;
     }
     if let Some(hyperlink) = cell(hit).hyperlink() {
-        let path = file_uri(hyperlink.uri())?;
+        let path = file_uri(hyperlink.uri(), windows)?;
         let same = |i: usize| cell(i).hyperlink().is_some_and(|other| other.uri() == hyperlink.uri());
         let left = (start..hit).rev().take_while(|&i| same(i)).last().unwrap_or(hit);
         let right = (hit + 1..end).take_while(|&i| same(i)).last().unwrap_or(hit) + 1;
@@ -130,7 +138,7 @@ pub(super) fn at(term: &Term<impl EventListener>, col: usize, row: usize, folder
         }
     }
     let range = token_at(&text, hit_byte?)?;
-    let (path, line) = target(&text[range.clone()], folder)?;
+    let (path, line) = target(&text[range.clone()], folder, windows)?;
     let column = |byte| positions.binary_search_by_key(&byte, |&(b, _)| b).ok().map_or(end, |i| positions[i].1);
     Some(Link { cells: column(range.start)..column(range.end), path, line })
 }
@@ -175,18 +183,18 @@ fn file_scheme(text: &str) -> bool {
     text.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"))
 }
 
-fn target(text: &str, folder: &str) -> Option<(String, Option<u32>)> {
+fn target(text: &str, folder: &str, windows: bool) -> Option<(String, Option<u32>)> {
     if text.is_empty() || text.len() > MAX_PATH || text.chars().any(char::is_control) {
         return None;
     }
     if file_scheme(text) {
-        return Some((file_uri(text)?, None));
+        return Some((file_uri(text, windows)?, None));
     }
     let (name, line) = location(text);
     if !looks_like_path(name) {
         return None;
     }
-    Some((local_path(name, folder)?, line))
+    Some((local_path(name, folder, windows)?, line))
 }
 
 fn looks_like_path(name: &str) -> bool {
@@ -202,41 +210,74 @@ fn looks_like_path(name: &str) -> bool {
         && !name.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
 }
 
-fn local_path(name: &str, folder: &str) -> Option<String> {
-    if name.contains("://")
-        || network_name(name)
-        || name.ends_with(std::path::is_separator)
-        || name.split(std::path::is_separator).any(|p| p == "..")
-    {
-        return None;
+/// An absolute path taken apart by the rules of the machine that holds it.
+/// `std::path` knows only those of the machine this was built for.
+struct Place {
+    root: String,
+    names: Vec<String>,
+    windows: bool,
+}
+
+impl Place {
+    fn separator(windows: bool) -> impl Fn(char) -> bool {
+        move |c| c == '/' || (windows && c == '\\')
     }
-    let path = Path::new(name);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        let home = Path::new(folder);
-        if network_name(folder)
-            || !home.is_absolute()
-            || path.has_root()
-            || matches!(path.components().next(), Some(Component::Prefix(_)))
-            || folder.split(std::path::is_separator).any(|p| p == "..")
-        {
-            return None;
+
+    /// The length of the root an absolute path starts with.
+    fn root(path: &str, windows: bool) -> Option<usize> {
+        match path.as_bytes() {
+            _ if network_name(path) => None,
+            [letter, b':', b'/' | b'\\', ..] if windows => letter.is_ascii_alphabetic().then_some(3),
+            [b'/', ..] if !windows => Some(1),
+            _ => None,
         }
-        home.join(path)
-    };
-    if cfg!(windows)
-        && path.components().any(|part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(|name| name.contains(':'))))
-    {
+    }
+
+    fn of(path: &str, windows: bool) -> Option<Self> {
+        let start = Self::root(path, windows)?;
+        let root = if windows { format!("{}\\", &path[..2]) } else { "/".to_owned() };
+        let mut place = Self { root, names: Vec::new(), windows };
+        place.enter(&path[start..])?;
+        Some(place)
+    }
+
+    /// Goes down a relative path, never up. None for a name that is none on
+    /// that machine: a colon on Windows opens a drive or a stream.
+    fn enter(&mut self, path: &str) -> Option<()> {
+        for name in path.split(Self::separator(self.windows)).filter(|name| !matches!(*name, "" | ".")) {
+            if name == ".." || (self.windows && name.contains(':')) {
+                return None;
+            }
+            self.names.push(name.to_owned());
+        }
+        Some(())
+    }
+
+    /// The path of a file: None for the root itself.
+    fn text(self) -> Option<String> {
+        let separator = if self.windows { "\\" } else { "/" };
+        (!self.names.is_empty()).then(|| self.root + &self.names.join(separator))
+    }
+}
+
+fn local_path(name: &str, folder: &str, windows: bool) -> Option<String> {
+    if name.contains("://") || network_name(name) || name.ends_with(Place::separator(windows)) {
         return None;
     }
-    let clean: PathBuf = path.components().collect();
-    clean.into_os_string().into_string().ok()
+    if Place::root(name, windows).is_some() {
+        return Place::of(name, windows)?.text();
+    }
+    if name.starts_with(Place::separator(windows)) {
+        return None;
+    }
+    let mut place = Place::of(folder, windows)?;
+    place.enter(name)?;
+    place.text()
 }
 
 /// Resolve URL escaping and dot segments before the host's held walk. A
 /// fragment never forms part of the name passed to the reader.
-pub(crate) fn markdown_target(destination: &str, current: &str) -> Result<String, &'static str> {
+pub(crate) fn markdown_target(destination: &str, current: &str, windows: bool) -> Result<String, &'static str> {
     let bad = "This link has an invalid local file path.";
     let (name, fragment) = destination.split_once('#').map_or((destination, None), |(name, tail)| (name, Some(tail)));
     if name.is_empty() && fragment.is_some() {
@@ -250,29 +291,26 @@ pub(crate) fn markdown_target(destination: &str, current: &str) -> Result<String
     if network_name(name) || (uri && name.starts_with('/')) {
         return Err("File links cannot name a network authority.");
     }
-    let drive = cfg!(windows) && matches!(name.as_bytes(), [letter, b':', b'/', ..] if letter.is_ascii_alphabetic());
-    let (mut path, rest) = if drive {
-        (PathBuf::from(&name[..3]), &name[3..])
-    } else if uri && !cfg!(windows) {
-        (PathBuf::from("/"), name)
-    } else if !cfg!(windows) && name.starts_with('/') {
-        (PathBuf::from("/"), &name[1..])
+    let (mut place, rest) = if windows && let Some(root) = Place::root(name, windows) {
+        (Place::of(&name[..root], windows).ok_or(bad)?, &name[root..])
+    } else if !windows && (uri || name.starts_with('/')) {
+        (Place::of("/", windows).ok_or(bad)?, name.strip_prefix('/').unwrap_or(name))
     } else if uri || name.starts_with('/') || name.contains(':') {
         return Err("Only local file URIs and paths open in the viewer.");
     } else {
-        (Path::new(current).parent().ok_or(bad)?.to_path_buf(), name)
+        let mut place = Place::of(current, windows).ok_or(bad)?;
+        place.names.pop().ok_or(bad)?;
+        (place, name)
     };
     for part in rest.split('/') {
-        match decode_component(part).ok_or(bad)?.as_str() {
+        match decode_component(part, windows).ok_or(bad)?.as_str() {
             "." => {}
-            ".." if !path.pop() => return Err("This link goes above the filesystem root."),
+            ".." if place.names.pop().is_none() => return Err("This link goes above the filesystem root."),
             ".." => {}
-            name => path.push(name),
+            name => place.names.push(name.to_owned()),
         }
     }
-    path.file_name().ok_or(bad)?;
-    let clean: PathBuf = path.components().collect();
-    clean.into_os_string().into_string().map_err(|_| bad)
+    place.text().ok_or(bad)
 }
 
 fn network_name(path: &str) -> bool {
@@ -281,33 +319,26 @@ fn network_name(path: &str) -> bool {
 
 /// Read the original URI spelling, before a URL parser can fold dot
 /// segments, turn a backslash into a separator, or normalize an authority.
-fn file_uri(uri: &str) -> Option<String> {
+fn file_uri(uri: &str, windows: bool) -> Option<String> {
     if uri.len() > MAX_PATH || !uri.get(..8)?.eq_ignore_ascii_case("file:///") || uri.contains(['?', '#', '\\']) {
         return None;
     }
-    let mut parts = uri[8..].split('/');
-    let mut path = if cfg!(windows) {
-        let [letter, b':'] = *parts.next()?.as_bytes() else { return None };
-        if !letter.is_ascii_alphabetic() {
-            return None;
-        }
-        PathBuf::from(format!("{}:\\", char::from(letter)))
-    } else {
-        PathBuf::from("/")
-    };
-    for part in parts {
-        path.push(uri_component(part)?);
+    // The slash before the path is a Linux path's own.
+    let path = &uri[if windows { 8 } else { 7 }..];
+    let root = Place::root(path, windows)?;
+    let mut place = Place::of(&path[..root], windows)?;
+    for part in path[root..].split('/') {
+        place.names.push(uri_component(part, windows)?);
     }
-    path.file_name()?;
-    path.into_os_string().into_string().ok()
+    place.text()
 }
 
-fn uri_component(part: &str) -> Option<String> {
-    let decoded = decode_component(part)?;
+fn uri_component(part: &str, windows: bool) -> Option<String> {
+    let decoded = decode_component(part, windows)?;
     (!matches!(decoded.as_str(), "." | "..")).then_some(decoded)
 }
 
-fn decode_component(part: &str) -> Option<String> {
+fn decode_component(part: &str, windows: bool) -> Option<String> {
     let mut bytes = part.bytes();
     let mut decoded = Vec::with_capacity(part.len());
     while let Some(byte) = bytes.next() {
@@ -324,7 +355,7 @@ fn decode_component(part: &str) -> Option<String> {
         }
     }
     let part = String::from_utf8(decoded).ok()?;
-    if part.is_empty() || (cfg!(windows) && part.contains(':')) || part.chars().any(char::is_control) {
+    if part.is_empty() || (windows && part.contains(':')) || part.chars().any(char::is_control) {
         return None;
     }
     Some(part)
@@ -345,6 +376,89 @@ fn location(text: &str) -> (&str, Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    const HERE: bool = cfg!(windows);
+
+    fn target(text: &str, folder: &str) -> Option<(String, Option<u32>)> {
+        super::target(text, folder, HERE)
+    }
+
+    fn file_uri(uri: &str) -> Option<String> {
+        super::file_uri(uri, HERE)
+    }
+
+    fn at(term: &Term<impl EventListener>, col: usize, row: usize, folder: &str, truncated: bool) -> Option<Link> {
+        super::at(term, col, row, folder, truncated, HERE)
+    }
+
+    /// Whatever machine the window runs on, an environment's paths are read
+    /// as Linux reads them and This PC's as this PC does.
+    #[test]
+    fn terminal_file_links_follow_the_rules_of_the_machine_with_the_file() {
+        let linux = |text| super::target(text, "/home/agent/projects/site", false);
+        let site = |name: &str| Some((format!("/home/agent/projects/site/{name}"), None));
+        assert_eq!(linux("src/main.rs:19:3"), Some(("/home/agent/projects/site/src/main.rs".into(), Some(19))));
+        assert_eq!(linux("./src//./main.rs"), site("src/main.rs"));
+        assert_eq!(linux("/etc/hosts"), Some(("/etc/hosts".into(), None)));
+        assert_eq!(linux("file:///home/agent/a%20b.txt"), Some(("/home/agent/a b.txt".into(), None)));
+        // Names on Linux, and never a drive of This PC.
+        assert_eq!(linux(r"C:\Windows\win.ini"), site(r"C:\Windows\win.ini"));
+        assert_eq!(linux("C:/Windows/win.ini"), site("C:/Windows/win.ini"));
+        assert_eq!(linux("file:///C:/Windows/win.ini"), Some(("/C:/Windows/win.ini".into(), None)));
+        for refused in [
+            "../notes.txt",
+            "/work/../etc/hosts",
+            "//server/share/a.txt",
+            r"\\server\share\a.txt",
+            "file://server/a.txt",
+            "src/",
+            "/",
+            "/.",
+        ] {
+            assert_eq!(linux(refused), None, "{refused}");
+        }
+        for folder in ["", "projects", r"C:\work", "//server/share", "/work/../etc"] {
+            assert_eq!(super::target("notes.txt", folder, false), None, "{folder}");
+        }
+
+        let windows = |text| super::target(text, r"C:\work", true).map(|(path, _)| path);
+        assert_eq!(windows("src/main.rs").as_deref(), Some(r"C:\work\src\main.rs"));
+        assert_eq!(windows("D:/notes.txt").as_deref(), Some(r"D:\notes.txt"));
+        assert_eq!(windows("file:///D:/notes.txt").as_deref(), Some(r"D:\notes.txt"));
+        for refused in ["/etc/hosts", r"\notes.txt", "D:notes.txt", "a.txt:stream", "file:///etc/hosts", r"..\notes.txt"] {
+            assert_eq!(windows(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn markdown_links_stay_on_the_machine_with_the_file() {
+        let linux = |link| markdown_target(link, "/home/agent/projects/site/README.md", false);
+        assert_eq!(linux("docs/a.md#top").unwrap(), "/home/agent/projects/site/docs/a.md");
+        assert_eq!(linux("../notes.txt").unwrap(), "/home/agent/projects/notes.txt");
+        assert_eq!(linux("/etc/hosts").unwrap(), "/etc/hosts");
+        assert_eq!(linux("file:///etc/hosts").unwrap(), "/etc/hosts");
+        assert_eq!(linux("#top").unwrap(), "/home/agent/projects/site/README.md");
+        assert_eq!(linux("file:///C:/Windows/win.ini").unwrap(), "/C:/Windows/win.ini");
+        for refused in [
+            "C:/Windows/win.ini",
+            r"C:\Windows\win.ini",
+            "//server/share/a.txt",
+            "file://server/a.txt",
+            "https://example.com/a.txt",
+            "../../../../../a.txt",
+            "/",
+            "docs/",
+            "a%2fb.txt",
+            "",
+        ] {
+            assert!(linux(refused).is_err(), "{refused}");
+        }
+        let windows = |link| markdown_target(link, r"C:\work\README.md", true);
+        assert_eq!(windows("docs/a.md").unwrap(), r"C:\work\docs\a.md");
+        assert_eq!(windows("D:/a.md").unwrap(), r"D:\a.md");
+        assert!(windows("/etc/hosts").is_err() && windows("file:///etc/hosts").is_err());
+    }
 
     #[test]
     fn terminal_file_links_require_a_path_like_token() {

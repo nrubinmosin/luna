@@ -1,15 +1,27 @@
 //! Only the native link can supply a held request. Keep its binding even
-//! when the user changes boards while the request is queued.
-use super::{Dialog, DialogLayer, Layer, cmd};
+//! when the user changes boards while the request is queued. A yes takes a
+//! click or a key only once the request has been up for `ARM` and in view to
+//! its end; the keyboard goes by the rule of every such question (keys.rs).
+use super::{
+    Dialog, DialogLayer, Layer,
+    approval::{ANSWERS, ARM, UNANSWERED},
+    cmd,
+    keys::Keys,
+    keys::Stop,
+};
 use crate::{
+    environments::EnvironmentGrantsChanged,
     host::Attachment,
     identity::{EnvironmentId, MAX_ENVIRONMENT_NAME, Target},
     kit::{self as ui, OnClick, Tipped},
     scale::u,
-    settings::EnvironmentGrantsChanged,
+    selector::Selector,
 };
 use gpui::prelude::FluentBuilder;
-use gpui::{App, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Styled,
+    WeakEntity, Window, div,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -93,12 +105,62 @@ pub(crate) struct View {
     models: crate::models::Models,
     layer: WeakEntity<DialogLayer>,
     ask: Pending,
+    scroll: ScrollHandle,
+    /// Where the request ends.
+    end: ui::End,
+    /// It has been up for `ARM`: no click meant for what was there before.
+    armed: bool,
+    /// The request's end has been in view, so that all of it could be read.
+    read: bool,
     sent: bool,
     remembering: bool,
     error: Option<String>,
+    pub(super) keys: Entity<Keys>,
 }
 
 impl View {
+    /// `home`: the layer's own focus.
+    fn new(models: crate::models::Models, layer: WeakEntity<DialogLayer>, home: FocusHandle, ask: Pending, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ARM).await;
+            let _ = this.update(cx, |v, cx| {
+                v.armed = true;
+                cx.notify();
+            });
+        })
+        .detach();
+        let scroll = ScrollHandle::new();
+        let (keys, end) = (Keys::new(home, scroll.clone(), cx), ui::End::default());
+        Self { models, layer, ask, scroll, end, armed: false, read: false, sent: false, remembering: false, error: None, keys }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// A yes that Luna keeps is on its way: nothing takes the dialog down
+    /// before it is known whether that worked.
+    pub(super) fn saving(&self) -> bool {
+        self.remembering
+    }
+
+    /// The question is over, and with it the dialog, unless it has yet to say
+    /// how the save went.
+    fn over(&self) -> bool {
+        !self.saving() && self.error.is_none()
+    }
+
+    /// Whether a yes takes a click.
+    fn open(&self) -> bool {
+        !self.sent && self.armed && self.read
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(super) fn arm(&mut self) {
+        (self.armed, self.read) = (true, true);
+    }
+
     fn send(&mut self, allow: bool, remember: bool) -> Option<crate::host::Answer> {
         if self.sent || !self.ask.current() {
             return None;
@@ -121,18 +183,31 @@ impl View {
         }
     }
 
-    fn remember(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ask.q.joins_network && (self.ask.q.remember_folders.is_empty() || !folders) {
+    pub(super) fn remember(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.read |= ui::end_seen(&self.end, &self.scroll);
+        if !self.open() || !self.ask.q.joins_network && (self.ask.q.remember_folders.is_empty() || !folders) {
             return;
         }
         let Some(result) = self.send(true, folders) else { return };
         self.remembering = true;
+        // Its core can hang, and the wait here has no other end.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWERS).await;
+            let _ = this.update(cx, |v, cx| {
+                if std::mem::take(&mut v.remembering) {
+                    v.error = Some(format!("{UNANSWERED} Check in Environments."));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let layer = self.layer.clone();
         let core = self.models.core.clone();
         let id = cx.entity().entity_id();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| match result.await {
             Ok(_) => {
+                let _ = this.update(cx, |v, _| v.remembering = false);
                 core.update(cx, |_, cx| cx.emit(EnvironmentGrantsChanged));
                 let _ = cx.update(|window, cx| {
                     let _ = layer.update(cx, |l, cx| {
@@ -157,26 +232,37 @@ impl View {
 impl DialogLayer {
     pub(super) fn decide_held(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Held(v)) = &self.open {
-            if allow && v.read(cx).ask.q.joins_network {
-                v.update(cx, |v, cx| v.remember(false, window, cx));
+            if self.settling(cx) {
                 return;
+            }
+            if allow {
+                let joins = v.update(cx, |v, cx| {
+                    if v.ask.q.joins_network {
+                        v.remember(false, window, cx);
+                    }
+                    v.read |= ui::end_seen(&v.end, &v.scroll);
+                    v.ask.q.joins_network
+                });
+                if joins || !v.read(cx).open() {
+                    return;
+                }
             }
             v.update(cx, |v, cx| v.answer(allow, cx));
             self.close(window, cx);
         }
     }
 
-    pub(super) fn next_held(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn next_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(ask) = self.held.pop_front() {
             if ask.current() {
                 let layer = cx.weak_entity();
                 let models = self.models.clone();
-                let view = cx.new(|_| View { models, layer, ask, sent: false, remembering: false, error: None });
+                let home = self.focus.clone();
+                let view = cx.new(|cx| View::new(models, layer, home, ask, cx));
                 self.show(Dialog::Held(view), window, cx);
-                return true;
+                return;
             }
         }
-        false
     }
 }
 
@@ -195,7 +281,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                 if let Some(Dialog::Held(v)) = &l.open {
                     let view = v.read(cx);
                     let p = &view.ask;
-                    if p.q.id == id && p.scope.same(&scope) && !view.remembering && view.error.is_none() {
+                    if p.q.id == id && p.scope.same(&scope) && view.over() {
                         v.update(cx, |v, _| v.sent = true);
                         l.close(window, cx);
                     }
@@ -223,6 +309,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
             l.held.retain(|p| p.q.environment != q.environment);
             if let Some(Dialog::Held(v)) = &l.open
                 && v.read(cx).ask.q.environment == q.environment
+                && v.read(cx).over()
             {
                 v.update(cx, |v, _| v.sent = true);
                 l.close(window, cx);
@@ -231,7 +318,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                 return;
             }
             l.held.push_back(Pending { scope, name, q, at: Instant::now() });
-            l.next_docker_ask(window, cx);
+            l.next_question(window, cx);
             // The proxy normally sends a cancellation first. Also dismiss on
             // a native disconnect, when that final event cannot be delivered.
             cx.spawn(async move |layer, cx| {
@@ -244,7 +331,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                                     if let Some(Dialog::Held(v)) = &l.open
                                         && v.read(cx).ask.q.id == id
                                     {
-                                        if v.read(cx).ask.current() {
+                                        if v.read(cx).ask.current() || !v.read(cx).over() {
                                             v.update(cx, |_, cx| cx.notify());
                                             return true;
                                         }
@@ -295,6 +382,11 @@ fn host_read_remembered_paths_escape_control_and_bidi_characters() {
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read |= ui::end_seen(&self.end, &self.scroll);
+        let (open, folders) = (self.open(), !self.ask.q.remember_folders.is_empty());
+        let yes = [(Stop::Allow, open), (Stop::Remember, open && folders)].into_iter().filter(|(_, open)| *open).map(|(stop, _)| stop);
+        let stops = Stop::with(yes).into_iter().filter(|_| !self.saving());
+        self.keys.update(cx, |k, cx| k.drawn(stops, window, cx));
         let p = self.models.shell.read(cx).palette();
         let action = |allow| {
             let layer = self.layer.clone();
@@ -308,20 +400,22 @@ impl Render for View {
             }) as OnClick
         };
         let q = &self.ask.q;
+        let keys = self.keys.read(cx);
         if let Some(error) = &self.error {
-            return ui::frame(
+            return ui::frame_with_close_focus(
                 &p,
                 "docker-held",
                 if q.joins_network { "Could not save Docker access" } else { "Could not remember host-read access" },
                 u(600.),
                 action(false),
-                div().flex().flex_col().p(u(14.)).gap(u(8.)).child(error.clone()).child(ui::button(
-                    "held-deny",
-                    &p,
-                    "Dismiss",
-                    true,
-                    action(false),
-                )),
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(u(14.))
+                    .gap(u(8.))
+                    .child(error.clone())
+                    .child(ui::button("held-deny", &p, "Dismiss", true, action(false)).track_focus(&keys.deny)),
+                &keys.close,
             );
         }
         let name = show(&self.ask.name);
@@ -347,7 +441,7 @@ impl Render for View {
             body = body
                 .child("The joined container and every container on these networks can reach each other's services, including unpublished services.")
                 .child("Allow and save network access approves any other held risks in this request once.")
-                .child("You can revoke the network grant in Settings.");
+                .child("You can take the network back in Environments.");
             for network in &q.networks {
                 body = body
                     .child(div().font_weight(gpui::FontWeight::BOLD).child(show(&network.name)))
@@ -381,6 +475,7 @@ impl Render for View {
             body.child("Remembering allows this request once and grants future read-only access to these folders for this environment.")
                 .children(q.remember_folders.iter().map(|folder| show_path(folder)))
         });
+        let body = body.child(ui::end_mark(&self.end, &self.scroll));
         let remember: OnClick = Rc::new({
             let view = cx.weak_entity();
             move |window, cx| {
@@ -393,37 +488,53 @@ impl Render for View {
             .justify_end()
             .gap(u(8.))
             .p(u(10.))
-            .child(ui::button("held-deny", &p, "Deny", !self.sent, action(false)))
-            .child(ui::primary(
-                "held-allow",
-                &p,
-                if q.joins_network { if self.remembering { "Saving..." } else { "Allow and save network access" } } else { "Allow once" },
-                !self.sent,
-                action(true),
-            ))
-            .when(!q.remember_folders.is_empty(), |buttons| {
-                buttons.child(ui::button(
-                    "held-remember",
+            .child(ui::button("held-deny", &p, "Deny", !self.sent, action(false)).track_focus(&keys.deny))
+            // The keyboard is on a yes only while it takes a click.
+            .child(
+                ui::primary(
+                    "held-allow",
                     &p,
-                    if self.remembering {
-                        "Saving..."
-                    } else if q.joins_network {
-                        "Also remember folders"
+                    if q.joins_network {
+                        if self.remembering { "Saving..." } else { "Allow and save network access" }
                     } else {
-                        "Remember for this environment"
+                        "Allow once"
                     },
-                    !self.sent,
-                    remember,
-                ))
+                    open,
+                    action(true),
+                )
+                .when(open, |b| b.track_focus(&keys.allow)),
+            )
+            .when(folders, |buttons| {
+                buttons.child(
+                    ui::button(
+                        "held-remember",
+                        &p,
+                        if self.remembering {
+                            "Saving..."
+                        } else if q.joins_network {
+                            "Also remember folders"
+                        } else {
+                            "Remember for this environment"
+                        },
+                        open,
+                        remember,
+                    )
+                    .when(open, |b| b.track_focus(&keys.remember)),
+                )
             });
-        let scroll = ui::scroll("held-scroll", &p, div().flex_1().min_h_0().child(body));
-        ui::frame(
+        let more = (self.armed && !self.read && !self.sent).then(|| {
+            let says = "There is more of the request below. Scroll to its end to be able to allow it.";
+            div().selector(|| "held-more".into()).flex_none().px(u(14.)).pt(u(4.)).child(says)
+        });
+        let scroll = ui::scroll("held-scroll", &p, div().flex_1().min_h_0().child(body)).tracked(&self.scroll);
+        ui::frame_with_close_focus(
             &p,
             "docker-held",
             "Review held Docker request",
             u(600.),
             action(false),
-            div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(buttons),
+            div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).children(more).child(buttons),
+            &keys.close,
         )
     }
 }

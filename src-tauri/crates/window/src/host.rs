@@ -117,6 +117,14 @@ impl Attachment {
         if self.same_reader(&now) { now } else { self.clone() }
     }
 
+    /// The link the same target has now, for a new action of the person's on
+    /// something an earlier link showed. Another target is never taken: the
+    /// old scope then refuses the action itself.
+    pub(crate) fn present(&self) -> Self {
+        let now = Self::capture(&self.host);
+        if self.binding.same_target(&now.binding) && self.paths == now.paths { now } else { self.clone() }
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.host, &other.host) && self.binding == other.binding && self.paths == other.paths
     }
@@ -129,6 +137,9 @@ impl Attachment {
         self.paths
     }
 }
+
+/// The largest file the viewer shows, in bytes on the disk.
+pub const FILE_MAX: u64 = 2 << 20;
 
 /// A viewer snapshot and a check tied to its admitted folder and file name.
 pub struct FileRead {
@@ -160,6 +171,12 @@ impl SessionPaths {
 
     pub fn separator(self, ch: char) -> bool {
         ch == '/' || (!self.is_guest() && ch == '\\')
+    }
+
+    /// A path of Claude Code's, which writes them all with forward slashes,
+    /// as the window has the others.
+    pub fn native(self, path: &str) -> String {
+        if self.windows() { path.replace('/', "\\") } else { path.to_owned() }
     }
 
     pub fn child(self, parent: &str, name: &str) -> String {
@@ -225,8 +242,8 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
         Box::pin(async move { Ok(FileRead { contents: answer.await?, modified: None }) })
     }
 
-    /// Keystrokes, resizes and the window's own settings: handed over on the
-    /// window's thread in the order they come, never answered. An error says
+    /// Keystrokes, resizes, the window's light or dark and its own settings:
+    /// handed over on the window's thread in the order they come, never answered. An error says
     /// the command could not be handed over at all.
     fn send(&self, cmd: &str, args: Value) -> Result<(), String>;
 
@@ -338,9 +355,20 @@ pub mod cmd {
     /// that of the state the window offered it on (`CoreState`). The host does
     /// nothing once the state has moved on from it.
     pub const CORE_RESTART: &str = "core_restart";
+    /// `{}`: whether this core has never been able to read Luna's settings,
+    /// `{ path, why, gone }` or null. It reads the file again to answer.
+    pub const SETTINGS_UNREAD: &str = "settings_unread";
+    /// `{}`: the settings file it could not read is gone, and the person
+    /// starts with the defaults. Refused while there is a file.
+    pub const SETTINGS_DEFAULTS: &str = "settings_defaults";
     /// Keeps the theme the person chose for the next start: `{ theme }`.
     /// Sent, so the choices reach the host in the order they were made.
     pub const SET_WINDOW_THEME: &str = "set_window_theme";
+    /// Tells the core what the window shows: `{ dark }`, as a core comes up and at
+    /// each change of light and dark, for the CLIs that cannot see it for
+    /// themselves. Sent, so the last one said is the one that holds, and a chat
+    /// started after it is drawn by it.
+    pub const FOLLOW_THEME: &str = "follow_theme";
     /// Starts a chat's CLI, or reattaches to it if it runs: the page's
     /// arguments (src/ipc/sessions.ts), answered with `{ backlog, generation }`.
     pub const ENSURE_CLAUDE_SESSION: &str = "ensure_claude_session";
@@ -390,6 +418,9 @@ pub mod cmd {
     /// Every chat's session as the core sees it: `{ chats: [{ id,
     /// accountPath }] }`, answered `[{ id, meta }]` (`SessionMetaDto`).
     pub const SESSIONS_META: &str = "sessions_meta";
+    /// `{ id, key }`: the person has dealt with what a chat's report asks,
+    /// the one they saw (`Question::key`).
+    pub const CLEAR_QUESTION: &str = "clear_question";
     /// The CLI's title for a session not running: `{ provider, accountPath,
     /// sessionId }`, answered `{ title, renamed }` or null.
     pub const SAVED_TITLE: &str = "saved_title";
@@ -403,6 +434,11 @@ pub mod cmd {
     pub const WORKTREE_REMOVALS: &str = "worktree_removals";
     /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
     pub const READ_TEXT_FILE: &str = "read_text_file";
+    /// `{ path }`: the same of a file in the environment, read by its core.
+    pub const READ_GUEST_TEXT_FILE: &str = "read_guest_text_file";
+    /// `{ path }`: when that file was last modified, or null once the viewer
+    /// could not read it any more.
+    pub const GUEST_TEXT_FILE_MODIFIED: &str = "guest_text_file_modified";
     pub const OPEN_TEXT_FILE_FOLDER: &str = "open_text_file_folder";
     pub const OPEN_TEXT_FILE_EDITOR: &str = "open_text_file_editor";
     /// `{ id }`: the saved chat's checked launch path, display name and
@@ -418,6 +454,8 @@ pub mod cmd {
         CHAT_NAMES,
         CORE_STATE,
         CORE_RESTART,
+        SETTINGS_UNREAD,
+        SETTINGS_DEFAULTS,
         ENSURE_CLAUDE_SESSION,
         ENSURE_CODEX_SESSION,
         KILL_SESSION,
@@ -430,24 +468,41 @@ pub mod cmd {
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,
         SESSIONS_META,
+        CLEAR_QUESTION,
         SAVED_TITLE,
         WORKTREE_REMOVALS,
         READ_TEXT_FILE,
+        READ_GUEST_TEXT_FILE,
+        GUEST_TEXT_FILE_MODIFIED,
         OPEN_TEXT_FILE_FOLDER,
         OPEN_TEXT_FILE_EDITOR,
         PANE_REPOSITORY,
         OPEN_PANE_FOLDER,
     ];
     /// Sent, each one the host must take (held so by the same test).
-    pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];
+    pub const SENT: &[&str] = &[SET_WINDOW_THEME, FOLLOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];
 }
 
 /// The events the window listens to.
 pub mod event {
     /// The line to the core changed: a `CoreStateDto` with its `revision`.
     pub const CORE_STATE: &str = "core://state";
+    /// As `cmd::SETTINGS_UNREAD` answers, each time it changes.
+    pub const SETTINGS_UNREAD: &str = "settings://unread";
     pub const LIBRARY_INCOMING: &str = "library://incoming";
+    /// A chat changed settings of This PC's (core mcp/settings/set.rs): null.
+    /// An open page reads again, or its next click would send the old ones.
+    pub const SETTINGS_CHANGED: &str = "settings://changed";
+    /// The person allowed a chat's changes of the settings, and none was made
+    /// (core mcp/settings/set.rs): null.
+    pub const SETTINGS_NOT_MADE: &str = "settings://not-made";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
+    /// An environment said something new of the Library's hooks: `{ id }` (core
+    /// library/hooks/places.rs).
+    pub const LIBRARY_HOOKS_TOLD: &str = "library://hooks";
+    /// An environment's pass over its accounts has ended with something else
+    /// to show than before (core library/exchange/guest.rs `passed`): null.
+    pub const LIBRARY_LAID_OUT: &str = "library://laid-out";
     /// A session's output: `{ id, data }`. Never in the inbox: the host hands
     /// it to the session's `OutputSink`, when one is routed (`Host::route_output`).
     pub const PTY_OUTPUT: &str = "pty://output";
@@ -474,7 +529,6 @@ pub mod event {
     /// `publish_removals`), stamped with the core that sent it.
     pub const PTY_REMOVING: &str = "pty://removing";
     pub const DOCKER_HELD: &str = "docker-proxy://held";
-    pub const DOCKER_GUARD_ASK: &str = "docker-guard://ask";
     /// What only the person can settle about a helper (core
     /// agents/operator.rs): `{ id, leftMs, question }`, and `{ id }` once it
     /// is over.
@@ -485,8 +539,13 @@ pub mod event {
     /// queued (`wants`). A view that listens to a new event adds it here.
     pub const ALL: &[&str] = &[
         CORE_STATE,
+        SETTINGS_UNREAD,
         ENVIRONMENT_DELIVERY,
+        LIBRARY_HOOKS_TOLD,
         LIBRARY_INCOMING,
+        SETTINGS_CHANGED,
+        SETTINGS_NOT_MADE,
+        LIBRARY_LAID_OUT,
         PTY_EXIT,
         PTY_INPUT_REFUSED,
         START_OVER,
@@ -494,7 +553,6 @@ pub mod event {
         STATE_SAVED,
         HELPERS,
         PTY_REMOVING,
-        DOCKER_GUARD_ASK,
         DOCKER_HELD,
         HELPER_APPROVAL,
     ];

@@ -1,0 +1,92 @@
+[?25l[8;52;60t[H[K
+  >_ [1mOpenAI Codex[22m[2m (v0.180.0)[22m[K
+     [2mC:\work\example\services\exporter\checkout\deploy\confi[22m
+[K
+[K[1m[2m
+› [22mGOMARK please[K
+[K
+[K[2m
+• [22mProse starts here and it is one single paragraph with no l  every pane wraps it at least once, and it ends with the wo
+[K
+  [38;2;137;180;250minstall [38;2;147;153;178m-[38;2;235;160;172mm [38;2;205;214;244m600 /home/agent/projects/example-service/deploy[m  [38;2;205;214;244magent/.config/example-service/credentials.json [38;2;148;226;213m&& [38;2;137;180;250msystemct[m
+[K
+  [38;2;137;180;250mcd [38;2;205;214;244m/srv/example[K[m
+  [38;2;203;166;247mfor [38;2;205;214;244mf [38;2;203;166;247min [38;2;205;214;244mone two[38;2;148;226;213m; [38;2;203;166;247mdo[K[m
+      [38;2;137;180;250mecho [38;2;166;227;161m"[38;2;243;139;168m$[38;2;205;214;244mf[38;2;166;227;161m"[K[m
+  [38;2;203;166;247mdone[K[m
+[K
+  • Item one: [38;2;166;227;161mdocker run --rm -v /srv/example/data:/data -v [m
+    [38;2;166;227;161mregistry.example.com/tools/exporter:1.4.2 --format json [m
+[K
+  • Item two is short[K
+[K[38;2;249;226;175m[1m
+   Name     What it does                                    [m  [2m━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[22m
+   alpha    A long table cell that has to be wrapped because
+  [2m───────  ─────────────────────────────────────────────────[22m
+   beta     short[K
+[K
+  R058_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz#
+  next58[K
+  R059_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza
+  next59[K
+[K
+  END-OF-ANSWER[K
+[K[2m
+  Worked for <1s • 10:41 AM                                 [22m
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›[22m [2mAsk Codex to do anything[22m[K
+[K
+  [38;5;6mGPT-6 Luna default fast [m· [38;5;2mC:\work\example\services\exporte[m
+  [38;5;2mwork\example\services\exporter\chec [m· [38;5;5mGOMARK please       [m
+  [1m←[22m for agents · [1m?[22m for shortcuts[K[48;3H[?25h[?2026h[?2026l[?25l[H  >_ [1mOpenAI Codex[22m[2m (v0.180.0)[22m[K
+     [2mC:\work\example\services\exporter\checkout\deploy\confi[22m
+[K
+[K[1m[2m
+› [22mGOMARK please[K
+[K
+[K[2m
+• [22mProse starts here and it is one single paragraph with no  
+  line break in it at all, long enough that every pane wraps  it at least once, and it ends with the word finish.       
+[K
+  [38;2;137;180;250minstall [38;2;147;153;178m-[38;2;235;160;172mm [38;2;205;214;244m600 /home/agent/projects/example-service/      [m  [38;2;205;214;244mdeploy/config/credentials.template.json /home/            [m  [38;2;205;214;244magent/.config/example-service/credentials.json [38;2;148;226;213m&&[K[m
+  [38;2;137;180;250msystemctl [38;2;147;153;178m--[38;2;235;160;172muser [38;2;205;214;244mrestart example-service.service[K[m
+[K
+  [38;2;137;180;250mcd [38;2;205;214;244m/srv/example[K[m
+  [38;2;203;166;247mfor [38;2;205;214;244mf [38;2;203;166;247min [38;2;205;214;244mone two[38;2;148;226;213m; [38;2;203;166;247mdo[K[m
+      [38;2;137;180;250mecho [38;2;166;227;161m"[38;2;243;139;168m$[38;2;205;214;244mf[38;2;166;227;161m"[K[m
+  [38;2;203;166;247mdone[K[m
+[K
+  • Item one: [38;2;166;227;161mdocker run --rm -v /srv/example/data:/data -v [m
+    [38;2;166;227;161m/srv/example/config:/config[K[m
+    [38;2;166;227;161mregistry.example.com/tools/exporter:1.4.2 --format json [m
+    [38;2;166;227;161m--output /data/export-latest.json                       [m
+[K
+  • Item two is short[K
+[K[38;2;249;226;175m[1m
+   Name     What it does                                    [m  [2m━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[22m   alpha    A long table cell that has to be wrapped        
+            because it is longer than the pane[K
+  [2m───────  ─────────────────────────────────────────────────[22m   beta     short[K
+[K
+  R058_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz#  next58[K
+  R059_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza  #[K
+  next59[K
+[K
+  END-OF-ANSWER[K
+[K[2m
+  Worked for <1s • 10:41 AM                                 [22m
+[K
+[K[1m
+›[22m [2mAsk Codex to do anything[22m[K
+[K
+  [38;5;6mGPT-6 Luna default fast [m· [38;5;2mC:[K[m
+  [38;5;2m\work\example\services\exporter\checkout\deploy\con       [m
+  [38;5;2mwork\example\services\exporter\checkout\deploy\ [m· [38;5;5mGOMARK… [m
+  [1m←[22m for agents · [1m?[22m for shortcuts   ⚠ 1 warning · [1mf2[22m to view [47;3H[?25h[?2026h[?2026l

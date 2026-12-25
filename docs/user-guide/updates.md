@@ -19,8 +19,9 @@
   Claude Code then asks, and the old Luna's answer keeps the worktree with
   everything in it. While Claude Code is removing a deleted chat's worktree,
   or a chat just deleted is still quitting, an update is refused before it
-  stops anything, naming the chat: install it once the notice is gone. Background helpers' turns are
-  stopped too, and on Windows what their turns left running (a shell, a
+  stops anything, naming the chat: install it once the notice is gone. Text typed into a chat but
+  not sent is lost with the CLI that held it: send it or copy it first.
+  Background helpers' turns are stopped too, and on Windows what their turns left running (a shell, a
   watcher, a build) is ended, so the updated Luna replaces the old core at
   once; on Linux and macOS Luna ends what it finds of them through its keeper,
   and one it cannot be sure it ended stays unknown. From the moment the stop begins until the updated Luna takes over,
@@ -28,7 +29,8 @@
   to a helper waits (the updated Luna tells its sender it was not
   delivered), and Luna keeps its notices and messages waiting too. You can
   still type in a chat. If the install fails, everything can start again
-  at once. If the PC restarts first, open the same Luna again. Releases
+  at once, and a setup that stops part way starts Luna again once its
+  window is closed, or says to start it. If the PC restarts first, open the same Luna again. Releases
   offer only a Windows setup to the desktop updater. The separate Linux core
   is for Docker environments, not a Linux desktop update. Only
   a session that would not stop in time has the updated Luna ask before it
@@ -47,16 +49,22 @@
   and the previous default, `%LOCALAPPDATA%\rm-luna`. Setup picks the first
   folder reached without links or junctions that contains both install
   executables, identifies itself as Luna, and matches the recorded uninstall
-  version if that entry exists. A folder passed with `/D=` takes precedence.
+  version if that entry exists. An entry that names the folder is enough where
+  the uninstaller is lost or the versions differ. With no Luna installed,
+  Setup goes back to the folder the last one was uninstalled from if its data
+  is still there, and makes that folder private to you again. A folder passed
+  with `/D=` takes precedence.
 - If Setup finds unrelated files or leftovers from Luna 0.20 or earlier,
   **Install** stays disabled on the folder page until you choose a usable
   folder. Passive Setup (`/P`) skips that page and stops with a dialog
   explaining the refusal. Silent Setup (`/S`) exits with code 2 and
   reports the reason to the caller's console if it can attach.
 - The updater installs into the folder Luna was installed in, where it keeps its
-  data. From 0.20 its installer never puts an older Luna over a newer one
-  there: a copy of Luna run from another folder may be offered a release older
-  than the one installed, and that update stops with a message instead. A
+  data. Only the installed Luna updates itself: a copy run from another folder
+  says where the installed one is, and one with no install on Windows' record
+  asks you to run the new version's setup, both before anything is downloaded
+  or stopped. From 0.20 its installer never puts an older Luna over a newer
+  one: such an update stops with a message instead. A
   release candidate counts as older than its release, and an earlier
   candidate (rc.1) as older than a later one (rc.2). A setup that cannot
   write all of Luna's files (another program holds one), or Windows' record
@@ -76,35 +84,96 @@ checks the version and build again when the guest connects. If Luna cannot
 verify that exact core, it does not substitute a different release or use
 an unsigned download.
 
-A window-only update can leave the previous native core running with
-your sessions. If Settings says Docker environments need the new core,
-finish your sessions, choose **Quit** on **This PC**, then reopen Luna.
+An update stops the sessions of This PC, not those in environments. While a
+chat is open in an environment, the core from before the update stays, and a bar
+at the top of the updated Luna says so. Choose **Restart the core** there:
+chats in environments keep running, and Environments shows its list after it.
+Then [update each environment](environments.md#updating). While Luna works on
+an environment, the core does not restart, and the bar says so: let that finish
+and press it again.
+
+An update that changes the window alone keeps the core as well, with no bar.
+If Environments then says that it needs this version of the core, finish your
+sessions, choose **Quit** on **This PC**, then reopen Luna.
 If you open a different build during an environment operation, Luna
 leaves the busy core running. The version mismatch stays on screen after
 the operation finishes. Close and reopen the window to check again.
 
-Image maintenance is separate from the app installer. In **Settings →
-General → Environments**, **Update** uses the exact digest in the verified
-image offer. **Refresh** can replace a mismatched Linux core without moving
-the image to a different digest. Neither action runs on attach. A build
+An environment is updated apart from the app installer, with **Update** on its
+page in [Environments](environments.md#updating). It uses the exact digest in
+the verified image offer; where only the Linux core differs, it replaces that
+and leaves the image at its digest. Connecting never updates anything. A build
 without an environment image signing key does not offer an image update.
 
-Both operations require an idle guest. If a running guest cannot answer the
+An update requires an idle guest. If a running guest cannot answer the
 maintenance check, Luna will not assume it is idle. After a failed
 replacement, Luna restores the original container when it can verify it.
 If the engine is unavailable or the replacement cannot be identified, the
-row offers **Recover**. Update and Refresh keep the projects and data
+page offers **Finish the update**. An update keeps the projects and data
 volumes, including the guest accounts, sign-ins, and Luna settings.
 
 ## Uninstalling Luna on Windows
 
+The uninstaller removes the Luna it belongs to. Luna's entry in Installed apps,
+the folder the next setup goes to and a pending start after a restart stay where
+they name another copy.
+
+Uninstall as the Windows user who installed Luna. Started as administrator, the
+uninstaller refuses: it could not tell where Luna keeps its data. Where the
+account has no other rights, as with UAC turned off, it removes only the Luna in
+that account's own Installed apps.
+
+If Luna's folder was moved and a link or junction left in its place, the
+uninstaller removes nothing and says where the folder really is. Run
+`uninstall.exe` there: it takes Luna's entry and shortcuts too.
+
+Your chats, settings and logs stay in the install folder. **Delete old web view
+data** removes only what Luna up to 0.19 kept for its web view. To get back to
+the data, run the setup again: it goes to the folder the last setup went to, or
+choose the folder if Luna has been in another one since. The setup makes the
+folder and everything in it private to you again, and refuses, naming the first
+one, if a file in it cannot be. What a link or junction in it leads to keeps its
+permissions. After 0.31 or earlier was uninstalled with "Delete the
+application data" ticked, the setup does not know the folder again: install to
+an empty one and copy the data over.
+
+A Luna that cannot write its own folder keeps its data in
+`%LOCALAPPDATA%\rm-luna`, which other copies may use too. Each notes its folder
+there, in `used-by.txt`, when it starts, and an uninstall takes its own line out.
+Unless that file names the Luna being
+uninstalled and no other, or if a Luna is installed there or a link leads
+there, the uninstaller leaves the folder as it is and tells you so: a Luna core
+running from it keeps running with its sessions, and Luna's G-SYNC profile in
+NVIDIA's settings stays, as do shared hooks that run from there. That is also so after an update from 0.31 or earlier
+until the new Luna has been started once. If no other Luna uses the folder and
+you do not need the chats and settings in it, restart Windows, then delete it
+yourself. A Luna installed in that very folder, the default before 0.31, treats
+it as its own unless the file names another copy.
+
+This does not protect a copy of 0.31 or earlier that keeps its data there: it
+leaves no line in the file. Uninstalling a newer copy that does can then stop
+the older one's core, with its sessions, and remove its program files there; the
+chats and settings stay. The older copy's own uninstaller does not look whose
+the folder or the entry is either. Update such a copy, and start it once, before
+you uninstall any.
+
+The uninstaller deletes nothing through a link or junction. What it leaves in
+place, such as a file still in use, it names at the end.
+
+If accounts still have [shared hooks](library.md#shared-hooks) from Luna's
+library, or ones you kept as an account's own, the uninstaller says so before it
+closes or removes anything. The hooks stay in the accounts and go on running,
+and their scripts stay in Luna's data folder, `library-hooks`. To stop them,
+choose **Cancel**, take them out of your accounts in Library and uninstall
+again. If you delete that folder later, the hooks fail. Where the data folder
+may be another Luna's too, so may the hooks, and the uninstaller says that
+instead. A silent uninstall does not ask.
+
 If a helper left a windowed program running, Luna may keep a copy of its
 core executable open until that work ends. The uninstaller leaves the
 job keeper and the surviving programs running. It removes the core
-copies it can and asks Windows to delete any locked copies and their
-folders at the next reboot. Windows requires administrator rights to
-schedule that deletion. Without those rights, a locked copy can remain
-on disk after uninstalling.
+copies it can and names the ones it could not: delete them once the programs
+have ended, or after a restart.
 
 ## Switching from 0.20
 
@@ -166,8 +235,7 @@ case-insensitive Windows file system. It holds `luna.log`.
 7. Start Luna from the Start menu. Its log (`luna.log`) shows
    `starting luna 0.21`; where an NVIDIA driver is present and Luna made
    its profile, also `G-SYNC turned off for Luna in its own NVIDIA profile`.
-8. Once the library has run its first pass (at the start, or **Sync** in the
-   library), look in `plugins\cache\luna` in each Codex account folder.
+8. Once the library has run its first pass (at the start), look in `plugins\cache\luna` in each Codex account folder.
    0.21 lays the library's folder skills out under `plugins\cache\rm-luna`
    and takes the skill copies it had put under `luna` out; what it leaves
    there, the manifests under `.codex-plugin` and the empty folders, is no
@@ -181,7 +249,7 @@ nothing depends on a global install.
 
 - Each CLI is kept at its newest release. Luna asks the CLI's own release
   channel as its window starts and every six hours while the window runs (or
-  when you click **Check** for that CLI in Settings → Updates); a newer version installs into `<data>/claude-cli/versions/<ver>/` or
+  when you click **Check** for that CLI, or **Check all**, in Settings → Updates); a newer version installs into `<data>/claude-cli/versions/<ver>/` or
   `<data>/codex-cli/versions/<ver>/` beside the old one. A download is checked
   whole before it counts, so one cut short (Luna closed, the PC off) is simply
   fetched again on the next check.
@@ -222,8 +290,8 @@ nothing depends on a global install.
   the CLI ended on (for a chat, the last line it printed); the next session
   is watched in its place. If the version gone back to fails its first
   sessions too, Luna stays on it: the failures were then not the version's.
-- **Roll back to** (and the version) in Settings → Updates does the same on your word: it
-  goes back to the version before (shown beside the button) and does not take
+- **Back to** (and the version) in Settings → Updates does the same on your word: it
+  goes back to the version before and does not take
   the version it left again while that is the newest release; the next
   different release installs as usual. It checks what the automatic rollback
   checks and refuses, saying why, when nothing is kept to go back to or that
@@ -259,10 +327,36 @@ nothing depends on a global install.
   either binary. Codex sign-in runs `codex login` on **This PC** and
   `codex login --device-auth` inside a Docker environment.
 
+### The CLIs of a Docker environment
+
+Each [environment](environments.md) has copies of `claude` and `codex` of its
+own, apart from those of This PC and of every other environment. All of the
+above holds for them too: an environment checks for new versions as it starts
+and every six hours while it runs, and keeps the version before.
+
+- **To see them**, open **Menu → Settings → Updates**. Under **Claude Code** and
+  under **Codex** there is a line for This PC and one for each environment, with
+  the version it runs, those it keeps and those it skips.
+- **Check** on an environment's line looks for a new version there and installs
+  it there. If it has no working copy yet, the button says **Try again**. **Check
+  all** covers This PC and every environment that is up.
+- **Back to** on an environment's line goes back there alone, once you confirm.
+  It is there only while that environment keeps a version from before: a new
+  environment has just the newest, until its first update.
+- **Chats and helpers running there** go on with the version they started with,
+  through a check and through **Back to**. The next ones to start in that
+  environment take the version it has then. Nothing changes for chats on This
+  PC or in another environment.
+- **A stopped environment**, or one Luna has no contact with, shows the reason
+  instead of its versions, with **Start** or **Open**. If it stops while the page is
+  open, its line changes to that within seconds. What you went back from there
+  stays skipped after a restart.
+
 ## Where to see versions
 
 Open **Menu → Settings → Updates** for Luna's version and last check, the
-core's start time and restart action, and each CLI's installed versions.
-The CLI rows show the versions Luna turned away and the reason. The status bar speaks up only while there is news: an
+start time and restart of what runs your sessions, and each CLI's versions in
+each place, with a version Luna skips and why. The page's first sentence says
+what waits for you, if anything does. The status bar speaks up only while there is news: an
 update on offer, a download running, a failure worth a retry, or a new CLI version whose
 first sessions failed with nothing to go back to.

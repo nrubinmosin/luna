@@ -232,10 +232,10 @@ fn creation_named_at(
     if let Some(entry) = Store::snapshot(root)?.into_iter().find(|e| e.record.name == *name) {
         entry.require_current()?;
         if entry.removal.is_some() {
-            return Err("Resume removal in Settings first.".into());
+            return Err("Finish removing it in Environments first.".into());
         }
         if entry.recovery {
-            return Err("This environment needs recovery. Check the reason in Settings.".into());
+            return Err("An environment has this name already, and it cannot be made again as it is. See why in Environments.".into());
         }
         // Do not advance the floor by consulting the channel first. The
         // driver checks this choice again under the provisioning lock.

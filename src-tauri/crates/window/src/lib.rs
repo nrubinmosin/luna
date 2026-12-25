@@ -8,6 +8,7 @@
 //! updated by one task that drains the inbox; views observe them, and frames
 //! are drawn on demand, so an idle window draws nothing.
 
+pub mod account_copy;
 pub mod account_hooks;
 mod accounts;
 mod banner;
@@ -21,6 +22,7 @@ pub mod dialogs;
 #[cfg(luna_test)]
 mod drive;
 pub mod dto;
+mod environments;
 mod font;
 mod glow;
 pub mod guest_attachment;
@@ -32,6 +34,7 @@ mod import;
 mod keys;
 mod kit;
 mod library;
+pub mod line_diff;
 mod models;
 mod motion;
 mod offscreen;
@@ -42,7 +45,8 @@ mod scale;
 mod selector;
 mod settings;
 pub mod settings_paste;
-pub use settings::{DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
+pub mod shared_hooks;
+pub use settings::{DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP, starts};
 #[cfg(feature = "shots")]
 mod shots;
 mod sidebar;
@@ -62,12 +66,15 @@ mod fit_tests;
 mod tests;
 
 pub use desktop::{Desktop, Request};
-pub use dialogs::approval::{HELPER_APPROVAL_BODY, HELPER_APPROVAL_TITLE};
+pub use dialogs::approval::approval_words;
 pub use dto::ThemePref;
-pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox};
+pub use environments::{ENVIRONMENT_CHANGED, held_by_work};
+pub use host::{
+    Answer, FILE_MAX, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox,
+};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
 #[cfg(feature = "shots")]
-pub use shots::{bench, run as shots};
+pub use shots::{bench, load, run as shots};
 pub use term::SessionSpec;
 pub use term::paste::Provider;
 

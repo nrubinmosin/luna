@@ -5,6 +5,7 @@
 # anything, and pushes nothing.
 #
 #   ./scripts/ci-wait.ps1                          HEAD of this checkout, on its branch
+#   ./scripts/ci-wait.ps1 -Sha b41a20a3            that commit, on whatever branch it ran
 #   ./scripts/ci-wait.ps1 -Branch slice/x -Sha b41a20a3
 #
 # Waits first for the run to appear (GitHub may lag behind the push), then
@@ -23,11 +24,13 @@
 #   2  -TimeoutMinutes passed first; says what it last saw
 #   3  gh is missing or not logged in, or the repository, branch or commit could
 #      not be worked out, or gh kept failing
+[CmdletBinding()]
 param(
     # The commit to wait for, a full sha or a prefix of at least 7 characters;
     # HEAD of this checkout by default.
     [string]$Sha,
-    # The branch it was pushed to; the checkout's current one by default.
+    # The branch it was pushed to. By default the checkout's current one, or with
+    # -Sha any: the run is then looked up by the commit alone.
     [string]$Branch,
     # owner/name on GitHub; taken from the origin remote by default.
     [string]$Repo,
@@ -59,9 +62,14 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     Stop-Script 3 'gh (the GitHub CLI) is not on PATH: it reads the CI runs. Install it from https://cli.github.com and run `gh auth login`.'
 }
 
+$given = [bool]$Sha
 if (-not $Sha) { $Sha = Get-GitLine @('rev-parse', 'HEAD') 'git rev-parse HEAD failed: pass -Sha' }
 if ($Sha -notmatch '^[0-9a-fA-F]{7,40}$') { Stop-Script 3 "-Sha should be 7 to 40 hex characters, not '$Sha'" }
-if (-not $Branch) {
+if (-not $Branch -and $given) {
+    $full = Resolve-CiSha $Sha $RepoRoot
+    if (-not $full) { Stop-Script 3 "GitHub finds a run by the full sha only, and '$Sha' names no single commit in this checkout: pass all 40 characters, git fetch it, or pass -Branch" }
+    $Sha = $full
+} elseif (-not $Branch) {
     $Branch = Get-GitLine @('rev-parse', '--abbrev-ref', 'HEAD') 'no current branch (no commit yet): pass -Branch'
     if ($Branch -eq 'HEAD') { Stop-Script 3 'no current branch (a detached HEAD): pass -Branch' }
 }

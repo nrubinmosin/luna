@@ -22,17 +22,19 @@ pub(crate) mod text;
 pub mod tip;
 mod window_controls;
 
+#[cfg(test)]
+pub(crate) use badge::drawn_status;
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use badge::{
-    badge, capsule, capsule_gel, capsule_raised, capsule_soft, dot, dot_on_gel, helper_pills, hollow_dot, quoted, row_dot, status_chip,
-    status_dot, status_fill, tag,
+    COUNT_DOT, PILL_PAD, badge, capsule, capsule_gel, capsule_raised, capsule_soft, count_dot, dot, dot_on_gel, helper_pills, hollow_dot,
+    quoted, row_dot, status_chip, status_dot, status_fill, tag,
 };
-pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, link, primary, segmented, segmented_tipped, toggle};
+pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, link, primary, segmented, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
-pub use choice::{check, radio, stepper, switch};
+pub use choice::{Tick, check, check_part, radio, stepper, switch};
 pub use frame::{
     Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, marked, meter, next_setting_row,
-    note, path_text, row, section, setting_row, well,
+    note, path_text, section, setting_row, sheet, well,
 };
 pub(crate) use frame::{alert_content, frame_with_close_focus};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
@@ -43,7 +45,10 @@ pub use paint::{
     Gel, H, H_PILL, R, R_CARD, R_FRAME, R_WELL, Ringed, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep,
     under_bar,
 };
-pub use scroll::scroll;
+#[cfg(test)]
+pub(crate) use paint::{H_SMALL, soft_text};
+pub use scroll::{End, end_fits, end_in_view, end_mark, end_seen, is_scroll_key, scroll, scroll_key};
+pub(crate) use text::bold;
 pub use tip::{Tipped, tips_on};
 pub use window_controls::{Control, control, native_controls};
 

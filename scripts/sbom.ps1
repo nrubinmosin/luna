@@ -27,8 +27,9 @@ if (@($rust).Count -ne 1) { throw 'docker/windows-build.Dockerfile should have o
 Use-BuildLock {
     # The Rust image already has the pinned toolchain. Use it without
     # fetching the cross-compiler components for this metadata-only command.
+    $cpus = @(Get-BuildCpuArgs)
     Invoke-Checked 'Cargo SBOM' {
-        docker run --rm `
+        docker run --rm @cpus `
           -e RUSTUP_TOOLCHAIN=$($rust.Tag -replace '-.*$', '') `
           -e CARGO_TERM_COLOR=never `
           -v "${RepoRoot}:/app:ro" `

@@ -35,18 +35,6 @@ The proxy handles approvals and reports refusals to the command. No
 Docker hook is configured in chats, helpers or sign-in panes. Ordinary
 provider permissions and status hooks are unchanged.
 
-In the original Docker layout, Luna installed a synchronous shell
-hook on both providers' chats, the Claude Code sign-in pane, and helpers
-even without Luna MCP tools.
-The guard has its own credential and response, separate from status hooks.
-Claude Code interactive sessions use their CLI's native ask. Codex and
-Claude Code helpers receive a denial until the operator allows that retry
-in the Luna window. A chat grant stays with that launch. A normally finished
-helper can carry its pending ask or grant to its next turn in the same chat.
-Each process still gets a fresh hook credential. Native sessions keep their
-normal hooks. No environment instruction layer is added.
-See [Docker shell guard](docker-guard.md) for what the check recognizes.
-
 Luna is a runtime ([ADR-0016](../adr/0016-luna-is-a-runtime.md)): it adds to a
 CLI what running it as a session needs, what protects its own boundary, and
 what the person chose. Each
@@ -58,7 +46,8 @@ and a why. Per provider:
 | --- | --- | --- |
 | Self-update off (Runtime) | `DISABLE_AUTOUPDATER=1` | `-c check_for_update_on_startup=false` per start, never written |
 | Renderer and TUI (Runtime) | `tui: "fullscreen"` in the `--settings` file and `CLAUDE_CODE_NO_FLICKER=1`, chats and logins | `-c tui.notifications=false`, chats only |
-| Copy on select (UserAction, Settings › Chats) | `copyOnSelect` written into `.claude.json` before a chat's start where it differs (`claude/config.rs`); off by default, nothing written for "as the account has it" | `-c tui.copy_on_select="never"` (off, the default) or `"always"` (on), none for "as the account has it"; chats only |
+| Light and dark (Runtime) | on Windows, with the account's theme at `auto` or `custom:luna`: `theme: "custom:luna"` in the `--settings` file, and `themes/luna.json` in the account kept as Luna's theme is (`claude/theme.rs`); chats only | nothing: a running Codex keeps its colors |
+| Copy on select (UserAction, Settings → New chats) | `copyOnSelect` written into `.claude.json` before a chat's start where it differs (`claude/config.rs`); off by default, nothing written for "as the account has it" | `-c tui.copy_on_select="never"` (off, the default) or `"always"` (on), none for "as the account has it"; chats only |
 | Approval of a helper (UserAction) | n/a | `-c approval_policy` only as its parent named it (`on-failure` read as `on-request`), or closed `on-request`; none otherwise; a reviewer named goes as `approvalsReviewer` and `-c approvals_reviewer`. What is named also goes typed in `thread/start` or `thread/resume`, and Luna checks the settings the server answers with before `turn/start`, as a resumed thread's own can outrank `-c` |
 | Windows sandbox (Workaround) | n/a | `unelevated` unless the account's `config.toml` names one, whose value goes as it is: so Codex runs commands at all, not a guarantee |
 | Trust | the CLI's prompt, or the dialog's write | the CLI's screen, the dialog's write, or a helper's `-c` for its run |
@@ -267,7 +256,7 @@ a rollback on two threads are run too, which shows only that the outcomes it
 happens on are sound.
 
 **Rollback by hand.** `cli_roll_back(provider, from)` (the new window's
-Settings → Updates → Roll back; `from` is the version the person saw current)
+Settings → Updates → Back to…; `from` is the version the person saw current)
 calls the same `roll_back_by` the canary's rollback does: the same checks,
 the same hashing outside the lock, the same one write and sweep. `from` is
 the version it rolls back from, so a click on a screen a pass has since moved
@@ -289,7 +278,9 @@ afterwards, a second press refuses. `cli_versions` carries `wayBack` (`dir`,
 `version`, `refusal`) for the button, read with the current version from one
 read of the record: its `previous`, with the refusal that costs no hashing
 (below the floor, turned away, not whole, no sha256 kept); a hash that no
-longer matches shows only when the command runs. Codex needs nothing of its
+longer matches shows only when the command runs. Its `bad` names the versions
+turned away that are newer than the current one, with why: the one rolled back
+from is swept, so the window tells of it by that alone. Codex needs nothing of its
 own: the record, the floor and the checks are the same for both CLIs.
 
 A pass sweeps whatever it decides, installing nothing included (the pointer
@@ -335,10 +326,11 @@ those words anywhere else on the screen, a prompt or a folder's name, name
 nothing), or the failure holding, in any case, words either CLI ends a
 session with for want of a sign-in, of usage left, or of the network or the
 API (`OUTSIDE_ANYWHERE`: "please run /login", "not logged in", "invalid api
-key", "401 unauthorized", "sign in again", "you've hit your session limit",
+key", "401 unauthorized", "failed to authenticate. api error: 401",
+"sign in again", "you've hit your session limit",
 "you've hit your usage limit", "quota exceeded", "connection error", "api
-error: 5", "overloaded", "stream disconnected", "exceeded retry limit" and
-the like, as [cli-compatibility](../cli-compatibility.md) lists them). Only
+error: 5", "api error: request rejected (429)", "overloaded",
+"stream disconnected", "exceeded retry limit" and the like, as [cli-compatibility](../cli-compatibility.md) lists them). Only
 the failure, so such words above it (a reconnect got past, a prompt) do not
 hide a crash. Residual: a pane's failure is its last line, so a CLI that
 prints a footer after its error has that error counted (towards a rollback),
@@ -407,8 +399,12 @@ The files, in order:
   layer's folder, the project root or the repository, a run's own `-c` trust
   counted, `codex/trust.rs` `Decisions`), as do the approval, the reviewer
   and the sandbox a chat's dialog shows, a `default_permissions` going over
-  `sandbox_mode` in its layer. For New chat a ticked **Trust this project for
-  this chat** counts as that trust (`for_chat`). A configured effort goes for
+  `sandbox_mode` in its layer. For New chat a ticked **Trust it for this
+  chat** counts as that trust (`for_chat`). For the same page
+  `rules_and_trust` tells whether a command rule beside those layers may let
+  something go unasked (`allow_rules`; `codex/rules.rs` takes every file it
+  cannot read or follow for one that may) and whether Codex has yet to ask
+  about the folder (`trust_open`). A configured effort goes for
   any model, one a spawn names included. No effort there: the
   `default_reasoning_level` the catalog has for that model, else none. For a
   helper, any layer that sets `approval_policy`, `sandbox_mode`,

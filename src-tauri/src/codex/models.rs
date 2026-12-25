@@ -35,6 +35,10 @@ pub struct CodexModel {
     pub efforts: Vec<String>,
     /// What Codex says each level is for, by level.
     pub effort_hints: BTreeMap<String, String>,
+    /// The model Codex names as this one's successor: as a session on this one
+    /// starts it may ask to go to that one instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<String>,
 }
 
 /// The catalog JSON as both the cache file and `debug models` write it.
@@ -58,6 +62,7 @@ fn parse(text: &str) -> Vec<CodexModel> {
                         a.iter().filter_map(|l| Some((l["effort"].as_str()?.to_owned(), l["description"].as_str()?.to_owned()))).collect()
                     })
                     .unwrap_or_default(),
+                upgrade: m["upgrade"]["model"].as_str().filter(|to| *to != slug).map(str::to_owned),
                 slug,
             };
             Some((m["priority"].as_i64().unwrap_or(i64::MAX), model))
@@ -374,5 +379,15 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].slug, "gpt-6-sol");
         assert_eq!(m[0].efforts, vec!["minimal", "max"]);
+        assert_eq!(m[0].upgrade, None);
+    }
+
+    /// A model Codex means to retire names the one it would move to.
+    #[test]
+    fn a_models_successor_is_the_catalogs() {
+        let m = parse(
+            r#"{"models":[{"slug":"gpt-5.5","upgrade":{"model":"gpt-6-sol","migration_markdown":"Move"}},{"slug":"gpt-6-sol","upgrade":null}]}"#,
+        );
+        assert_eq!(m.iter().map(|m| m.upgrade.as_deref()).collect::<Vec<_>>(), [Some("gpt-6-sol"), None]);
     }
 }

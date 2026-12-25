@@ -7,7 +7,7 @@ use crate::models::Models;
 use crate::panels::ask;
 use crate::scale::u;
 use crate::selector::Selector;
-use gpui::{App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
+use gpui::{App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
 use gpui_component::input::InputState;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -220,12 +220,32 @@ impl Browser {
         .detach();
     }
 
+    /// Enter in one of the fields: the folder named is made, or the path
+    /// typed gone to. False where the keyboard is in neither.
+    pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let on = |field: &Entity<InputState>, cx: &App| field.focus_handle(cx).contains_focused(window, cx);
+        if self.new_name.as_ref().is_some_and(|name| on(name, cx)) {
+            self.create(cx);
+        } else if on(&self.field, cx) {
+            self.browse(self.field.read(cx).value().to_string(), None, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
         let this = cx.weak_entity();
         Rc::new(move |window, cx| {
             let _ = this.update(cx, |v, cx| f(v, window, cx));
         })
     }
+}
+
+/// A button of the browser's, a stop of the keyboard's while it takes a click.
+fn button(id: &str, p: &crate::theme::Palette, label: &'static str, enabled: bool, click: OnClick) -> gpui::Stateful<gpui::Div> {
+    let button = ui::button(id, p, label, enabled, click);
+    if enabled { button.tab_index(0) } else { button }
 }
 
 impl Render for Browser {
@@ -242,8 +262,8 @@ impl Render for Browser {
                     .gap(u(4.))
                     .items_center()
                     .child(ui::field(&p, name, true).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
-                    .child(ui::button("guest-folder-create", &p, "Create folder", idle, self.act(cx, |v, _, cx| v.create(cx))))
-                    .child(ui::button(
+                    .child(button("guest-folder-create", &p, "Create folder", idle, self.act(cx, |v, _, cx| v.create(cx))))
+                    .child(button(
                         "guest-folder-cancel",
                         &p,
                         "Back to browsing",
@@ -256,7 +276,7 @@ impl Render for Browser {
                     )),
             );
         } else if self.project_page().is_some() {
-            box_ = box_.child(div().flex().justify_end().child(ui::button(
+            box_ = box_.child(div().flex().justify_end().child(button(
                 "guest-folder-new",
                 &p,
                 "New folder",
@@ -270,7 +290,7 @@ impl Render for Browser {
                 .gap(u(4.))
                 .items_center()
                 .child(ui::field(&p, &self.field, true).flex_1().min_w_0())
-                .child(ui::button(
+                .child(button(
                     "guest-folder-go",
                     &p,
                     "Go",
@@ -279,7 +299,7 @@ impl Render for Browser {
                         v.browse(v.field.read(cx).value().to_string(), None, cx);
                     }),
                 ))
-                .child(ui::button(
+                .child(button(
                     "guest-folder-use",
                     &p,
                     "Use path",
@@ -311,8 +331,8 @@ impl Render for Browser {
                         .id(gpui::SharedString::from(format!("guest-dir-{name}")))
                         .tip(tips, &p, vec![tip])
                         .child(div().flex_1().min_w_0().truncate().child(paths.full_display(name).into_owned()))
-                        .child(ui::button("guest-dir-browse", &p, "Open", idle, browse))
-                        .child(ui::button("guest-dir-select", &p, "Use", idle, use_path)),
+                        .child(button("guest-dir-browse", &p, "Open", idle, browse))
+                        .child(button("guest-dir-select", &p, "Use", idle, use_path)),
                 );
             }
             box_ = box_
@@ -326,7 +346,7 @@ impl Render for Browser {
                             &p,
                             vec![paths.full_display(&current).into_owned().into()],
                         ))
-                        .child(ui::button(
+                        .child(button(
                             "guest-folder-current",
                             &p,
                             "Use this folder",
@@ -337,12 +357,12 @@ impl Render for Browser {
                             page.parent
                                 .as_ref()
                                 .filter(|parent| self.allow_create || in_projects(parent))
-                                .map(|parent| ui::button("guest-folder-up", &p, "Up", idle, alt(parent.clone(), None))),
+                                .map(|parent| button("guest-folder-up", &p, "Up", idle, alt(parent.clone(), None))),
                         )
                         .children(
                             page.next
                                 .as_ref()
-                                .map(|next| ui::button("guest-folder-next", &p, "More", idle, alt(page.path.clone(), Some(next.clone())))),
+                                .map(|next| button("guest-folder-next", &p, "More", idle, alt(page.path.clone(), Some(next.clone())))),
                         ),
                 )
                 .child(ui::scroll("guest-folders-list", &p, rows));

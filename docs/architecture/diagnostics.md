@@ -28,11 +28,17 @@ uses a nonzero ID in the existing one-way request. The core includes that
 ID and bounded timing alongside subsequent output. The pane finishes the
 sample when a frame paints the parsed output, before presentation. The
 `window_queue_ms` stage is the time between input and dispatch to the host
-for This PC and guests. The PTY output is a byte stream. One silent key
-followed by unrelated output may read as a slow CLI. If a call starts and
+for This PC and guests. On Windows it starts when the key went down for a key
+the pane sends itself (Enter, the arrows, a chord). Text comes as a character
+message, stamped as Windows makes it of its key press, so what the press waited
+for a hung window is not in it; elsewhere no such wait is. The PTY output is a
+byte stream. One silent key followed by unrelated output may read as a slow CLI.
+If a call starts and
 returns within two milliseconds, a read racing its return can use its read
 timestamp for the newest-key timing only. Focus loss and hiding cancel the
-sample. Samples expire at 60 seconds. A blocked write that returns has its
+sample, and so does a frame of the pane while it has not the keyboard or its
+window is not the active one (`keys::frame`): with a dialog over the pane nobody
+waits for that paint, and the next one would time the dialog. Samples expire at 60 seconds. A blocked write that returns has its
 own duration record.
 
 While typing continues without a paint, the window also keeps the first
@@ -44,11 +50,51 @@ If the first tag is missing, a later tag from the same run can close it
 and reports `unconfirmed` if there was an onset. Untagged redraws leave
 the run open. The onset identifies whether the run is waiting for output
 or paint. If a run with an onset is overtaken, detached, or expires,
-its end line names the stage as `abandoned`. Start and end records have
-rate limits independent of `key-to-paint`. A completed run names
+its end line names the stage as `abandoned`, and what the window knows of it:
+
+- `ended_by`: `new-typing` (more than five seconds after the last key),
+  `other-pane`, `left-pane` (the person moved the keyboard out of it or put it
+  out of sight), `pane-restarted` (its session was started or attached again on a
+  new link to the core), `pane-gone`, `window-left`, `send-failed`, `expired`,
+  `window-closed`, or `unconfirmed`. Leaving the window can take the focus
+  from the pane first, and then reads `left-pane`.
+- `waited_for`: `awaiting-output` or `awaiting-paint`.
+- `last_key_ms`: the time since the last key. The value counts from the
+  first one, so it holds the time after the person stopped typing as well.
+- `window_queue_ms`: the first key's, as in a completed run.
+
+Start and end records have rate limits independent of `key-to-paint`.
+A completed run names
 `waiting-for-cli-output` when the longest stage is the time between the
 PTY write and the next output read. The `pty_to_output_ms` field measures
-that gap for both CLIs, including any PTY scheduling delay.
+that gap for both CLIs, including any PTY scheduling delay. Where the core's own
+reader was away for more than half of the gap, the stage is `reader-away` instead. In a gap of
+100 ms or more, `reader_busy_ms` gives the part in which the core's reader
+of that PTY was not back at it: waiting for a lock on the session's modes,
+screen or scrollback, or still handling the output before. Near zero, the
+reader was ready and nothing came from the CLI or the PTY. Without the field
+the gap was shorter, or the environment's core does not send it. A lock wait
+after the answer was read is in the stage from output to window.
+
+The core records a run of three or more keys itself, as `key-unanswered`,
+once nothing has come from the PTY for three seconds after the last one.
+It has `core_to_pty_ms` of the first key, so the key is known to have reached
+the PTY, and `reader_busy_ms` so far: as long as the wait where the reader is
+stuck. The stage is `waiting-for-cli-output`, or `reader-away` where the
+reader was away for more than half of the wait since the write or has had the
+answer in hand for 100 ms. A key whose own write the PTY has not
+taken in three seconds is recorded whatever the run, with the stage
+`core-to-pty`. Keys queued behind another write that is stuck, such as a terminal's
+reply or a focus report, get no record of the core's. A wait first seen after more than
+60 seconds is not recorded: the PC slept meanwhile. Each run is recorded once. The core looks
+on its activity tick, so up to five seconds late, and no key waits for it. An environment's core writes to its own log. These records
+cannot tell a CLI that hangs from one with nothing to say to a key, such as
+Backspace held in an empty prompt.
+
+None of this is on a key's way to the PTY. The reader marks in one atomic
+where it is, before and after each read, and reads the clock for it only
+while a key waits. An echo faster than 100 ms goes to the window without the
+field.
 
 For This PC, both processes use the same host monotonic clock. For a guest,
 the core reports durations measured inside the guest, including output
@@ -75,7 +121,7 @@ are recorded by operation. Failed and canceled transfers give a fixed
 reason. An environment status read of 12 seconds or more records one
 `background-command` diagnostic per environment until a faster read
 completes or polling stops for two minutes. Overlapping readers share
-the same check. Stop, Remove, Update, Open in Terminal, Paste from, and
+the same check. Stop, Remove, Update, Open in Terminal, Copy from another account, and
 Library review and exchange retain their own background timings. These
 records omit paths, filenames, and settings keys.
 

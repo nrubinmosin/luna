@@ -4,7 +4,7 @@
 //! in what the chat was told (`reconcile_held`).
 
 use crate::agents::ask::{ask_of, live};
-use crate::agents::delivery::{put_in, spill_sent, still_starting, TypingInto, SEND_TYPING_MS};
+use crate::agents::delivery::{at_start_prompt, put_in, spill_sent, still_starting, Reader, TypingInto, SEND_TYPING_MS};
 use crate::agents::notifier::NOTIFY_EVERY;
 use crate::agents::owed::{owe_asked, seen, Asked};
 use crate::agents::persist::{core_up_ms, returning};
@@ -87,7 +87,11 @@ pub(super) fn hold(caller: &str, id: &str, text: &str, key: Option<&str>, reply:
     }
     crate::log::info(
         "agents",
-        &format!("send from {} to {} held: the user is typing or has a draft, or other text is going in", label(caller), label(id)),
+        &format!(
+            "send from {} to {} held: the user is typing, has a draft or a start-up prompt to answer, or other text is going in",
+            label(caller),
+            label(id)
+        ),
     );
     // "Do not send it again" goes back with the result: it must hold.
     crate::background::save();
@@ -121,8 +125,12 @@ pub(super) fn held_sender() {
 
 /// Types in the sends held for people at their keys (`hold`), each once its
 /// session is clear, in the order they came; tells the caller of a session
-/// that went before its text could.
+/// that went before its text could. None is typed or given up while the
+/// settings were never read, as no session comes back until they are.
 pub(super) fn deliver_held(pty: &crate::pty::PtyManager) {
+    if crate::settings::unread().is_some() {
+        return;
+    }
     // What a core went in the middle of typing, its session back.
     let marked: std::collections::HashSet<String> =
         reg().lock().unwrap_or_else(|e| e.into_inner()).held.iter().filter(|h| h.going_in.is_some()).map(|h| h.id.clone()).collect();
@@ -158,7 +166,7 @@ pub(super) fn deliver_held(pty: &crate::pty::PtyManager) {
             let who = label(&id);
             let saved = !is_dev(&caller);
             let line = saved.then(|| {
-                let file = crate::agents::said::note_file(&id, &text);
+                let file = crate::agents::said::note_file(Reader(&caller), &id, &text);
                 let where_or_text = file.map_or_else(|| format!("Undelivered text: {text}"), |path| format!("File {}", path.display()));
                 format!("{who} exited before your held send went in. {where_or_text}")
             });
@@ -179,6 +187,7 @@ pub(super) fn deliver_held(pty: &crate::pty::PtyManager) {
         let blocked = ask_of(&id).is_some_and(|a| a.blocking)
             || !crate::starts::open(&id)
             || still_starting(pty, &id)
+            || at_start_prompt(pty, &id)
             || pty.typed_ago_ms(&id).is_some_and(|ms| ms < SEND_TYPING_MS);
         let before = crate::activity::turn_state(&id);
         let baseline = before.map(|t| t.turns_ended).unwrap_or(0);

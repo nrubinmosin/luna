@@ -19,6 +19,45 @@ On This PC both chats and leads get two additional tools.
 accept or reject an edit. After two minutes the request expires and
 the edit stays pending. Guest sessions have neither tool, even with `scope` set to `all`.
 
+Your chats on This PC get two more. `luna_settings_get`: ask a chat which accounts
+a skill goes to, how many helpers you allow or which CLI version runs, and it
+looks it up. `luna_setting_set`: ask it to change some of that, up to 20
+settings in one go, all or none. It can
+
+- keep the PC awake while sessions work, or not;
+- set copy on select and when helpers shorten a long conversation;
+- allow more or fewer helpers in a chat, choose whether helpers and leads may
+  use an account, and choose the accounts and kinds of session that get a skill.
+
+Three lists hold paths of your projects: the folders you set as trusted for
+Codex, those a Claude Code account's config marks as trusted, and those with
+rules of their own in the Library. A chat gets one only by asking for it by
+name, for Claude Code one account at a time and none that helpers and leads may
+not use. A long list comes in part, with how many were left out. It can change
+none of the three.
+
+What takes away happens at once. **What gives anybody more asks you first**,
+whatever mode the chat runs in: more helpers, an account opened, a skill for one
+more account. Luna opens **Change Luna's settings?** with every change of the
+call in a list, those that give more on top: the value now and the one it would
+be, who gets it and who no longer does, and where it holds. **Allow all changes**
+opens once you have scrolled to the end; there is no choice within the list.
+**Deny**, closing the dialog, or no answer within two minutes changes nothing.
+So does a value that moves while you read. The dialog also works
+[by the keyboard](#unrestricted-helpers). If another list comes up right after,
+the dialog says so, and its **Allow all changes** opens a few seconds later.
+Should changes you allowed not be made after all, a notice above the board tells
+you. If a setting has changed since the
+chat read it, the chat is told the new value and nothing is changed.
+
+An open page shows a chat's change at once, and `luna.log` has a line for each,
+with the chat, the value before and after, and whether you allowed it.
+Everything else you change in Luna's window yourself.
+
+Leads and environments have neither tool, and **Let chats read and change
+Luna's settings** in [Settings → Helpers](settings.md#helpers) turns both off,
+at once for a chat that is already open.
+
 The model can start a helper session (another model, another account, Codex
 instead of Claude) with an opening prompt, wait for its reply, send follow-ups,
 answer what it asks, and delete it when done. Luna does not create or remove
@@ -57,9 +96,9 @@ can type into it and answer its model's questions with `scope: "all"`
   `DONE`, `BLOCKED`, `QUESTION`, `FAILED` or `PLAN`. Once they are all done and
   it has said nothing, Luna wakes the lead itself, once, and its parent hears
   what came of that, or that it seems stuck.
-- **Delegates' auto-compaction** in Settings → Agents → Helpers starts on
-  **CLI default**, which leaves compaction to each CLI.
-  Custom sets the limit at each delegate CLI start, including resumes.
+- **Shorten long conversations** in Settings → Helpers starts on
+  **CLI decides**, which leaves compaction to each CLI.
+  **At a size** sets the limit at each delegate CLI start, including resumes.
   Codex starts a process for each turn. Claude Code can take follow-up turns
   in the same process, so a change in Luna takes effect at its next CLI
   start. Claude Code compacts roughly 33,000 tokens below the selected
@@ -182,7 +221,7 @@ can type into it and answer its model's questions with `scope: "all"`
   view says the same above its conversation.
 - Each of your chats has a number of places for the sessions at work under
   it, its helpers' helpers included: 32 unless you change it in Settings →
-  Agents → Helpers (1 to 64). Only a helper at work takes a place: a
+  Helpers (1 to 64). Only a helper at work takes a place: a
   turn running or waiting on a question, and a spawn under way. A helper
   between turns takes none, even with a background command it left running,
   so a chat may keep more helpers than it has places. `luna_session_get` with
@@ -327,7 +366,9 @@ can type into it and answer its model's questions with `scope: "all"`
   draft wears a **draft** tag with the count of messages held, and a balloon says
   how many wait. If Luna cannot see the Codex prompt, **2 · no prompt**
   means two messages are waiting. Close the overlay or press Esc to return
-  to the prompt. Luna checks again automatically.
+  to the prompt. Luna checks again automatically. While a chat's CLI starts by
+  asking you something (folder trust, a review of hooks), messages for it wait
+  until you have answered.
 - `luna_session_send` to a background Claude Code helper mid-turn joins that turn at its
   next tool boundary (a long tool or subagent delays it: the result's
   `behindTool` names the tool the turn is in, since when it has run, and that
@@ -419,9 +460,36 @@ far your yes goes:
 
 The button becomes available after half a second, and only when you have
 scrolled to the end of a long request. The dialog counts the time down, and
-closing it, or no answer, denies the request. A request too long to show whole
-is denied without asking you, and so is a Codex file change that asks for a
-whole folder with it.
+closing it, or no answer, denies the request.
+
+#### By the keyboard
+
+The arrows, Page Up, Page Down, Home and End scroll the request. Tab and
+Shift+Tab go round the buttons, with a ring on the one the keyboard is on, and
+Enter or Space presses it. Tab goes to **Deny** first, and the button to allow
+is passed over until it is available.
+
+So that nothing you type for a chat answers a request that comes up meanwhile,
+these keys work only once you have pressed no key for half a second. A key the
+dialog has no use for, such as a letter, stops them again for as long, and so
+does coming back to Luna's window. To allow, wait half a second after your last
+key, Tab and the scroll keys included, and then press Enter or Space. A key you
+were already holding down does nothing. Esc denies at any time before you allow.
+
+Once you have allowed, the dialog stays until Luna has the answer, a moment as a
+rule, so that you see an error. If no answer comes within ten seconds it says so,
+and you can close it.
+
+The other questions whose yes gives something work the same way: the list of
+settings changes above, a
+[held Docker request](settings.md#docker-commands-in-an-environment), whose
+button to remember is one to allow too, and the approval of a
+[shared hook](library.md#shared-hooks), where Tab goes to **Back** first.
+
+#### When a request waits or is denied
+
+A request too long to show whole is denied without asking you, and so is a Codex
+file change that asks for a whole folder with it.
 
 The dialog comes up over the helpers popover, which is back after your answer.
 If you are in the middle of something else, such as a new chat, a yellow line
@@ -507,8 +575,11 @@ yours unless the parent runs unrestricted
   all; `reply: "all"` returns everything, `"none"` nothing. `luna_report_get` gives the report
   alone and, with `ack: true`, collects the answer so no notice follows. The report is the
   message the CLI marked as its turn's final answer, or, without that mark, the longest of the
-  turn, which a read then marks (`reportGuessed`). Past 60,000 characters a read is cut:
-  `rest` says how many messages it left out, and its cursor goes on from there.
+  turn, which a read then marks (`reportGuessed`).
+- No answer of a tool is longer than 30,000 bytes, which both CLIs take whole. What has no room
+  is never dropped unsaid: `luna_message_list` says how many messages are left (`rest`) and where
+  to go on (`cursor`, or `restSince` after `last`), and anything else names a file with all of it.
+  A wait on several sessions keeps a row for each, whatever is long in it a file away.
 - `luna_session_wait` takes several sessions (`ids`, `mode: "any"` or `"all"`) and says
   which finished; the terminal comes only with `screen: true`. `luna_session_list` gives
   compact rows a page at a time with filters. `luna_session_get` accepts `include` for details. Accounts
@@ -614,8 +685,9 @@ that does not read as a model id (up to 256 letters, digits and `-._:/@+`) is gi
   even if its caller is slow to reopen after a restart. Get diagnostics show
   `deletesInMin`. It waits for jobs it left, however idle,
   and helpers of its own.
-- A helper stopped with `luna_session_stop` is never auto-deleted; one you opened as a
-  chat is yours and stays.
+- A helper stopped mid-turn with `luna_session_stop` stays 72 hours instead, to go on
+  from where it was; restarting Luna does not start that over. Its next turn makes it
+  30 minutes again. One you opened as a chat is yours and stays.
 - `luna_session_delete` removes the helper and nothing of a worktree: a
   `dropWorktree` argument is refused, saying Luna removes none, and a worktree the
   agent made for the helper is the agent's to remove.

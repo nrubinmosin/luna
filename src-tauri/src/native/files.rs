@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-const DISPLAY_MAX: u64 = 2 << 20;
+const DISPLAY_MAX: u64 = luna_window::FILE_MAX;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,7 +26,8 @@ pub(super) fn read_text_file(args: Value) -> Result<Value, String> {
     read_watched(&file_path(args)?).map(|read| read.contents)
 }
 
-pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
+/// What the viewer shows of a file, and the folder and name it was read by.
+fn read_held(raw: &str) -> Result<(Value, Dir, String), String> {
     let path = checked_path(raw, true)?;
     let name = path.file_name().and_then(|p| p.to_str()).ok_or("not a regular file")?.to_owned();
     let (dir, bytes, modified, encoding) = without_drive_dialogs(|| {
@@ -64,6 +65,26 @@ pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
         "encoding": encoding,
         "encodingNote": encoding_note,
     });
+    Ok((contents, dir, name))
+}
+
+/// `read_watched` without the check, for the core of an environment: the
+/// window that asks holds nothing open there between its questions.
+pub(crate) fn read_contents(raw: &str) -> Result<Value, String> {
+    read_held(raw).map(|(contents, _, _)| contents)
+}
+
+/// When a file the viewer may read was modified, None when it may not or the
+/// file is gone.
+pub(crate) fn modified(raw: &str) -> Option<String> {
+    let path = checked_path(raw, true).ok()?;
+    let name = path.file_name()?.to_str()?;
+    let (_, file) = without_drive_dialogs(|| hold_file(&path, name)).ok()?;
+    modified_time(&file.metadata().ok()?).ok().map(|time| time.to_string())
+}
+
+pub(super) fn read_watched(raw: &str) -> Result<luna_window::FileRead, String> {
+    let (contents, dir, name) = read_held(raw)?;
     // The viewer owns this check. It can only reopen the admitted leaf inside
     // this parent, and dropping it releases the handle once any check ends.
     let dir = std::sync::Arc::new(dir);

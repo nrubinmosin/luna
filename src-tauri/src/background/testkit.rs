@@ -52,6 +52,13 @@ pub fn queue_for_test(id: &str, text: &str) {
     lock().entries.get_mut(id).unwrap().queue.push(Queued::from(text));
 }
 
+/// The same for one the last core cut off, as if it had gone on since.
+#[cfg(test)]
+pub(crate) fn queued_since_for_test(id: &str, text: &str) {
+    lock().entries.get_mut(id).unwrap().cut_short = false;
+    queue_for_test(id, text);
+}
+
 #[cfg(test)]
 pub fn fail_next_launch_for_test(id: &str, queued: Queued) {
     lock().entries.get_mut(id).unwrap().queue.push(queued);
@@ -214,6 +221,12 @@ pub(crate) fn says_it_runs_for_test(id: &str, standing: crate::agents::Standing,
     let ended = runs_in(e, unrestricted, true, "in a test").is_some();
     e.run = None;
     ended
+}
+
+/// How many turns of its have ended.
+#[cfg(test)]
+pub(crate) fn turns_for_test(id: &str) -> u32 {
+    lock().entries[id].turns_ended
 }
 
 /// Its turn, cut off by a core's going, is about to go on by itself, or not.
@@ -462,6 +475,12 @@ pub(crate) fn in_turn_for_test(id: &str) {
     if let Some(e) = lock().entries.get_mut(id) {
         claim(e);
     }
+}
+
+/// A turn of the helper begins as `spawn_turn` records one, with no process.
+#[cfg(test)]
+pub(crate) fn turn_on_record_for_test(id: &str, started_ms: u64) {
+    on_record(id, started_ms, |e| e.run = Some(Run::claimed(None, started_ms))).unwrap();
 }
 
 #[cfg(test)]

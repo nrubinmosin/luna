@@ -33,11 +33,9 @@ impl Redact {
             .with(path(data.join("hooks").join(&name).join("CLAUDE.md")), "<instructions-file>")
             .with(path(data.join("hooks").join(&name)), "<instructions-dir>")
             .with(path(data.join("session-skills").join(&name)), "<plugin-dir>")
-            .with(path(crate::agents::notes_dir()), "<notes-dir>")
-            // As `claudeMdExcludes` names it, on every OS.
-            .with(path(crate::agents::notes_dir()).replace('\\', "/"), "<notes-dir>")
-            .with(crate::claude::launch::claude_read_deny(&core, cfg!(windows)), "Read(//<core-dir>/**)")
-            .with(crate::claude::launch::read_rule(&path(crate::agents::notes_dir()), cfg!(windows)), "Read(//<notes-dir>/**)")
+            .with(path(crate::agents::notes_of(id)), "<notes-dir>")
+            .with(crate::claude::launch::read_rule(&core, "**", cfg!(windows)), "Read(//<core-dir>/**)")
+            .with(crate::claude::launch::read_rule(&path(crate::agents::notes_of(id)), "**", cfg!(windows)), "Read(//<notes-dir>/**)")
             .with(core, "<core-dir>")
             .with(project(), PROJECT)
     }
@@ -383,7 +381,7 @@ pub(crate) fn codex_tui_settings() -> Vec<String> {
 /// none on a machine with no curl to post them (`codex_hook_curl`).
 pub(crate) fn codex_status_hooks() -> Vec<String> {
     crate::pty::codex_hook_curl()
-        .map(|curl| crate::codex::hooks::status_hook_args(&curl, cfg!(windows), Default::default()))
+        .map(|curl| crate::codex::hooks::start_args(Some(&curl), cfg!(windows), Default::default()))
         .unwrap_or_default()
 }
 
@@ -399,7 +397,7 @@ pub(crate) const CLAUDE_ALLOWED_LUNA_TOOLS: &str = concat!(
     "mcp__luna__luna_message_list,mcp__luna__luna_report_get,mcp__luna__luna_account_list,mcp__luna__luna_account_get,",
     "mcp__luna__luna_run_list,mcp__luna__luna_guide_get,mcp__luna__luna_notification_send,mcp__luna__luna_power_set,",
     "mcp__luna__luna_library_list,mcp__luna__luna_library_get,mcp__luna__luna_library_propose,",
-    "mcp__luna__luna_library_incoming_list,mcp__luna__luna_library_incoming_decide",
+    "mcp__luna__luna_library_incoming_list,mcp__luna__luna_library_incoming_decide,mcp__luna__luna_settings_get,mcp__luna__luna_setting_set",
 );
 
 /// Luna's MCP server as Codex's `-c` overrides.

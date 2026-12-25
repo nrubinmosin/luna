@@ -1,6 +1,7 @@
 //! A parent account per provider whose file the others get an exact copy of:
 //! credentials, logins and Codex's trusted projects never travel.
 
+use super::editor::hook_files::{with_kept, without};
 use super::*;
 
 /// The parent's file as text, checked to parse: a broken file is not spread
@@ -110,7 +111,8 @@ fn headed(item: toml_edit::Item) -> toml_edit::Item {
 
 /// Makes the child's file the parent's. Claude Code's `settings.json` holds no
 /// login or state and is copied as is; Codex's `config.toml` keeps the child's
-/// trusted folders. A file already the same is not written.
+/// trusted folders. The Library's hooks stay out of the copy, and the child's
+/// stay in. A file already the same is not written.
 pub(crate) fn sync_one(provider: Provider, parent: &str, child: &str) -> Result<(), String> {
     sync_one_seeing(provider, parent, child, || ())
 }
@@ -122,12 +124,17 @@ fn sync_one_seeing(provider: Provider, parent: &str, child: &str, read: impl FnO
     let _editing = editing()?;
     let from = parent_text(provider, parent)?;
     read();
+    // The Library's hooks are ticked account by account (docs/adr/0049).
+    let from = without(provider, &from)?;
     let path = config_file(provider, child)?;
     let text = match provider {
         Provider::Claude => from,
         Provider::Codex => codex_copy(&from, &crate::codex::config::read(&path)?)?,
     };
-    if crate::boundary::read_settings_file(&path, crate::boundary::SETTINGS_MAX).ok().flatten().as_deref() == Some(text.as_bytes()) {
+    let before = crate::boundary::read_settings_file(&path, crate::boundary::SETTINGS_MAX).ok().flatten();
+    let had = before.as_deref().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
+    let text = with_kept(provider, text, had)?;
+    if before.as_deref() == Some(text.as_bytes()) {
         return Ok(());
     }
     write_text(&path, &text)
@@ -265,6 +272,8 @@ fn sync_guest_watching(
             let child = snapshot.reopen(account, &identify)?;
             snapshot.check_entries()?;
             let from = checked_parent(provider, name, || read(source, name)?.ok_or_else(|| format!("{name} does not exist")))?;
+            // As `sync_one_seeing` has it.
+            let from = without(provider, &from)?;
             let before = read(&child, name)?;
             let text = match provider {
                 Provider::Claude => from,
@@ -274,6 +283,7 @@ fn sync_guest_watching(
                     codex_copy(&from, &doc)?
                 }
             };
+            let text = with_kept(provider, text, before.as_deref().unwrap_or_default())?;
             if before.as_deref() == Some(&text) {
                 return Ok(());
             }
@@ -929,6 +939,90 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&parent);
         let _ = std::fs::remove_dir_all(&child);
+    }
+
+    /// What Copy now says goes and stays (the window's account_copy.rs), held
+    /// to what a copy does: on This PC, and in an environment by its own way.
+    #[test]
+    fn a_copy_does_what_its_question_says() {
+        use luna_window::account_copy::{goes, stays, Own};
+        use luna_window::panels::Provider as Cli;
+        let library = |c: char| format!("bash /data/library-hooks/{}/guard.sh", c.to_string().repeat(64));
+        let claude = |who: &str, library: &str| {
+            json!({
+                "permissions": { "allow": [format!("Bash({who}-rule)")] },
+                "hooks": { "Stop": [
+                    { "hooks": [{ "type": "command", "command": format!("{who}-hook") }] },
+                    { "hooks": [{ "type": "command", "command": library }] },
+                ] },
+            })
+            .to_string()
+        };
+        let codex = |who: &str, library: &str| {
+            let hook = |command: &str| format!("[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"{command}\"\n\n");
+            format!(
+                "[projects.'/{who}-folder']\ntrust_level = \"trusted\"\n\n{}{}[hooks.state.\"k:stop:0:0\"]\ntrusted_hash = \"sha256:{who}-approval\"\n",
+                hook(&format!("{who}-hook")),
+                hook(library),
+            )
+        };
+        // The file each stands in, and what the account and the source have
+        // there.
+        let of = |file: &'static str, what: &str| (file, format!("child-{what}"), format!("parent-{what}"));
+        let (mine, theirs) = (library('a'), library('b'));
+        let claude_has = [
+            (Own::SignIn, of(".credentials.json", "secret")),
+            (Own::Hooks, of("settings.json", "hook")),
+            (Own::PermissionRules, of("settings.json", "rule")),
+            (Own::LibraryHooks, ("settings.json", mine.clone(), theirs.clone())),
+        ];
+        let codex_has = [
+            (Own::SignIn, of("auth.json", "secret")),
+            (Own::Hooks, of("config.toml", "hook")),
+            (Own::TrustedProjects, of("config.toml", "folder")),
+            (Own::HookApprovals, of("config.toml", "approval")),
+            (Own::HooksFile, of("hooks.json", "file-hook")),
+            (Own::LibraryHooks, ("config.toml", mine.clone(), theirs.clone())),
+        ];
+        for (provider, cli, has) in [(Provider::Claude, Cli::Claude, &claude_has[..]), (Provider::Codex, Cli::Codex, &codex_has[..])] {
+            let said: Vec<_> = stays(cli).iter().chain(goes(cli)).collect();
+            assert_eq!(said.len(), has.len(), "each thing said is one looked at here");
+            for guest in [false, true] {
+                if guest && !cfg!(target_os = "linux") {
+                    continue;
+                }
+                let volume = dir("copy-as-said");
+                let tree = volume.join(".luna/accounts").join(provider.accounts_dir());
+                for (who, library) in [("parent", &theirs), ("child", &mine)] {
+                    let at = tree.join(who);
+                    std::fs::create_dir_all(&at).unwrap();
+                    let (file, text) = match provider {
+                        Provider::Claude => ("settings.json", claude(who, library)),
+                        Provider::Codex => ("config.toml", codex(who, library)),
+                    };
+                    std::fs::write(at.join(file), text).unwrap();
+                    std::fs::write(at.join(has[0].1 .0), format!("{who}-secret")).unwrap();
+                    if provider == Provider::Codex {
+                        let hook =
+                            json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": format!("{who}-file-hook") }] }] } });
+                        std::fs::write(at.join("hooks.json"), hook.to_string()).unwrap();
+                    }
+                }
+                if guest {
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(sync_guest(&volume, provider, "parent").unwrap().synced, ["child"]);
+                } else {
+                    sync_one(provider, tree.join("parent").to_str().unwrap(), tree.join("child").to_str().unwrap()).unwrap();
+                }
+                for (own, (file, child, parent)) in has {
+                    let text = std::fs::read_to_string(tree.join("child").join(file)).unwrap();
+                    let kept = stays(cli).contains(own);
+                    assert_ne!(kept, goes(cli).contains(own), "{own:?} does one of the two");
+                    assert_eq!((text.contains(child), text.contains(parent)), (kept, !kept), "{own:?}, guest {guest}:\n{text}");
+                }
+                std::fs::remove_dir_all(volume).unwrap();
+            }
+        }
     }
 
     #[test]

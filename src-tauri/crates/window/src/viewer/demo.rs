@@ -56,7 +56,11 @@ pub(crate) fn scenes() -> Vec<(&'static str, WindowAct)> {
         }),
         ("viewer-changed", |w, window, cx| {
             w.demo_file(path("README.md"), None, window, cx);
-            w.demo_viewer_changed(cx);
+            w.demo_viewer_changed(false, cx);
+        }),
+        ("viewer-link-lost", |w, window, cx| {
+            w.demo_file(path("README.md"), None, window, cx);
+            w.demo_viewer_changed(true, cx);
         }),
         ("viewer-source", |w, window, cx| w.demo_file(path("src-tauri/src/library/reach.rs"), Some(42), window, cx)),
         ("viewer-binary", |w, window, cx| w.demo_file(path("docs/brand/logo.png"), None, window, cx)),
@@ -73,7 +77,8 @@ pub(crate) fn answer(host: &FakeHost, scene: &str) {
         | "viewer-markdown-source"
         | "viewer-narrow-board"
         | "viewer-stress-board"
-        | "viewer-changed" => {
+        | "viewer-changed"
+        | "viewer-link-lost" => {
             host.answer(cmd::READ_TEXT_FILE, text_file(MARKDOWN));
         }
         "viewer-source" => {

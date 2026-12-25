@@ -19,7 +19,7 @@
 mod guest;
 pub(crate) mod transport;
 mod v1;
-pub(crate) use guest::{Attachment, GuestLink};
+pub(crate) use guest::{Attachment, GuestLink, INVALID_REPLY};
 
 use crate::backlog::Backlog;
 use crate::corecmd;
@@ -361,10 +361,12 @@ fn set(mut state: LinkState) -> u64 {
 
 /// From setup, off the main thread: starting a core takes a moment.
 pub fn start() {
-    std::thread::spawn(connect);
+    std::thread::spawn(|| connect(None));
 }
 
-fn connect() {
+/// `refused`: why the core did not stop for the restart this is part of,
+/// said with the core that is still there.
+fn connect(refused: Option<String>) {
     let attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     set(LinkState { state: "starting", ..Default::default() });
@@ -454,7 +456,7 @@ fn connect() {
                     core.build, core.fingerprint, core.sessions
                 ),
             );
-            set(LinkState { state: "mismatch", core: Some(core), error: None, ..Default::default() });
+            set(LinkState { state: "mismatch", core: Some(core), error: refused, ..Default::default() });
         }
         Ok(Attached::Elevated { core, why }) => {
             crate::log::error("core", &why);
@@ -923,13 +925,13 @@ pub(crate) fn hello(found: &Discovery, role: &str) -> io::Result<(Stream, Welcom
 /// The core's endpoint, or a protocol-1 core's socket (v1.rs). Says whether
 /// it went: one held for an update refuses (coreproc.rs `requests`).
 fn stop<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> bool {
-    stop_as(stream, pid, Value::Null)
+    stop_as(stream, pid, Value::Null).is_ok()
 }
 
 /// Only an explicit user stop may proceed without guest observations.
 /// Automatic replacement, including an older window's plain stop,
 /// must still ask the native core to confirm its guests are idle.
-fn quit<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> bool {
+fn quit<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> Result<(), String> {
     stop_as(stream, pid, serde_json::json!({"quit":true}))
 }
 
@@ -938,22 +940,20 @@ fn quit<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> boo
 /// refuses with a pane or a helper's turn in it (coreproc.rs `left_only_now`).
 /// Says whether it went; one that refused is left running, untouched.
 fn stop_if_left_only<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32) -> bool {
-    stop_as(stream, pid, serde_json::json!({ "ifLeftOnly": true }))
+    stop_as(stream, pid, serde_json::json!({ "ifLeftOnly": true })).is_ok()
 }
 
 /// Asks the core to stop with `args` and, unless it refuses, waits for it to
-/// be gone, as `stop` does. Says whether it went.
+/// be gone, as `stop` does. An error is why it did not go.
 ///
 /// A core whose answer says Claude Code is removing a worktree in it
 /// (`removing`, coreproc.rs `requests`) waits for that before it leaves, up
 /// to `pty::REMOVAL_WAIT` (coreproc.rs `see_removals_out`), and is waited
 /// for as long: killed at `STOP_WAIT`, it would take the removal with it, half
 /// done. It says so as it answers, and again as it begins to wait.
-fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32, args: Value) -> bool {
+fn stop_as<S: Read + Write + crate::endpoint::Timeouts>(stream: S, pid: u32, args: Value) -> Result<(), String> {
     let mut stream = stream;
-    if ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args }).is_err() {
-        return false;
-    }
+    ipc::send(&mut stream, ipc::REQ, &Req { id: 2, cmd: "shutdown".into(), args }).map_err(|_| UNANSWERED)?;
     wait_for_stop(stream, pid, STOP_WAIT)
 }
 
@@ -1020,9 +1020,9 @@ fn quit_with_guests<S: Read + Write + crate::endpoint::Timeouts>(
             let written = crate::native::flush_for_quit();
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let _ = ipc::send(&mut stream, ipc::QUIT_FLUSHED, &written);
-            Ok(wait_for_stop(stream, pid, STOP_WAIT + Duration::from_secs(24)))
+            Ok(wait_for_stop(stream, pid, STOP_WAIT + Duration::from_secs(24)).is_ok())
         }
-        Ok(Err(why)) => Err((quit(stream, pid), why)),
+        Ok(Err(why)) => Err((quit(stream, pid).is_ok(), why)),
         Err(e) => {
             // A timed-out read can have consumed part of a frame, or
             // the next answer could be the late flush. Use a fresh ctl.
@@ -1032,7 +1032,9 @@ fn quit_with_guests<S: Read + Write + crate::endpoint::Timeouts>(
     }
 }
 
-fn wait_for_stop<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, within: Duration) -> bool {
+const UNANSWERED: &str = "It did not answer.";
+
+fn wait_for_stop<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid: u32, within: Duration) -> Result<(), String> {
     let mut deadline = std::time::Instant::now() + within;
     let gone = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1044,7 +1046,7 @@ fn wait_for_stop<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid
                 let Some(res) = serde_json::from_slice::<Res>(&payload).ok().filter(|res| res.id == 2) else { continue };
                 if let Some(why) = res.err {
                     crate::log::info("core", &format!("the core (pid {pid}) would not stop: {why}"));
-                    return false;
+                    return Err(why);
                 }
                 if let Some(lines) = res.ok.as_ref().and_then(|v| v.get("targets")).and_then(Value::as_array) {
                     let mut missing = Vec::new();
@@ -1075,7 +1077,7 @@ fn wait_for_stop<S: Read + Write + crate::endpoint::Timeouts>(mut stream: S, pid
         crate::log::warn("core", &format!("the core (pid {pid}) did not stop in time; killing it"));
         crate::pty::kill_tree(Some(pid));
     }
-    true
+    Ok(())
 }
 
 /// Asks the core a command and waits for the answer.
@@ -1304,6 +1306,9 @@ fn forget(conn: &Conn, id: u64) {
     }
 }
 
+/// What a request given up on says, before for how long it waited.
+pub(crate) const NO_ANSWER: &str = "no answer from the core within";
+
 /// The answer to a request `submit` queued on `conn` (`ask`'s second half).
 fn answer_to(conn: &Conn, (id, name, rx): Asked, within: Option<Duration>) -> Result<Value, String> {
     let Some(within) = within else { return rx.recv().unwrap_or_else(|_| Err("the core stopped".into())) };
@@ -1314,7 +1319,7 @@ fn answer_to(conn: &Conn, (id, name, rx): Asked, within: Option<Duration>) -> Re
             // An answer that came as the entry went is still the answer.
             rx.try_recv().unwrap_or_else(|_| {
                 crate::diagnostics::record("command-timeout", name, within.as_millis() as u64);
-                Err(format!("no answer from the core within {} ms", within.as_millis()))
+                Err(format!("{NO_ANSWER} {} ms", within.as_millis()))
             })
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the core stopped".into()),
@@ -1405,6 +1410,7 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
     let dir = ipc::core_dir().join(ipc::copy_key());
     let copy = dir.join(format!("{stem}-core.exe"));
     if !copy.exists() {
+        ipc::prepare_core_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let tmp = copy.with_extension("exe.tmp");
         std::fs::copy(&exe, &tmp).map_err(|e| format!("copy to {}: {e}", tmp.display()))?;
@@ -1415,19 +1421,19 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
 
 /// Has the core stop: its sessions are asked to quit first, then it leaves.
 /// Returns once it is gone, or once it has refused (one held for an update,
-/// coreproc.rs `requests`), saying whether no core runs now: the window
-/// goes on either way, `--stop-core` says so in its exit code.
-pub fn shut_down() -> bool {
+/// coreproc.rs `requests`), with its reason: the window goes on either way
+/// and says it (`connect`), `--stop-core` says so in its exit code.
+pub fn shut_down() -> Result<(), String> {
     stop_native(None)
 }
 
 /// Only the window's explicit Quit ends guest work. A core restart,
 /// automatic replacement and --stop-core retain the local stop protocol.
 pub(crate) fn quit_all(guests: Vec<crate::environments::EnvironmentId>) -> bool {
-    stop_native(Some(guests))
+    stop_native(Some(guests)).is_ok()
 }
 
-fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> bool {
+fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> Result<(), String> {
     // The connection in use is about to end on purpose: not news for the log
     // or the page, and not one for a way back (`rejoin`) to make current again.
     {
@@ -1445,28 +1451,33 @@ fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> bool {
         if all.is_some() && !crate::native::quit_names().is_empty() {
             quit_notice(unconfirmed(&crate::native::quit_names(), true, "No coordinator was running."));
         }
-        return true;
+        return Ok(());
     };
     let local = || match greet(&found, "ctl") {
         Ok((Line::Current(stream), _)) => quit(stream, found.pid()),
-        Ok((Line::V1(link), _)) => link.stop(found.pid()),
-        Err(_) => !found.running(),
+        Ok((Line::V1(link), _)) => link.stop(found.pid()).then_some(()).ok_or_else(|| UNANSWERED.into()),
+        Err(_) if !found.running() => Ok(()),
+        Err(_) => Err(UNANSWERED.into()),
     };
     let Some(ids) = all else { return local() };
     let result = match greet(&found, ipc::QUIT_ROLE) {
         Ok((Line::Current(stream), core))
             if core.guest.is_none() && core.fingerprint == env!("LUNA_CORE_FP") && core.version == env!("CARGO_PKG_VERSION") =>
         {
-            quit_with_guests(stream, found.pid(), json!(ids), Duration::from_secs(16), local)
+            quit_with_guests(stream, found.pid(), json!(ids), Duration::from_secs(16), || local().is_ok())
         }
-        _ => Err((local(), "No matching coordinator.".into())),
+        _ => Err((local().is_ok(), "No matching coordinator.".into())),
     };
     match result {
-        Ok(true) => true,
+        Ok(true) => Ok(()),
         other => {
             let (stopped, why) = other.err().unwrap_or_else(|| (false, "This PC did not confirm exit.".into()));
             quit_notice(unconfirmed(&crate::native::quit_names(), stopped, &why));
-            stopped
+            if stopped {
+                Ok(())
+            } else {
+                Err(why)
+            }
         }
     }
 }
@@ -1492,8 +1503,8 @@ pub fn core_restart(revision: Option<u64>) {
     std::thread::spawn(|| {
         // The page's calls wait for the new core rather than fail meanwhile.
         set(LinkState { state: "starting", ..Default::default() });
-        shut_down();
-        connect();
+        let refused = shut_down().err();
+        connect(refused);
     });
 }
 
@@ -1608,8 +1619,8 @@ fn passes(cmd: &str, on: corecmd::Lane) -> Result<(), String> {
     }
 }
 
-/// Keystrokes and resizes: handed to the connection's writer in the order
-/// they come, and not waited on, written or answered. Sync, so the window's
+/// Keystrokes, resizes and the window's light or dark: handed to the
+/// connection's writer in the order they come, and not waited on, written or answered. Sync, so the window's
 /// sends keep their order; the write is the writer's (`Conn`).
 pub fn core_send(cmd: String, args: Value) -> Result<(), String> {
     passes(&cmd, corecmd::Lane::Send)?;
@@ -2420,12 +2431,16 @@ mod tests {
         assert!(super::stop(stream, u32::MAX - 7));
         assert_eq!(heard.join().unwrap().args, Value::Null);
         let (stream, heard) = fake_core(false);
-        assert!(quit(stream, u32::MAX - 7));
+        assert_eq!(quit(stream, u32::MAX - 7), Ok(()));
         let req = heard.join().unwrap();
         assert_eq!((req.cmd.as_str(), req.args), ("shutdown", serde_json::json!({"quit":true})));
         // A core held for an update can still refuse a plain stop.
         let (stream, heard) = fake_core(true);
         assert!(!super::stop(stream, u32::MAX - 7), "refused");
+        heard.join().unwrap();
+        // Refused to the person's Restart, it says why.
+        let (stream, heard) = fake_core(true);
+        assert_eq!(quit(stream, u32::MAX - 7).unwrap_err(), "the core has a session or a helper in a turn now");
         heard.join().unwrap();
     }
 

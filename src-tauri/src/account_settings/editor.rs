@@ -8,6 +8,7 @@ use std::io::{ErrorKind, Read, Write};
 
 mod hooks;
 pub(crate) mod paste;
+pub(crate) use hooks::own as hook_files;
 pub(crate) use hooks::{account_hook_effects, account_hooks, change_account_hook};
 
 #[derive(Serialize)]

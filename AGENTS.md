@@ -2,6 +2,26 @@
 
 Rules for anyone (person or agent) changing Luna.
 
+## Nothing private
+- This repository and everything on its GitHub is public for good: files,
+  pictures, commit messages, branch names, issues, pull requests, comments,
+  release notes. Nothing real of a person goes there: no name of an account,
+  project, chat, environment, computer or person, no email address or profile
+  path, no transcript, log or screenshot of a Luna in use. The PC you run on is
+  full of them: do not take an example from it.
+- Examples, demo scenes, fixtures and mockups use invented names. A CLI is
+  recorded on a throwaway account and folder, or the recording is cleaned
+  before it is committed.
+- Every review reads the diff and looks at its pictures for this.
+- `scripts/check-private.sh` runs in the git hooks, before your `gh` commands
+  and in CI. It finds only what it has a pattern for, and nothing in a picture.
+  Refused for a name: use an invented one. Refused for text it cannot read:
+  write the text to a file in one call, and post it in the next with
+  `--body-file`. Never go around it.
+- Found something already published? Tell the owner at once; do not quietly edit
+  it away. Public on purpose: the owner's GitHub login, git's author field, the
+  repository's address. The rest is in CONTRIBUTING.md, "Nothing private".
+
 ## Plan first
 - An agent changes nothing before the plan is agreed. First it lays out what it
   found and what it would do — which files, what changes, what it leaves alone
@@ -58,6 +78,8 @@ Rules for anyone (person or agent) changing Luna.
   its touched tests on Windows (`./scripts/windows-tests.ps1 -Build -Run`,
   narrowed to them) before the commit is pushed. Linux CI does not run that
   code, and a Windows failure found only in CI costs a full extra round.
+- The scripts' builds take half of Docker's processors on a PC, all on GitHub's
+  runners; `LUNA_BUILD_CPUS` sets another number, or `none`.
 - Run `docker` from pwsh, not from Git Bash (the shell of Claude Code's Bash
   tool on Windows). There MSYS rewrites a bind mount like
   `-v /e/Projects/x:/app` into `E:\Projects\x;C:\<Git's folder>\app`, and
@@ -76,16 +98,22 @@ Rules for anyone (person or agent) changing Luna.
     limit. Exits 0 on success, 1 on a failed run, 2 on timeout,
     3 when `gh` is missing or not logged in, the commit, branch or repository
     cannot be worked out, or `gh` fails five times in a row.
+  - `./scripts/fmt.ps1` — rustfmt of the pinned toolchain over the workspace,
+    writing to the tree, without the build lock (the gate only checks).
   - `./scripts/gate.ps1` — the steps CI runs, locally: formatting, lints,
     PowerShell checks and Linux unit tests (`-Windows`
-    adds clippy over the Windows build). `-Group` narrows it to one job's
-    steps, or several (`-Group scripts,rust`).
+    adds CI's Windows clippy and release-flavor check). `-Group` narrows it
+    to one job's steps, or several (`-Group scripts,rust`).
   - `./scripts/windows-tests.ps1 -Build -Run` — the unit tests built as
     Windows executables and run on this machine, as CI's Windows job does.
+    Before pushing a change to tests, run it with `-Check`: it type-checks
+    them without what `debug_assertions` gates, as CI builds them.
   - `./scripts/build-windows.ps1` — builds the release exe with `cargo xwin build`.
     `-Installer` also builds the NSIS setup.
   - `./scripts/test-build.ps1` — builds `test-build/rm-luna-test.exe`. `-Run`
     starts it, and `-Test` builds and runs the Windows tests.
+  - `./scripts/clean.ps1` — once a wave has landed: run it, read the list, run
+    it again with `-Apply` (docs/development.md, "What is kept where").
   - `./scripts/linux-check.ps1` — the crate built for Linux and all its unit tests run
     there, the Unix code included.
   - `./scripts/gpui-shots.ps1` — the native window's demo scenes shot off
@@ -177,7 +205,8 @@ one CLI only.
   `.claude/settings.json` or `.codex/config.toml`. Claude Code's turns off
   its commit and PR attribution and refuses `docker` with a bind mount from
   Git Bash (`.agents/hooks/docker-msys.sh`); Codex needs neither, since it
-  adds no trailer here and its shell on Windows is PowerShell.
+  adds no trailer here and its shell on Windows is PowerShell. Both run
+  `.agents/hooks/gh-private.sh` before a `gh` command.
 
 ## Issues
 - Search open and closed issues before filing; a comment or a sub-issue on

@@ -1,5 +1,6 @@
 //! A Library item crosses the boundary as data. The guest never picks a
 //! host path, supplies a layout token for This PC or decides a return.
+use super::skill_runs::{Added, Runs};
 use super::{check_name, check_skill_name, system, Dirs, INSTRUCTIONS_DIR};
 use crate::held::{Dir, EntryKind};
 use crate::settings::{RunPlace, RunPlaces, RunsOn};
@@ -11,19 +12,39 @@ use std::io::{Read, Write};
 mod disk;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) mod guest;
-mod host;
+pub(super) mod host;
 mod recovery;
 mod tools;
 use disk::*;
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{export, respond, seed};
 pub(crate) use host::{
-    accept_all, batch_files, batch_plan, incoming, outbound, page, pending, received, removal, request, review, target_removed, Cursor,
+    accept_all, batch_files, batch_plan, incoming, legible, outbound, page, pending, received, removal, request, review, target_removed,
+    Cursor,
 };
 use recovery::*;
 pub(crate) use tools::{get, list, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// Removes the versions kept in `library-conflicts` whose edits were settled 30
+/// days ago (`Vault::expire`), This PC's or this environment's. Called every
+/// few hours (pty/probe.rs).
+pub(crate) fn expire_archives() {
+    if let Err(error) = expire_in(&Dirs::current(), std::time::SystemTime::now()) {
+        crate::log::warn("library", &format!("Cannot clean out library-conflicts: {error}"));
+    }
+}
+
+fn expire_in(dirs: &Dirs, now: std::time::SystemTime) -> Result<Vec<String>> {
+    let _guard = super::lock()?;
+    let Some(vault) = Vault::existing(dirs)? else { return Ok(Vec::new()) };
+    #[cfg(target_os = "linux")]
+    if crate::core_volume::root().is_some() {
+        return guest::expire(&vault, now);
+    }
+    host::expire(&vault, now)
+}
+
 const INVALID: &str = "Unsafe or invalid Library item.";
 const CHANGED: &str = "The Library changed. Review the current diff before deciding.";
 const MAX_FILE: usize = 1 << 20;
@@ -34,7 +55,7 @@ const MAX_INVENTORY_WIRE: usize = MAX_WIRE - 512 * 1024;
 const MAX_ITEMS: usize = 512;
 const PAGE: usize = 128;
 const MAX_FILES: usize = 4096;
-const MAX_PATH: usize = 768;
+pub(super) const MAX_PATH: usize = 768;
 const SESSION_PENDING: usize = 8;
 const ENVIRONMENT_TEXT_KEY: &str = "system/environment";
 const SESSION_LIMIT: &str =
@@ -213,6 +234,22 @@ impl Content {
         }
         Ok(total)
     }
+
+    /// What it does beyond its text. Only a skill's files can.
+    fn runs(&self) -> Result<Runs> {
+        if self.0.contains_key("") {
+            return Ok(Runs::default());
+        }
+        let files = self.0.iter().map(|(path, text)| Ok((path.clone(), STANDARD.decode(text)?)));
+        Ok(Runs::of(&files.collect::<Result<_>>()?))
+    }
+}
+
+/// What replacing `old` with `new` brings that runs or is allowed without
+/// asking. What the person has already, unchanged, is not in it.
+fn brings(old: Option<&Content>, new: Option<&Content>) -> Result<Added> {
+    let runs = |content: Option<&Content>| content.map_or(Ok(Runs::default()), Content::runs);
+    Ok(runs(new)?.since(&runs(old)?))
 }
 
 /// Where the item at `key` runs. By its name as a file system that folds case
@@ -464,6 +501,24 @@ pub(crate) fn watch() {
     {
         let _ = SCAN.set(tx);
     }
+}
+
+/// Of the copies that are not there, those the next pass brings and those the
+/// last one could not write.
+pub(super) fn expect(overview: &mut super::Overview) {
+    #[cfg(target_os = "linux")]
+    guest::expect(overview);
+    #[cfg(not(target_os = "linux"))]
+    let _ = overview;
+}
+
+/// A pass has ended, or could not be made at all: an environment keeps what
+/// it left undone.
+pub(super) fn passed(seen: std::result::Result<&super::Overview, &String>) {
+    #[cfg(target_os = "linux")]
+    guest::passed(seen);
+    #[cfg(not(target_os = "linux"))]
+    let _ = seen;
 }
 
 pub(super) fn before_layout(dirs: &Dirs) -> std::result::Result<(), String> {

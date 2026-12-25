@@ -13,6 +13,8 @@
 mod args;
 mod dispatch;
 mod guide;
+mod settings;
+pub(crate) mod size;
 mod tools;
 pub(crate) use tools::names as tool_names;
 
@@ -313,7 +315,9 @@ mod tests {
                 "luna_library_get",
                 "luna_library_propose",
                 "luna_library_incoming_list",
-                "luna_library_incoming_decide"
+                "luna_library_incoming_decide",
+                "luna_settings_get",
+                "luna_setting_set"
             ]
         );
         // One without them is offered none, and may call none.
@@ -544,6 +548,9 @@ mod tests {
         refused(call("lr-lead", "luna_run_list", json!({ "scope": "all" })), "is for a person's chats");
         refused(call("lr-lead", "luna_notification_send", json!({ "text": "done" })), "is for a person's chats");
         refused(call("lr-lead", "luna_power_set", json!({ "action": "cancel" })), "is for a person's chats");
+        refused(call("lr-lead", "luna_settings_get", json!({})), "is for a person's chats");
+        let change = json!({ "changes": [{ "name": "keepAwake", "was": true, "value": false }] });
+        refused(call("lr-lead", "luna_setting_set", change), "is for a person's chats");
         // Offered neither those tools nor a scope (tools.rs `tools_for`), and
         // refused them above all the same: the list is not the check.
         let list = handle("lr-lead", r#"{"jsonrpc":"2.0","id":18,"method":"tools/list"}"#).unwrap()["result"]["tools"].to_string();
@@ -843,7 +850,7 @@ mod tests {
         let shared = size(tools::for_target(true, true));
         let native = size(tools());
         assert!(shared < 10_400, "shared tools/list is {shared} bytes");
-        assert!(native - shared < 650, "This PC adds {} bytes for Library review", native - shared);
+        assert!(native - shared < 1_800, "This PC adds {} bytes for Library review and its settings", native - shared);
         assert!(INSTRUCTIONS.len() < 1000, "instructions are {} bytes", INSTRUCTIONS.len());
         // Read a section at a time: none is to cost more than a couple of
         // thousand tokens, nor the index more than a few hundred.
@@ -1133,6 +1140,18 @@ mod tests {
         let many: Vec<String> = (0..17).map(|i| format!("wm-{i}")).collect();
         assert!(wait(json!({ "ids": many })).contains("16 at most"), "a thread each: bounded");
         assert!(wait(json!({ "ids": ["nobody"] })).contains("unknown session"));
+    }
+
+    #[test]
+    fn an_error_that_quotes_a_long_argument_is_held_to_what_is_kept_of_one() {
+        tooled("long-error");
+        let id = "\u{e9}\"\\".repeat(20_000);
+        let body = json!({ "jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": { "name": "luna_session_get", "arguments": { "id": id } } });
+        let r = handle("long-error", &body.to_string()).unwrap()["result"].clone();
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(r["isError"] == true && text.len() < 10_000 && text.starts_with("unknown session"), "{}", text.len());
+        let file = text.rsplit_once("; whole: ").unwrap().1.trim_end_matches(']');
+        assert!(std::fs::read_to_string(file).unwrap().contains(&id));
     }
 
     #[test]

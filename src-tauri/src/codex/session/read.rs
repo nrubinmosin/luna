@@ -1304,10 +1304,27 @@ pub fn latest_rate_limits(account_path: &str) -> Option<(Value, String)> {
 /// the end is one into a file since cut short or written anew, where it would
 /// land mid-line: the file is read from the top.
 pub fn messages_from(path: &Path, from: u64) -> (Vec<crate::agents::Message>, u64) {
+    read_on(path, from, false)
+}
+
+/// `messages_from` for a reader of reports (agents/question.rs): a message handed
+/// over before the turn's end said that it was the answer comes again, as it.
+pub fn heard_from(path: &Path, from: u64) -> (Vec<crate::agents::Message>, u64) {
+    read_on(path, from, true)
+}
+
+fn read_on(path: &Path, from: u64, as_answer: bool) -> (Vec<crate::agents::Message>, u64) {
     let from = if past_end(path, from) { 0 } else { from };
     let mut said = Conversation::default();
     let read = crate::pty::complete_lines(path, from, |line| said.line(line));
-    (said.finish(|said| from > 0 && said_before(path, from, said)), read)
+    (said.finish(|said| from > 0 && said_before(path, from, said, as_answer)), read)
+}
+
+/// The thread this rollout was forked off, and whether its lines were copied in
+/// here. Codex 0.180 leaves them there and only names it (`paginated`).
+pub fn forked_from(path: &Path) -> Option<(String, bool)> {
+    let meta = &first_line(path)?["payload"];
+    Some((meta["forked_from_id"].as_str()?.to_owned(), meta["history_mode"] != "paginated"))
 }
 
 /// `messages_from` of a rollout's bytes in memory, from the top: the messages of
@@ -1324,8 +1341,9 @@ const LOOKBACK: u64 = 256 * 1024;
 
 /// Whether the last turn before byte `from` of the rollout at `path` said
 /// `said` (as `Conversation::same_words` has it): a read that opened at the
-/// turn's end line, its message handed over in the read before.
-fn said_before(path: &Path, from: u64, said: &str) -> bool {
+/// turn's end line, its message handed over in the read before. `as_answer`: only
+/// where that read had it as the turn's answer.
+fn said_before(path: &Path, from: u64, said: &str, as_answer: bool) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let start = from.saturating_sub(LOOKBACK);
     let mut window = Vec::new();
@@ -1342,7 +1360,7 @@ fn said_before(path: &Path, from: u64, said: &str) -> bool {
     crate::pty::complete_lines_in(&window[skip..], |line| earlier.line(line));
     earlier.messages[earlier.turn_end.min(earlier.messages.len())..]
         .iter()
-        .any(|m| m.role == "assistant" && Conversation::same_words(&m.text, said))
+        .any(|m| m.role == "assistant" && (m.final_answer || !as_answer) && Conversation::same_words(&m.text, said))
 }
 
 /// A rollout's conversation, one complete line at a time (`messages_from`).

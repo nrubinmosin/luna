@@ -1,6 +1,6 @@
 ---
 name: live-test
-description: Run Luna's live suite (scripts/live-tests.ps1, src-tauri/src/live.rs) against the real Claude Code and Codex CLIs on throwaway accounts cloned into test-build/accounts, and compare the source account's credential file before and after. Use it whenever someone asks to run the live tests or a live check, to test against the real CLIs or with a signed-in account, to confirm a CLI update or a launch/hub/MCP change works for real, before a release, or asks to clone a test account, even if they only say "check it live" or "smoke it on real Claude/Codex".
+description: Run Luna's live suite (scripts/live-tests.ps1, src-tauri/src/live.rs) against the real Claude Code and Codex CLIs on throwaway accounts cloned into test-build/accounts, or without any account for the tests that need no sign-in, and compare the source account's credential file before and after. Use it whenever someone asks to run the live tests or a live check, to test against the real CLIs or with a signed-in account, to confirm a CLI update or a launch/hub/MCP change works for real, before a release, or asks to clone a test account, even if they only say "check it live" or "smoke it on real Claude/Codex".
 ---
 
 # Live test
@@ -14,7 +14,8 @@ it is new to you.
 
 ## 1. Accounts
 
-Find what is there first: `./scripts/test-accounts.ps1 list` (names, providers,
+The tests that need no sign-in run with no account at all, so for those alone
+skip to step 3. For the rest, find what is there first: `./scripts/test-accounts.ps1 list` (names, providers,
 signed in or not). Reuse a signed-in clone when one exists; it saves a login.
 
 Otherwise clone, one per provider the run needs:
@@ -54,20 +55,33 @@ $beforeTime = if (Test-Path $cred) { (Get-Item $cred).LastWriteTimeUtc.ToString(
 ```powershell
 ./scripts/live-tests.ps1 -ClaudeAccount live -CodexAccount live    # both
 ./scripts/live-tests.ps1 -ClaudeAccount live -NoBuild              # one provider, last build
+./scripts/live-tests.ps1                                           # no account: no quota spent
 ```
 
 Name only the providers the change touches; each extra one costs quota. The
-script refuses an account that is missing, linked or signed out, builds the
-Windows test executables (Docker) into `test-build/live-tests`, and runs only
-the live tests of the providers named, one at a time. It leaves out the
-Windows peer check,
-`live::the_core_endpoint_refuses_a_sandboxed_codex_and_welcomes_a_plain_process`,
-which needs only the Codex CLI and `LUNA_LIVE=1`, no account, and
-runs on its own with `--ignored --exact`, `LUNA_LIVE_CODEX_CLI` set to the
-Codex executable's full path (the script sets it for its own runs): run it
-when the change touches the core's endpoint or its peer check. Claude's
-token-renewal test runs only with `-Renew`. It takes minutes; run it
-in the background and wait for it rather than polling.
+script refuses an account that is missing or linked, builds the Windows test
+executables (Docker) into `test-build/live-tests`, and runs one test at a time.
+A provider with no account named, or one that is signed out (a warning says
+so), gets only its tests that need no sign-in, in an account the script makes
+and removes. The Windows peer check of the core's endpoint against the real
+Codex (`the_core_endpoint_refuses_a_sandboxed_codex_...`) is one of them, so a
+run without accounts is enough for a change there. Claude's
+token-renewal test runs only with `-Renew`. It takes minutes; run it in the
+background and wait for it rather than polling.
+
+Read the exit code, not only the last line:
+
+- **0**: a full run, everything passed (without `-Renew` its one test is named
+  as not run, and the run still counts as full).
+- **2**: what ran passed, but tests were left out: the summary says `PARTIAL`
+  and lists them under `NOT RUN` with the reason. Every run with one account
+  or none ends so. It is no failure and no full run: report the list.
+- **1**: a test failed, or the script refused to start.
+
+Docker mounts only folders inside the worktree: any other puts a question on
+the screen of whoever is at the PC. And never send a CLI a mouse selection or
+a copy key on Windows: it writes the person's real clipboard, which
+`LUNA_TEST_CLIPBOARD` does not cover; use a Linux container for that.
 
 ## 4. Compare after
 
@@ -98,6 +112,7 @@ yours you started.
 
 ## Report
 
+- Full or partial (the exit code), and what `NOT RUN` listed.
 - Per provider: passed / failed, the test names, CLI version used (the script
   prints which CLI it took).
 - Evidence: the script's summary line, and for a failure the relevant log

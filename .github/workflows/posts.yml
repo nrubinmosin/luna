@@ -1,0 +1,48 @@
+# Looks for private names in what is written on GitHub itself: issues, comments,
+# reviews, discussions and releases (CONTRIBUTING.md, "Nothing private"). It
+# comes after the fact, since GitHub has no way to refuse a post: a red run tells
+# the owner, and the text is already public.
+#
+# Only what the owner's account wrote is checked, which is what agents post with:
+# scripts/check-private-event.sh says why, and passes over the rest. Text it
+# checks is read from the event's file, since a step's env is printed in its log.
+#
+# These events run the workflow as it is on master, with a token that can only
+# read. (A review's event takes it from the pull request, so the checkout names
+# master itself; a fork's has no secret.)
+name: Posts
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+  discussion:
+    types: [created, edited]
+  discussion_comment:
+    types: [created, edited]
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  private-names:
+    if: github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Nothing private in what was posted
+        shell: sh
+        env:
+          PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+        run: sh scripts/check-private-event.sh

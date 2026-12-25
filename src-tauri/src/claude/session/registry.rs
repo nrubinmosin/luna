@@ -100,21 +100,9 @@ pub(crate) fn conversation_id(
 /// a background helper, says `sdk-cli` (its `kind` is "interactive" all the
 /// same); the SDKs `sdk-ts` and `sdk-py`, an editor's its own.
 fn registry_entry(dir: &Path, pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned_at_ms: u128) -> Option<serde_json::Value> {
-    if let Some(pid) = pid {
-        if let Some(v) = parse_session_file(&dir.join(format!("{pid}.json"))) {
-            return Some(v);
-        }
+    if let Some(v) = named_entry(dir, pid, resume) {
+        return Some(v);
     }
-    let entries: Vec<serde_json::Value> =
-        std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| parse_session_file(&entry.path())).collect();
-    // A run of that conversation that is over leaves its entry behind: it
-    // must be a terminal session's, and its process still there, as the
-    // entries below must.
-    let live = |v: &serde_json::Value| v["entrypoint"] == "cli" && v["pid"].as_u64().is_some_and(|pid| crate::procs::alive(pid as u32));
-    if let Some(v) = resume.and_then(|sid| entries.iter().find(|v| v["sessionId"] == sid && live(v))) {
-        return Some(v.clone());
-    }
-
     // The folder itself or one under it (a `--worktree` session reports its
     // worktree), not a sibling that shares the prefix: `luna` is not `luna-site`.
     // Only an entry whose process still runs, and only if it is the one such:
@@ -123,13 +111,33 @@ fn registry_entry(dir: &Path, pid: Option<u32>, resume: Option<&str>, cwd: &str,
     // its record. With none or several, nothing is known.
     let want = norm_path(cwd);
     let under = format!("{want}{}", crate::paths::KEY_SEP);
-    let mut found = entries.into_iter().filter(|v| {
+    let mut found = entries(dir).into_iter().filter(|v| {
         let scwd = norm_path(v["cwd"].as_str().unwrap_or(""));
         let started = v["startedAt"].as_u64().unwrap_or(0);
-        live(v) && (scwd == want || scwd.starts_with(&under)) && (started as u128) + 5000 >= spawned_at_ms
+        live_chat(v) && (scwd == want || scwd.starts_with(&under)) && (started as u128) + 5000 >= spawned_at_ms
     });
     let one = found.next()?;
     found.next().is_none().then_some(one)
+}
+
+fn entries(dir: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_dir(dir).map(|d| d.flatten().filter_map(|entry| parse_session_file(&entry.path())).collect()).unwrap_or_default()
+}
+
+/// A terminal session's entry whose process is still there: a run that is over
+/// leaves its own behind.
+fn live_chat(v: &serde_json::Value) -> bool {
+    v["entrypoint"] == "cli" && v["pid"].as_u64().is_some_and(|pid| crate::procs::alive(pid as u32))
+}
+
+/// `registry_entry` by the pid or the session resumed alone, which are surely
+/// this chat's.
+fn named_entry(dir: &Path, pid: Option<u32>, resume: Option<&str>) -> Option<serde_json::Value> {
+    if let Some(v) = pid.and_then(|pid| parse_session_file(&dir.join(format!("{pid}.json")))) {
+        return Some(v);
+    }
+    let sid = resume?;
+    entries(dir).into_iter().find(|v| v["sessionId"] == sid && live_chat(v))
 }
 
 /// The API error the last turn of a live session ended on — a usage limit, a
@@ -182,10 +190,17 @@ pub(crate) fn bound_account_health(
 /// The transcript file of a live session, once the registry knows it.
 pub fn transcript_of(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned_at_ms: u128, account_path: &str) -> Option<PathBuf> {
     let dir = Path::new(account_path).join("sessions");
-    let v = registry_entry(&dir, pid, resume, cwd, spawned_at_ms)?;
-    let scwd = v["cwd"].as_str()?;
-    let sid = v["sessionId"].as_str()?;
-    Some(located_transcript(account_path, scwd, sid))
+    transcript_in(&registry_entry(&dir, pid, resume, cwd, spawned_at_ms)?, account_path)
+}
+
+/// `transcript_of`, but never by the folder: just started, another chat's there
+/// may look like this one's until its own entry is written.
+pub fn named_transcript(pid: Option<u32>, resume: Option<&str>, account_path: &str) -> Option<PathBuf> {
+    transcript_in(&named_entry(&Path::new(account_path).join("sessions"), pid, resume)?, account_path)
+}
+
+fn transcript_in(entry: &serde_json::Value, account_path: &str) -> Option<PathBuf> {
+    Some(located_transcript(account_path, entry["cwd"].as_str()?, entry["sessionId"].as_str()?))
 }
 
 #[cfg(test)]

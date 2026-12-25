@@ -93,6 +93,8 @@ function Invoke-Clone([string]$Source, [string]$Provider, [string]$Name) {
     if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw "$src is not a folder" }
     if (-not $Name) { $Name = Split-Path -Leaf $src }
     Assert-AccountName $Name
+    # Windows drops a name's trailing dots and spaces.
+    if ($Name.TrimEnd('.', ' ') -eq $OwnAccountName) { throw "$OwnAccountName is the account live-tests.ps1 removes: name this one otherwise" }
     $dest = Join-Path $AccountsRoot $Provider $Name
     if (Test-Inside $dest $src) { throw "$dest would be inside its own source $src" }
     if (Test-Path -LiteralPath $dest) { throw "$dest already exists: clean -Name $Name first" }
@@ -211,6 +213,8 @@ function Invoke-SelfTest {
 
         $threw = try { Invoke-Clone $claude 'anthropic' $name | Out-Null; $false } catch { $true }
         Check $threw 'clone refuses an account that exists'
+        $threw = try { Invoke-Clone $claude 'anthropic' 'Live-Signed-Out.' | Out-Null; $false } catch { $_.Exception.Message -match 'live-tests.ps1 removes' }
+        Check $threw "clone refuses the live tests' own account name"
         $linked = Join-Path $work 'linked'
         New-Item -ItemType Directory $linked | Out-Null
         $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }

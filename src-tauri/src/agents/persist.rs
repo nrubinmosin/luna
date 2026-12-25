@@ -7,6 +7,7 @@ use crate::agents::held::{GoingIn, Held};
 use crate::agents::notifier::system::{read_saved, SystemNews};
 use crate::agents::notifier::usage::{legacy_quota_rows, quota_from, quota_rows, QuotaRow};
 use crate::agents::owed::{Owed, Requests, WakeState};
+use crate::agents::question::{saved_questions, take_up_questions, Reports};
 use crate::agents::read::transcripts;
 use crate::agents::registry::{
     account_name, is_dev, label, reg, register, without_retired, Known, Registry, CODEX_PROJECT_HOOKS, CODEX_TRUST,
@@ -38,7 +39,15 @@ pub struct Ties {
     pub name: Option<String>,
     pub settings: serde_json::Value,
     pub tools: bool,
+    /// False for one an agent stopped (`stopped_at`): a core from before those
+    /// went by themselves keeps them, as it did, and not for 30 minutes.
     pub auto_delete: bool,
+    /// See `Auto::stopped_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stopped_at: Option<u64>,
+    /// `Auto::idle_since` of a stopped one, counted on by the next core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stopped_idle_since: Option<u64>,
     /// See `Known::orphan`.
     #[serde(default)]
     pub orphan: bool,
@@ -119,12 +128,16 @@ pub fn ties_of_each(ids: &[&str]) -> Vec<Option<Ties>> {
 pub(super) fn ties_in(r: &Registry, id: &str) -> Option<Ties> {
     let k = r.known.get(id)?;
     let job_running = crate::activity::turn_state(id).map(|t| t.children_busy);
+    let auto = r.auto.get(id);
+    let stopped = auto.filter(|a| a.stopped_at.is_some());
     Some(Ties {
         parent: k.parent.clone(),
         name: r.names.get(id).cloned(),
         settings: k.settings.clone(),
         tools: k.tools,
-        auto_delete: r.auto.contains_key(id),
+        auto_delete: auto.is_some() && stopped.is_none(),
+        stopped_at: stopped.and_then(|a| a.stopped_at),
+        stopped_idle_since: stopped.and_then(|a| a.idle_since),
         orphan: k.orphan,
         owed: r.owed.iter().filter(|((_, s), o)| s == id && o.active()).map(|((c, _), o)| (c.clone(), o.baseline, o.cursor)).collect(),
         silent_owed: r
@@ -184,6 +197,9 @@ pub fn tie_back(id: &str, provider: Provider, folder: &str, account_path: &str, 
     // Its idle time counts afresh: nobody has had the chance to look at it.
     if ties.auto_delete {
         r.auto.insert(id.to_string(), Auto::default());
+    }
+    if let Some(at) = ties.stopped_at {
+        r.auto.insert(id.to_string(), Auto::stopped(at, ties.stopped_idle_since, now_ms()));
     }
     restore_answers(&mut r, id, &mut ties);
     if let Some(task) = ties.task {
@@ -266,6 +282,9 @@ pub(super) struct SavedChats {
     pub(super) quota_told: Option<Vec<QuotaRow>>,
     #[serde(default, deserialize_with = "read_saved", skip_serializing_if = "Vec::is_empty")]
     pub(super) system_news: Vec<SystemNews>,
+    /// What each chat's reports ask of its person (question.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) questions: BTreeMap<String, Reports>,
     /// Written by a core with no handoff (0.20 on): nothing in it is 0.19's
     /// handoff's to sort out (`of_retired_handoff`).
     #[serde(default)]
@@ -759,7 +778,7 @@ pub(super) fn chats_now() -> SavedChats {
     }
     chats.sort_by(|a, b| a.id.cmp(&b.id));
     spawns.sort_by_key(|s| s.request);
-    SavedChats { chats, sends, spawns, news, quota_told: Some(quota_told), system_news, no_handoff: true }
+    SavedChats { chats, sends, spawns, news, quota_told: Some(quota_told), system_news, questions: saved_questions(), no_handoff: true }
 }
 
 /// Writes `chats_now` out if it changed since the last write (background/persist.rs
@@ -868,6 +887,7 @@ fn migrate_quota(path: &Path, saved: &mut SavedChats) {
 }
 
 pub(super) fn take_up_chats(saved: SavedChats) {
+    take_up_questions(saved.questions);
     let mut counts: Vec<(String, u32, Option<std::path::PathBuf>)> = Vec::new();
     let mut migrated: Vec<String> = Vec::new();
     let mut retired = 0usize;
@@ -1067,9 +1087,13 @@ pub(crate) fn without_handed_off(text: &str) -> Option<String> {
 /// a chat of the person's has none of them.
 pub(super) const HELPER_SETTINGS: [&str; 4] = ["background", "resumeOnRestart", "connectors", "constraints"];
 
-/// How long this core has been up.
+/// How long the sessions of the last core have had to come back: since this
+/// one is up, or since its settings read, as none starts before that.
 pub(super) fn core_up_ms() -> u64 {
     static UP: OnceLock<u64> = OnceLock::new();
+    if crate::settings::unread().is_some() {
+        return 0;
+    }
     now_ms().saturating_sub(*UP.get_or_init(now_ms))
 }
 
@@ -2041,6 +2065,48 @@ mod tests {
         assert!(is_held("ho-parent", "ho-chat"));
         reg().lock().unwrap().held.retain(|h| h.id != "ho-chat");
         forget("ho-chat");
+    }
+
+    /// No session comes back while the settings were never read: nothing held
+    /// or owed is given up meanwhile, and the time to come back counts from
+    /// the read.
+    #[test]
+    fn what_is_held_and_owed_waits_for_settings_never_read() {
+        use crate::settings::OwnSettings;
+        let (chat, caller) = ("ur-chat", "ur-caller");
+        let _sweep = sweep_only(&[chat, caller]);
+        // The time counts already, for a core that knows its settings.
+        core_up_ms();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(core_up_ms() > 0);
+        let own = OwnSettings::new("work-held", Some(OwnSettings::CUT));
+        let send = SavedSend { caller: caller.into(), id: chat.into(), text: "and this".into(), going_in: None, key: None, reply: true };
+        take_up(vec![owed_chat(chat, caller, 3, 40)], vec![send], Vec::new());
+        // One whose time to come back is long over, were it counted.
+        reg().lock().unwrap().known.get_mut(chat).unwrap().waiting = false;
+        let key = (caller.to_string(), chat.to_string());
+        let standing = || {
+            let r = reg().lock().unwrap();
+            let news = r.news.iter().filter(|(to, _)| to == caller).count();
+            (r.held.iter().any(|h| h.id == chat), r.owed[&key].wake.delivery_expired.is_none(), news)
+        };
+        assert_eq!(core_up_ms(), 0);
+        deliver_held(crate::pty::manager());
+        crate::agents::notifier::tick_late_for_test(caller);
+        assert_eq!(standing(), (true, true, 0), "as the last core left it");
+
+        own.write("{}");
+        assert!(core_up_ms() > 0);
+        crate::agents::notifier::tick_late_for_test(caller);
+        deliver_held(crate::pty::manager());
+        assert_eq!(standing(), (false, false, 1), "judged once they read");
+        deliver_held(crate::pty::manager());
+        assert_eq!(standing().2, 1, "once");
+        let mut r = reg().lock().unwrap();
+        r.news.retain(|(to, _)| to != caller);
+        r.owed.remove(&key);
+        drop(r);
+        forget(chat);
     }
 
     #[test]

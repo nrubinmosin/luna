@@ -8,7 +8,7 @@
 
 use super::choice::{ClaudeSettings, CodexDefaults, CodexSettings, Settings, codex_sandbox_blocked};
 use super::cmd;
-use crate::dto::{CodexFolderTrust, ProjectTrust};
+use crate::dto::{ClaudeTrust, CodexFolderTrust, ProjectTrust};
 use crate::host::Attachment;
 use crate::models::Models;
 use crate::panels::ask;
@@ -49,14 +49,51 @@ pub fn trusted_cmd(p: Provider) -> &'static str {
 /// Whether the account has accepted the CLI's trust prompt for the folder;
 /// true when it cannot be told.
 pub(crate) async fn folder_trusted(host: &Attachment, p: Provider, account: &str, folder: &str) -> Result<bool, String> {
-    Ok(folder_trust(host, p, account, folder).await?.trusted)
+    Ok(folder_trust(host, p, account, folder).await?.trusted())
 }
 
-pub(crate) async fn folder_trust(host: &Attachment, p: Provider, account: &str, folder: &str) -> Result<CodexFolderTrust, String> {
+/// Whether the CLI trusts the folder a chat would start in, and by what.
+#[derive(Clone, Debug)]
+pub(crate) enum FolderTrust {
+    Claude(ClaudeTrust),
+    Codex(CodexFolderTrust),
+    /// No folder or account to ask about, or no answer to go by: the chat
+    /// starts and the CLI asks what it asks.
+    Open,
+}
+
+impl FolderTrust {
+    pub fn trusted(&self) -> bool {
+        match self {
+            FolderTrust::Claude(trust) => trust.trusted(),
+            FolderTrust::Codex(trust) => trust.trusted,
+            FolderTrust::Open => true,
+        }
+    }
+
+    pub fn project(&self) -> Option<&ProjectTrust> {
+        match self {
+            FolderTrust::Codex(trust) => trust.project.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Luna cannot say whether the CLI would ask.
+    pub fn unknown(&self) -> bool {
+        matches!(self, FolderTrust::Claude(ClaudeTrust::Unknown))
+    }
+}
+
+pub(crate) async fn folder_trust(host: &Attachment, p: Provider, account: &str, folder: &str) -> Result<FolderTrust, String> {
     let args = json!({ "accountPath": account, "folder": folder });
     match p {
-        Provider::Claude => Ok(CodexFolderTrust { trusted: ask(host, trusted_cmd(p), args).await?, project: None }),
-        Provider::Codex => ask(host, trusted_cmd(p), args).await,
+        Provider::Claude => {
+            let answer: serde_json::Value = ask(host, trusted_cmd(p), args).await?;
+            ClaudeTrust::read(&answer)
+                .map(FolderTrust::Claude)
+                .ok_or_else(|| "the core's answer about the folder's trust does not read".into())
+        }
+        Provider::Codex => ask(host, trusted_cmd(p), args).await.map(FolderTrust::Codex),
     }
 }
 
@@ -140,6 +177,7 @@ fn build(make: &Make, ws: &Workspace, cx: &App) -> Chat {
         name: name.map_or_else(|| format!("chat {n}"), str::to_owned),
         name_source: name.map(|_| NameSource::User),
         status: Status::Resting,
+        question_told: None,
         provider: make.account.provider,
         account: make.account.name.clone(),
         board,
@@ -260,6 +298,7 @@ impl Workspace {
             ),
             name_source: title.map(|_| NameSource::Prompt),
             status: Status::Resting,
+            question_told: None,
             provider,
             account,
             board: self.boards(cx).board,

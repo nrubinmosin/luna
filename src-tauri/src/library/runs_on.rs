@@ -150,48 +150,66 @@ pub fn library_set_runs_on(entry: Entry, runs_on: RunsOn) -> Result<Overview, St
     overview
 }
 
-/// Luna's own copies in account `a` of skills that do not run here now,
-/// each with why, still there because a pass has not taken them out: it waits
-/// for the person to confirm removal of the last copies, or could not remove
-/// one. A session has each hidden. The ledger says which copies are Luna's:
-/// one renamed or deleted since is in the library no more, and `runs_on` says
-/// nothing of its old name. A skill the ledger does not note is the person's
-/// and stays. A ledger that will not read notes nobody's: each that runs only
-/// elsewhere is hidden then. A library that will not read, or that a write
-/// is not finished in, says nothing of what is gone from it.
-pub(super) fn left_behind(dirs: &Dirs, saved: &LibrarySettings, a: &AccountInfo) -> Vec<(String, &'static str)> {
+/// The skills whose copies in account `a` the ledger says are Luna's and that
+/// are on disk now, by how a file system compares their names (`ident`). None
+/// where the ledger will not read: nothing says then whose a copy is.
+pub(super) fn laid_here(dirs: &Dirs, a: &AccountInfo) -> Option<BTreeMap<String, String>> {
     let skills = Path::new(&a.path).join("skills");
-    let there = |name: &String| check_skill_name(name).is_ok() && skills.join(name).join(SKILL_FILE).is_file();
-    let fold = |name: &str| ident(Path::new(name));
-    let elsewhere: Vec<&String> = saved.runs_on.skills.iter().filter(|(_, on)| !on.takes(here())).map(|(name, _)| name).collect();
-    let runs_elsewhere = match here() {
-        RunPlace::ThisPc => "It runs only in environments.",
-        RunPlace::Environments => "It runs only on This PC.",
-    };
-    let Ok((_, ledger)) = Ledger::read(dirs) else {
-        return elsewhere.into_iter().filter(|name| there(name)).map(|name| (name.clone(), runs_elsewhere)).collect();
-    };
     let folder = ident(&skills);
-    let laid: Vec<String> = ledger
+    let (_, ledger) = Ledger::read(dirs).ok()?;
+    let laid = ledger
         .written
         .iter()
         .filter(|(_, files)| !is_file(files))
         .map(|(path, _)| Path::new(path))
         .filter(|path| path.parent().is_some_and(|parent| ident(parent) == folder))
         .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
-        .filter(there)
+        .filter(|name| copy_there(&skills, name))
+        .map(|name| (ident(Path::new(&name)), name))
         .collect();
+    Some(laid)
+}
+
+fn copy_there(skills: &Path, name: &str) -> bool {
+    check_skill_name(name).is_ok() && skills.join(name).join(SKILL_FILE).is_file()
+}
+
+/// Luna's own copies in account `a` (`laid`, as `laid_here` found them) of
+/// skills that do not run here now, each with why, still there because a pass
+/// has not taken them out: it waits for the person to confirm removal of the
+/// last copies, or could not remove one. A session has each hidden. The ledger
+/// says which copies are Luna's: one renamed or deleted since is in the
+/// library no more, and `runs_on` says nothing of its old name. A skill the
+/// ledger does not note is the person's and stays. A ledger that will not read
+/// notes nobody's: each that runs only elsewhere is hidden then. A library
+/// that will not read, or that a write is not finished in, says nothing of
+/// what is gone from it.
+pub(super) fn left_behind(
+    dirs: &Dirs,
+    saved: &LibrarySettings,
+    a: &AccountInfo,
+    laid: Option<&BTreeMap<String, String>>,
+) -> Vec<(String, &'static str)> {
+    let skills = Path::new(&a.path).join("skills");
+    let fold = |name: &str| ident(Path::new(name));
+    let elsewhere: Vec<&String> = saved.runs_on.skills.iter().filter(|(_, on)| !on.takes(here())).map(|(name, _)| name).collect();
+    let runs_elsewhere = match here() {
+        RunPlace::ThisPc => "It runs only in environments.",
+        RunPlace::Environments => "It runs only on This PC.",
+    };
+    let Some(laid) = laid else {
+        return elsewhere.into_iter().filter(|name| copy_there(&skills, name)).map(|name| (name.clone(), runs_elsewhere)).collect();
+    };
     if laid.is_empty() {
         return Vec::new();
     }
     let kept = library_skills(dirs);
-    laid.into_iter()
-        .filter_map(|name| {
-            let same = fold(&name);
-            if elsewhere.iter().any(|n| fold(n) == same) {
-                Some((name, runs_elsewhere))
-            } else if kept.as_ref().is_some_and(|names| !names.iter().any(|n| fold(n) == same)) {
-                Some((name, "It is no longer in the library."))
+    laid.iter()
+        .filter_map(|(same, name)| {
+            if elsewhere.iter().any(|n| fold(n) == *same) {
+                Some((name.clone(), runs_elsewhere))
+            } else if kept.as_ref().is_some_and(|names| !names.iter().any(|n| fold(n) == *same)) {
+                Some((name.clone(), "It is no longer in the library."))
             } else {
                 None
             }
@@ -710,11 +728,10 @@ mod tests {
             assert!(f.account(0).join("skills/notes").join(SKILL_FILE).is_file());
             assert_eq!(session(&f, &lib, 0, &f.base, Role::Chat).hidden, ["notes"]);
             assert!(session(&f, &lib, 1, &f.base, Role::Chat).args.join(" ").contains("enabled=false"));
-            // A library that is not there says nothing of what is gone from it.
-            if !renamed {
-                fs::rename(&f.dirs.root, f.base.join("away")).unwrap();
-                assert!(session(&f, &lib, 0, &f.base, Role::Chat).hidden.is_empty());
-            }
+            // A library that is not there says nothing of what is gone from it,
+            // and the settings still give the old name to nobody.
+            fs::rename(&f.dirs.root, f.base.join("away")).unwrap();
+            assert_eq!(session(&f, &lib, 0, &f.base, Role::Chat).hidden, ["notes"]);
         }
     }
 

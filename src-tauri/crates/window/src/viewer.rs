@@ -21,6 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const CHANGE_CHECK: Duration = Duration::from_secs(2);
+/// A check that failed is asked again after twice as long each time, up to
+/// this many doublings: about a minute.
+const CHECK_DOUBLINGS: u32 = 5;
 
 #[cfg(any(test, feature = "shots"))]
 pub(crate) mod demo;
@@ -36,6 +39,49 @@ struct TextFile {
     encoding: Option<String>,
     line_count: Option<usize>,
 }
+
+/// A file an environment's core answered with, checked again before it gets
+/// here: within the viewer's limits, and nothing in it but what the reader
+/// says of a file.
+pub(crate) fn valid_guest_file(value: &serde_json::Value) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Reply<'a> {
+        text: &'a str,
+        line_count: usize,
+        modified: &'a str,
+        size: u64,
+        encoding: &'a str,
+        encoding_note: Option<&'a str>,
+    }
+    Reply::deserialize(value).is_ok_and(|file| {
+        // How long the text of so many bytes can get: Windows-1252 decodes
+        // one byte into three at most, UTF-16 two into three.
+        let (text, size) = (file.text.len() as u64, file.size);
+        size <= crate::FILE_MAX
+            && match file.encoding {
+                "UTF-8" => text <= size,
+                "Windows-1252" => text <= 3 * size,
+                _ => 2 * text <= 3 * size,
+            }
+            && !file.text.contains('\0')
+            && file.line_count == file.text.lines().count()
+            && valid_modified(file.modified)
+            && matches!(file.encoding, "UTF-8" | "UTF-16 LE" | "UTF-16 BE" | "Windows-1252")
+            && file.encoding_note.is_none_or(|note| note.len() <= 256)
+    })
+}
+
+/// A time as the reader writes it, which is only ever compared.
+pub(crate) fn valid_modified(time: &str) -> bool {
+    time.len() <= 64
+        && time.ends_with('Z')
+        && time.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b'T' | b'Z'))
+}
+
+/// How much of an environment's own error is shown.
+const GUEST_ERROR_MAX: usize = 512;
 
 struct Document {
     file: TextFile,
@@ -72,6 +118,14 @@ impl Document {
     }
 }
 
+/// Why the text shown may not be what the file holds now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stale {
+    Changed,
+    /// The link the check was asked on is gone, and the check with it.
+    Unchecked,
+}
+
 struct FileView {
     scope: Attachment,
     path: String,
@@ -80,7 +134,8 @@ struct FileView {
     source: bool,
     read: Option<Result<Document, String>>,
     notice: Option<SharedString>,
-    changed: bool,
+    stale: Option<Stale>,
+    reloading: bool,
 }
 
 pub(crate) struct Viewer {
@@ -127,28 +182,35 @@ impl Viewer {
     }
 
     pub(crate) fn open_on(&mut self, scope: Attachment, path: String, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
-        let markdown = Path::new(&path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ["md", "markdown"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)));
+        let markdown =
+            extension(scope.session_paths(), &path).is_some_and(|ext| ["md", "markdown"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)));
         let source = !markdown || line.is_some();
-        self.load(FileView { scope, path, line, markdown, source, read: None, notice: None, changed: false }, window, cx);
+        self.load(FileView { scope, path, line, markdown, source, read: None, notice: None, stale: None, reloading: false }, window, cx);
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.view.take() {
-            self.load(FileView { read: None, notice: None, changed: false, ..view }, window, cx);
-        }
+        let Some(view) = &mut self.view else { return };
+        view.scope = view.scope.present();
+        view.notice = None;
+        view.reloading = true;
+        self.read_file(window, cx);
     }
 
     fn load(&mut self, view: FileView, window: &mut Window, cx: &mut Context<Self>) {
-        let FileView { path, line, .. } = &view;
-        let scope = view.scope.clone();
-        let answer = scope.read_text_file(path.clone());
-        let line = *line;
         self.before_body_change(window, cx);
         self.watch = None;
         self.view = Some(view);
+        self.read_file(window, cx);
+    }
+
+    /// Reads the file of the view. Text already shown stays until there is
+    /// newer text to show in its place.
+    fn read_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.view else { return };
+        let scope = view.scope.clone();
+        let guest = scope.session_paths().is_guest();
+        let answer = scope.read_text_file(view.path.clone());
+        let line = view.line;
         self.read = Some(cx.spawn_in(window, async move |viewer, cx| {
             let result = cx
                 .background_executor()
@@ -162,19 +224,34 @@ impl Viewer {
             let _ = cx.update(|window, cx| {
                 let _ = viewer.update(cx, |viewer, cx| {
                     let p = viewer.shell.read(cx).palette();
-                    if let Some(view) = &mut viewer.view {
-                        match result {
-                            Ok((file, check)) => {
-                                let modified = file.modified.clone();
-                                view.read = Some(Ok(Document::new(file, line, p, window, cx)));
-                                if let Some((check, modified)) = check.zip(modified) {
-                                    viewer.watch_file(scope, check, modified, cx);
-                                }
-                            }
-                            Err(error) => view.read = Some(Err(error)),
-                        }
-                        cx.notify();
+                    if result.is_ok() {
+                        viewer.before_body_change(window, cx);
                     }
+                    let Some(view) = &mut viewer.view else { return };
+                    let reloaded = std::mem::take(&mut view.reloading);
+                    match result {
+                        Ok((file, check)) => {
+                            let modified = file.modified.clone();
+                            view.read = Some(Ok(Document::new(file, line, p, window, cx)));
+                            if reloaded {
+                                view.stale = None;
+                            }
+                            viewer.watch = None;
+                            if let Some((check, modified)) = check.zip(modified) {
+                                viewer.watch_file(scope, check, modified, cx);
+                            }
+                        }
+                        Err(error) => {
+                            let error = if guest { error.chars().take(GUEST_ERROR_MAX).collect() } else { error };
+                            if matches!(view.read, Some(Ok(_))) {
+                                view.notice =
+                                    Some(format!("Could not reload the file. {}", scope.session_paths().display_message(&error)).into());
+                            } else {
+                                view.read = Some(Err(error));
+                            }
+                        }
+                    }
+                    cx.notify();
                 });
             });
         }));
@@ -189,23 +266,36 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.watch = Some(cx.spawn(async move |viewer, cx| {
-            loop {
+            let (mut failed, mut skip) = (0, 0);
+            let stale = loop {
                 cx.background_executor().timer(CHANGE_CHECK).await;
                 if scope.ensure_current().is_err() {
-                    break;
+                    break Stale::Unchecked;
                 }
-                if check().await.is_ok_and(|value| value == modified.as_str()) {
+                if skip > 0 {
+                    skip -= 1;
                     continue;
                 }
-                let _ = viewer.update(cx, |viewer, cx| {
-                    if let Some(view) = &mut viewer.view {
-                        viewer.link_press = None;
-                        view.changed = true;
-                        cx.notify();
+                match check().await {
+                    Ok(value) if value == modified.as_str() => failed = 0,
+                    Err(_) if scope.ensure_current().is_err() => break Stale::Unchecked,
+                    // A slow or busy core, not the file: a file that went away
+                    // is an answer there. A core that a filesystem holds up is
+                    // left alone for longer each time.
+                    Err(_) if scope.session_paths().is_guest() => {
+                        failed = CHECK_DOUBLINGS.min(failed + 1);
+                        skip = (1 << failed) - 1;
                     }
-                });
-                break;
-            }
+                    _ => break Stale::Changed,
+                }
+            };
+            let _ = viewer.update(cx, |viewer, cx| {
+                if let Some(view) = &mut viewer.view {
+                    viewer.link_press = None;
+                    view.stale = Some(stale);
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -270,18 +360,21 @@ impl Viewer {
     }
 
     #[cfg(any(test, feature = "shots"))]
-    pub(crate) fn demo_changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn demo_changed(&mut self, link_lost: bool, cx: &mut Context<Self>) {
         if let Some(view) = &mut self.view {
-            view.changed = true;
+            view.stale = Some(if link_lost { Stale::Unchecked } else { Stale::Changed });
+            if link_lost {
+                view.notice = Some("Could not reload the file. The environment did not answer in time.".into());
+            }
             cx.notify();
         }
     }
 
     fn follow(&mut self, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &mut self.view else { return };
-        match markdown_target(destination, &view.path) {
+        match markdown_target(destination, &view.path, view.scope.session_paths().windows()) {
             Ok(path) if path != view.path => {
-                let scope = view.scope.clone();
+                let scope = view.scope.present();
                 self.open_on(scope, path, None, window, cx);
             }
             Ok(_) => {}
@@ -297,7 +390,7 @@ impl Viewer {
     }
 
     fn has_editor(&self, view: &FileView, cx: &Context<Self>) -> bool {
-        !self.workspace.read(cx).prefs().editor.trim().is_empty() || (cfg!(windows) && !view.scope.session_paths().is_guest())
+        !view.scope.session_paths().is_guest() && (cfg!(windows) || !self.workspace.read(cx).prefs().editor.trim().is_empty())
     }
 
     fn open_editor(&mut self, cx: &mut Context<Self>) {
@@ -307,9 +400,11 @@ impl Viewer {
     }
 
     fn open_elsewhere(&mut self, command: &str, failure: &'static str, cx: &mut Context<Self>) {
-        let Some(view) = &self.view else { return };
+        // Neither the file manager nor the editor of This PC opens a path of
+        // an environment. The host refuses it too.
+        let Some(view) = self.view.as_ref().filter(|view| !view.scope.session_paths().is_guest()) else { return };
         let path = view.path.clone();
-        let result = view.scope.call(command, json!({ "path": path }));
+        let result = view.scope.present().call(command, json!({ "path": path }));
         cx.spawn(async move |viewer, cx| {
             if let Err(error) = result.await {
                 let _ = viewer.update(cx, |viewer, cx| {
@@ -330,7 +425,7 @@ impl Viewer {
             cx.notify();
             return;
         }
-        let copy = view.scope.write_clipboard_text(view.path.clone());
+        let copy = view.scope.present().write_clipboard_text(view.path.clone());
         let path = view.path.clone();
         cx.spawn(async move |viewer, cx| {
             let result = copy.await;
@@ -368,7 +463,7 @@ impl Render for Viewer {
             .rounded_t(u(kit::R_FRAME))
             .bg(kit::head(&p))
             .shadow(kit::under_bar(&p));
-        let name = Path::new(&view.path).file_name().and_then(|name| name.to_str()).unwrap_or(&view.path);
+        let name = file_name(paths, &view.path);
         let path = if paths.is_guest() { paths.display(&view.path).into_owned() } else { kit::text::visible(&view.path) };
         header = header.child(
             div()
@@ -400,7 +495,9 @@ impl Render for Viewer {
         if show_editor {
             header = header.child(editor_button("viewer-open-editor", &p, cx));
         }
-        header = header.child(folder_button("viewer-folder", &p, cx));
+        if !paths.is_guest() {
+            header = header.child(folder_button("viewer-folder", &p, cx));
+        }
         header = header.child(copy_button("viewer-copy-path", &p, cx));
         let entity = cx.entity().downgrade();
         header = header.child(
@@ -432,25 +529,30 @@ impl Render for Viewer {
                         .child(Editor::new(&doc.editor).appearance(false).readonly(true).size_full().text_size(scale::text()))
                         .into_any_element()
                 } else {
-                    rendered(&view.path, &doc.file.text, &p, cx)
+                    rendered(&view.path, paths.windows(), &doc.file.text, &p, cx)
                 };
-                (body, status(view.markdown, view.line, &view.path, doc), p.ok)
+                (body, status(view.markdown, view.line, extension(paths, &view.path), doc), p.ok)
             }
         };
         let primary = crate::keys::primary_modifier();
         let shortcuts = format!("Esc closes · {primary}+F finds · {primary}+C copies the selection");
-        let reload = view.changed.then(|| {
+        let reloading = view.reloading;
+        let reload = view.stale.map(|stale| {
             let entity = cx.entity().downgrade();
-            let alert =
-                kit::alert(&p, kit::Tone::Attention, "The file changed on disk.").flex().items_center().justify_between().gap(u(8.)).child(
-                    div().relative().flex_none().child(
-                        kit::Button::new("viewer-reload", "Reload")
-                            .on_click(move |window, cx| {
-                                let _ = entity.update(cx, |v, cx| v.reload(window, cx));
-                            })
-                            .render(&p),
-                    ),
-                );
+            let said = match stale {
+                Stale::Changed => "The file changed on disk.",
+                Stale::Unchecked => "The connection was interrupted. Later changes to the file do not show here.",
+            };
+            let alert = kit::alert(&p, kit::Tone::Attention, said).flex().items_center().justify_between().gap(u(8.)).child(
+                div().relative().flex_none().child(
+                    kit::Button::new("viewer-reload", if reloading { "Reloading…" } else { "Reload" })
+                        .enabled(!reloading)
+                        .on_click(move |window, cx| {
+                            let _ = entity.update(cx, |v, cx| v.reload(window, cx));
+                        })
+                        .render(&p),
+                ),
+            );
             div().flex_none().p(u(6.)).child(alert)
         });
         let well = div()
@@ -520,14 +622,25 @@ impl Render for Viewer {
     }
 }
 
-fn status(markdown: bool, requested: Option<u32>, path: &str, doc: &Document) -> SharedString {
+/// A file's name by the rules of the machine that holds it. This PC's are its
+/// own system's: only on Windows does a backslash part the folders.
+fn file_name(paths: crate::SessionPaths, path: &str) -> &str {
+    if paths.is_guest() { paths.leaf(path) } else { Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path) }
+}
+
+/// That name's extension.
+fn extension(paths: crate::SessionPaths, path: &str) -> Option<&str> {
+    file_name(paths, path).rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, ext)| ext)
+}
+
+fn status(markdown: bool, requested: Option<u32>, extension: Option<&str>, doc: &Document) -> SharedString {
     let kind = if markdown {
         "Markdown".into()
     } else {
-        match Path::new(path).extension().and_then(|ext| ext.to_str()) {
+        match extension {
             Some("rs") => "Rust".into(),
             Some("txt") | None => "Text".into(),
-            Some(ext) => ext.to_ascii_uppercase(),
+            Some(ext) => kit::text::visible(&ext.to_ascii_uppercase()),
         }
     };
     let size = doc.file.size.unwrap_or(doc.file.text.len());
@@ -625,7 +738,7 @@ fn read_error(
                 .gap(u(6.))
                 .children((show_editor && error == "not a text file").then(|| editor_button("viewer-error-editor", p, cx)))
                 .child(copy_button("viewer-error-copy", p, cx))
-                .child(folder_button("viewer-error-folder", p, cx)),
+                .children((!paths.is_guest()).then(|| folder_button("viewer-error-folder", p, cx))),
         );
     (body.into_any_element(), footer.into(), color)
 }
@@ -643,7 +756,7 @@ thread_local! {
     static SUPPRESSED_IMAGES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn rendered(path: &str, text: &SharedString, p: &Palette, cx: &mut Context<Viewer>) -> AnyElement {
+fn rendered(path: &str, windows: bool, text: &SharedString, p: &Palette, cx: &mut Context<Viewer>) -> AnyElement {
     let viewer = cx.entity().downgrade();
     let palette = *p;
     let mut table = StyleRefinement::default();
@@ -691,7 +804,7 @@ fn rendered(path: &str, text: &SharedString, p: &Palette, cx: &mut Context<Viewe
             }
         })
         .link_tooltip(move |destination, window, cx| {
-            let label = match markdown_target(destination, &current) {
+            let label = match markdown_target(destination, &current, windows) {
                 Ok(path) => kit::text::visible(&path).into(),
                 Err(reason) => reason.into(),
             };

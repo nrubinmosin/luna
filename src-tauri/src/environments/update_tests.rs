@@ -10,6 +10,8 @@ const FOREIGN: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 thread_local! {
     static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// From this point on no journal is written (store.rs `NO_REPLACE`).
+    static UNWRITABLE_FROM: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 pub(in crate::environments::driver) fn interrupt_at(point: &'static str) {
@@ -17,6 +19,12 @@ pub(in crate::environments::driver) fn interrupt_at(point: &'static str) {
 }
 
 pub(super) fn crash_at_checkpoint(point: &str) {
+    UNWRITABLE_FROM.with(|p| {
+        if p.get() == Some(point) {
+            p.set(None);
+            crate::environments::store::NO_REPLACE.set(true);
+        }
+    });
     CRASH_AT.with(|p| {
         if p.get() == Some(point) {
             p.set(None);
@@ -37,6 +45,8 @@ enum Fault {
     BadHash,
     None,
     Busy,
+    /// Busy, and from then on no journal is written.
+    BusyUnwritable,
     Unreachable,
     Foreign,
     ForeignCandidate,
@@ -311,6 +321,10 @@ impl Fixture {
                 ["exec", "-u", "agent", OLD, _, "inspect"] => Err("inspection interrupted".into()),
                 ["exec", "-u", "agent", OLD, _, "relay-maintenance"] => match r.fault {
                     Fault::Busy => Err("luna relay: maintenance refused: work is still running".into()),
+                    Fault::BusyUnwritable => {
+                        crate::environments::store::NO_REPLACE.set(true);
+                        Err("luna relay: maintenance refused: work is still running".into())
+                    }
                     Fault::Unreachable => Err("luna relay: maintenance refused: no trusted guest core".into()),
                     _ => {
                         r.old = Some(false);
@@ -520,8 +534,8 @@ fn old_crashed_stop_and_remove_use_a_disposable_inspector() {
 #[test]
 fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
     let f = Fixture::new(Fault::LostCore);
-    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs Update or Refresh")));
-    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs Update or Refresh")));
+    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs an update")));
+    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs an update")));
     assert!(f.actions().is_empty());
     f.driver
         .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
@@ -529,7 +543,30 @@ fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
     assert!(f.actions().iter().any(|a| a == "inspect stop"));
     assert_eq!(f.saved().seed_version, seed::VERSION);
     assert!(seed::environment_seed(&f.saved()));
+    assert!(seed::has_this_builds_core(&f.saved()), "else the same update is offered again");
     f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap();
+}
+
+/// An older Luna finished an update of this build: the core stays, the record
+/// of who put it in does not, and the offer that makes has to end.
+#[test]
+fn an_offer_for_the_record_alone_writes_it_and_replaces_nothing() {
+    let f = Fixture::new(Fault::LostCore);
+    for left in [None, Some("another build's")] {
+        let mut store = Store::open(&f.driver.root).unwrap();
+        let entry = &mut store.entries[0];
+        entry.seed_version = seed::VERSION;
+        entry.extra = seed::capabilities(&entry.core_hash);
+        entry.extra.remove("core_build").unwrap();
+        entry.extra.extend(left.map(|mark| ("core_build".to_owned(), mark.into())));
+        store.save().unwrap();
+        drop(store);
+        assert!(settings_row(f.saved(), true).needs_core_refresh);
+        assert_eq!(f.run().unwrap().container_id.as_deref(), Some(OLD));
+        assert!(!settings_row(f.saved(), true).needs_core_refresh);
+        assert!(f.actions().is_empty() && f.saved().update.is_none());
+        assert!(f.run().unwrap_err().contains("no newer"), "nothing is left to do");
+    }
 }
 
 #[test]
@@ -651,6 +688,86 @@ fn interruption_after_rollback_restart_does_not_stop_the_original_again() {
     assert_eq!(f.actions(), actions);
 }
 
+/// What a last write that never succeeds leaves behind can be finished later.
+/// The write is refused here before it is tried (`NO_REPLACE`), so nothing
+/// waits: that Luna tries again while a program holds the file is store.rs's
+/// `a_registry_a_program_holds_open_is_written_once_it_lets_go`, on Windows.
+#[test]
+fn a_rollback_whose_last_write_fails_is_finished_later() {
+    let f = Fixture::new(Fault::Welcome);
+    let initial = f.saved();
+    UNWRITABLE_FROM.set(Some("after-rollback-start"));
+    let why = f.run().unwrap_err();
+    crate::environments::store::NO_REPLACE.set(false);
+    assert!(why.contains("Recovery is required: ") && !why.contains(".."), "{why}");
+
+    // The original runs again and its receipt stands; only the journal is left.
+    let left = f.saved();
+    assert_eq!(left.update.as_ref().unwrap().phase, Phase::RollingBack);
+    assert_eq!((&left.record.container_id, &left.volume_created), (&initial.record.container_id, &initial.volume_created));
+    assert_eq!(f.runtime.lock().unwrap().old, Some(true));
+    let actions = f.actions();
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), actions, "nothing is done in Docker a second time");
+}
+
+/// The guest refused the stop, and neither that nor the end of the update
+/// could be written: the original never stopped, so finishing the update only
+/// drops its journal.
+#[test]
+fn a_refused_stop_that_could_not_be_noted_is_finished_later() {
+    let f = Fixture::new(Fault::BusyUnwritable);
+    let why = f.run().unwrap_err();
+    crate::environments::store::NO_REPLACE.set(false);
+    assert!(why.contains("work is still running. Recovery is required: "), "{why}");
+    let left = f.saved().update.unwrap();
+    assert!(left.phase == Phase::Stopping && left.candidate.is_none());
+
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none() && f.actions().is_empty());
+    assert_eq!(f.runtime.lock().unwrap().old, Some(true));
+}
+
+/// The stop was under way when Luna went: what stops while the recovery looks
+/// was running before, so it is started again.
+#[test]
+fn an_original_that_stops_during_the_recovery_is_started_again() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("after-stop");
+    f.runtime.lock().unwrap().old = Some(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            f.runtime.lock().unwrap().old = Some(false);
+        });
+        assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    });
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), ["stop old", "start old"]);
+}
+
+/// A container that is not the original is not taken for one that still runs.
+#[test]
+fn a_recovery_of_an_unconfirmed_stop_checks_whose_container_runs() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("after-stop");
+    {
+        let mut r = f.runtime.lock().unwrap();
+        (r.old, r.fault) = (Some(true), Fault::WrongLabels);
+    }
+    assert!(f.recover().is_err());
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Stopping);
+    assert_eq!(f.actions(), ["stop old"]);
+}
+
+#[test]
+fn an_error_ends_with_one_period_before_what_follows() {
+    for why in ["It failed", "It failed.", "It failed.\n"] {
+        assert_eq!(sentence(why), "It failed.");
+    }
+}
+
 #[test]
 fn rollback_restart_without_a_candidate_receipt_also_converges() {
     let f = Fixture::new(Fault::None);
@@ -686,20 +803,20 @@ fn stale_update_and_stale_recover_cannot_finish_another_offer() {
         .driver
         .update(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, |_| {})
         .unwrap_err()
-        .contains("already pending"));
-    assert!(f.run().unwrap_err().contains("already pending"));
+        .contains("broke off before"));
+    assert!(f.run().unwrap_err().contains("broke off before"));
     assert!(f
         .driver
         .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &stale, |_| {})
         .unwrap_err()
-        .contains("recovery changed"));
+        .contains("update changed meanwhile"));
     let mut wrong_digest = f.recovery();
     wrong_digest.candidate_digest = stale.candidate_digest;
     assert!(f
         .driver
         .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &wrong_digest, |_| {})
         .unwrap_err()
-        .contains("recovery changed"));
+        .contains("update changed meanwhile"));
     assert_eq!(f.actions(), actions);
     assert!(!actions.contains(&"rm old".into()));
 }
@@ -1361,7 +1478,7 @@ fn remove_keeps_the_original_library_when_a_replacement_receipt_was_lost() {
     assert!(store.entry.lost_candidate() && store.entry.ready);
     drop(store);
     f.runtime.lock().unwrap().fault = Fault::ExportFailed;
-    assert!(f.act(Action::Remove).unwrap_err().contains("Discard"));
+    assert!(f.act(Action::Remove).unwrap_err().contains("without saving its Library edits"));
     assert!(f.runtime.lock().unwrap().volume);
     assert_eq!(f.actions(), ["stop old", "create new"]);
 }
@@ -1520,4 +1637,216 @@ fn forget_after_journal_keeps_a_replacement_data_volume_and_docker_resources() {
         assert!(f.proxy.lock().unwrap().has_projects(&saved));
         assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
     }
+}
+
+/// What Docker says of the engine a replaced image is looked at on.
+#[derive(Clone)]
+struct Shelf {
+    /// Id, image ID, image reference and the environment it belongs to.
+    containers: Vec<(String, String, String, Option<String>)>,
+    /// The environments the volumes there belong to.
+    volumes: Vec<String>,
+    names: Vec<String>,
+    /// The call Docker fails.
+    fails: Option<&'static str>,
+    /// The person removed the image.
+    gone: bool,
+}
+
+/// The registry after `old` was updated to another image, with what else is in
+/// it: the update's own save notes the image it replaced.
+fn updated(old: &Entry, others: &[Entry]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    store.entries.push(old.clone());
+    store.entries.extend_from_slice(others);
+    store.save().unwrap();
+    drop(store);
+    let mut target = Target::open(root.path(), &old.record.id).unwrap();
+    target.entry.record.image_digest = format!("sha256:{}", "9".repeat(64));
+    target.entry.record.image_version += 1;
+    target.entry.image_id = format!("sha256:{}", "8".repeat(64));
+    target.save().unwrap();
+    root
+}
+
+/// The images a look over `shelf` removes after that update.
+fn replaced_on(shelf: &Shelf, old: &Entry, others: &[Entry]) -> Vec<String> {
+    cleaned(shelf, old, updated(old, others).path())
+}
+
+fn cleaned(shelf: &Shelf, old: &Entry, root: &Path) -> Vec<String> {
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let (log, shelf, id, engine) = (removed.clone(), shelf.clone(), old.image_id.clone(), old.record.engine_id.clone());
+    let docker = Docker::scripted(move |args| {
+        if shelf.fails.is_some_and(|call| args.join(" ").starts_with(call)) {
+            return Err("offline".into());
+        }
+        let text = |lines: Vec<String>| Ok(lines.join("\n").into_bytes());
+        match args {
+            ["info", ..] => Ok(engine_fixture(&engine).to_string().into_bytes()),
+            ["container", "ls", "--all", "--quiet", "--no-trunc"] => text(shelf.containers.iter().map(|c| c.0.clone()).collect()),
+            ["container", "inspect", "--format", _, ids @ ..] => text(
+                shelf
+                    .containers
+                    .iter()
+                    .filter(|c| ids.contains(&c.0.as_str()))
+                    .map(|(_, image, reference, owner)| {
+                        let labels = owner.as_ref().map(|id| json!({ (OWNER): id }));
+                        json!([image, reference, labels]).to_string()
+                    })
+                    .collect(),
+            ),
+            ["volume", "ls", "--filter", ..] => text(shelf.volumes.clone()),
+            ["image", "inspect", ..] if shelf.gone => Err(format!("Error response from daemon: No such image: {id}")),
+            ["image", "inspect", .., find] if *find == id => Ok(json!({ "Id": id, "RepoDigests": shelf.names }).to_string().into_bytes()),
+            ["image", "rm", name] => {
+                log.lock().unwrap().push(name.to_string());
+                Ok(vec![])
+            }
+            _ => panic!("unexpected Docker call: {args:?}"),
+        }
+    });
+    let _ = Driver { root: root.into(), docker }.clean_images();
+    let removed = removed.lock().unwrap().clone();
+    removed
+}
+
+fn made(name: &str) -> Entry {
+    let mut made = current_fixture(name);
+    made.record.container_id = Some(OLD.into());
+    made.volume_created = Some(verify_volume(&made, &volume(&made)).unwrap());
+    made.seed_id = Some("d".repeat(64));
+    (made.seeded, made.seed_removed, made.ready) = (true, true, true);
+    record_fixture_sidecar(&mut made);
+    made
+}
+
+fn updated_from() -> (Entry, Shelf, String) {
+    let old = made("work");
+    let name = format!("{}@{}", crate::environments::REPOSITORY, old.record.image_digest);
+    let next = format!("sha256:{}", "8".repeat(64));
+    let owner = old.record.id.as_str().to_owned();
+    let shelf = Shelf {
+        containers: vec![
+            (NEW.into(), next, format!("{}@sha256:{}", crate::environments::REPOSITORY, "9".repeat(64)), Some(owner.clone())),
+            (FOREIGN.into(), format!("sha256:{}", "7".repeat(64)), "postgres:18".into(), None),
+        ],
+        volumes: vec![owner.clone(), owner],
+        names: vec![name.clone(), format!("registry.example/copy@{}", old.record.image_digest)],
+        fails: None,
+        gone: false,
+    };
+    (old, shelf, name)
+}
+
+#[test]
+fn the_replaced_image_goes_by_the_name_luna_pulled_it_by() {
+    let (old, shelf, name) = updated_from();
+    assert_eq!(replaced_on(&shelf, &old, &[]), [name], "a name somebody else gave it stays");
+}
+
+#[test]
+fn a_replaced_image_stays_while_anything_may_need_it() {
+    let (old, shelf, name) = updated_from();
+    let kept = |change: &dyn Fn(&mut Shelf), others: &[Entry], why: &str| {
+        let mut shelf = shelf.clone();
+        change(&mut shelf);
+        assert!(replaced_on(&shelf, &old, others).is_empty(), "{why}");
+    };
+    // Another environment here, stopped or on another engine alike: only what
+    // the list has of it is asked.
+    let mut other = made("other");
+    other.record.engine_id = "another-context".into();
+    kept(&|_| {}, std::slice::from_ref(&other), "another environment is made of it");
+    other.record.image_digest = format!("sha256:{}", "6".repeat(64));
+    kept(&|_| {}, std::slice::from_ref(&other), "one by the image's ID alone");
+    other.image_id = format!("sha256:{}", "5".repeat(64));
+    let mut updating = made("updating");
+    updating.record.image_digest.clone_from(&other.record.image_digest);
+    updating.image_id.clone_from(&other.image_id);
+    updating.update = Some(Journal {
+        phase: Phase::Probing,
+        was_running: true,
+        nonce: "d".repeat(32),
+        image_id: old.image_id.clone(),
+        digest: old.record.image_digest.clone(),
+        version: 2,
+        core_hash: "0".repeat(64),
+        candidate: Some(NEW.into()),
+        control: true,
+        seed_version: 0,
+        extra: Default::default(),
+    });
+    kept(&|_| {}, &[updating], "an update that broke off is going to it");
+    assert_eq!(replaced_on(&shelf, &old, &[other]).as_slice(), std::slice::from_ref(&name), "one made of another image does not hold it");
+
+    let stranger = crate::environments::fresh_id().as_str().to_owned();
+    let container = |image: &str, reference: &str| ("e".repeat(64), image.to_owned(), reference.to_owned(), Some(stranger.clone()));
+    let elsewhere = format!("sha256:{}", "7".repeat(64));
+    kept(&|s| s.containers.push(container(&old.image_id, "x")), &[], "a container uses it, running or not");
+    kept(&|s| s.containers.push(container(&elsewhere, &name)), &[], "a container names it");
+    kept(&|s| s.volumes.push(stranger.clone()), &[], "another Luna's environment has no container to tell by");
+    let mut told = shelf.clone();
+    told.volumes.push(stranger.clone());
+    told.containers.push(container(&elsewhere, "ghcr.io/example/env@sha256:0"));
+    assert_eq!(
+        replaced_on(&told, &old, &[]).as_slice(),
+        std::slice::from_ref(&name),
+        "one whose container is of another image does not hold it"
+    );
+
+    kept(&|s| s.names.remove(0).clear(), &[], "Luna's name is not on it");
+    kept(&|s| s.containers.push(("odd".into(), elsewhere.clone(), "x".into(), None)), &[], "an answer that is no container ID");
+    for call in ["info", "container ls", "container inspect", "volume ls", "image inspect"] {
+        kept(&|s| s.fails = Some(call), &[], call);
+    }
+}
+
+/// The look an update's core did not live to have is had by the next one, one
+/// that kept the image is had again, and what is done is off the list.
+#[test]
+fn a_replaced_image_is_looked_at_until_it_is_gone() {
+    let (old, shelf, name) = updated_from();
+    let root = updated(&old, &[]);
+    let listed = || Store::leftovers(root.path()).unwrap().0.len();
+    let mut held = shelf.clone();
+    held.containers.push(("e".repeat(64), old.image_id.clone(), "x".into(), None));
+    assert!(cleaned(&held, &old, root.path()).is_empty());
+    assert_eq!(listed(), 1, "a container used it");
+    assert_eq!(cleaned(&shelf, &old, root.path()), [name]);
+    assert_eq!(listed(), 0);
+    assert!(cleaned(&shelf, &old, root.path()).is_empty());
+
+    let root = updated(&old, &[]);
+    assert!(cleaned(&Shelf { gone: true, ..shelf }, &old, root.path()).is_empty());
+    assert!(Store::leftovers(root.path()).unwrap().0.is_empty(), "removed by hand, it is not asked after again");
+}
+
+/// Volumes a Forget here left with no container hold no image; nothing is
+/// known of anybody else's. The note of the forgotten one goes with them.
+#[test]
+fn what_a_forget_left_holds_no_replaced_image() {
+    let (old, mut shelf, name) = updated_from();
+    let mut forgotten = current_fixture("forgotten");
+    forgotten.record.engine_id.clone_from(&old.record.engine_id);
+    let id = forgotten.record.id.clone();
+    shelf.volumes.push(id.as_str().into());
+    let root = updated(&old, &[forgotten]);
+    Target::open(root.path(), &id).unwrap().remove().unwrap();
+    let noted = || Store::leftovers(root.path()).unwrap().1.len();
+    assert_eq!(noted(), 1);
+    assert_eq!(cleaned(&shelf, &old, root.path()), [name]);
+    assert_eq!(noted(), 1, "its volumes are still there");
+}
+
+#[test]
+fn a_core_refresh_and_a_rolled_back_update_look_at_no_image() {
+    let (old, ..) = updated_from();
+    let root = tempfile::tempdir().unwrap();
+    let mut target = Target::insert(root.path(), old).unwrap();
+    target.entry.core_hash = "c".repeat(64);
+    target.save().unwrap();
+    let docker = Docker::scripted(|args| panic!("the image is still in use: {args:?}"));
+    Driver { root: root.path().into(), docker }.clean_images().unwrap();
 }

@@ -41,6 +41,7 @@ mod io;
 #[cfg(test)]
 pub(crate) use io::HELD_GAP;
 mod attachment;
+mod copied;
 mod keys;
 pub(crate) mod links;
 mod mouse;
@@ -290,6 +291,8 @@ pub struct TermPane {
     io: Rc<Io>,
     geom: Rc<Cell<Geom>>,
     metrics: Rc<Cell<Option<Metrics>>>,
+    /// Its rows as last drawn; none while it is off the board.
+    pub(crate) drawn: Rc<std::cell::RefCell<element::Drawn>>,
     phase: Phase,
     skills_unhidden: usize,
     /// The core's epoch (models.rs `CoreLink::epoch`) the last start was
@@ -445,6 +448,7 @@ impl TermPane {
             io,
             geom: Rc::new(Cell::new(Geom::default())),
             metrics: Rc::new(Cell::new(None)),
+            drawn: Rc::default(),
             phase: Phase::Waiting,
             skills_unhidden: 0,
             epoch: 0,
@@ -493,6 +497,12 @@ impl TermPane {
 
     pub fn id(&self) -> &str {
         &self.spec.id
+    }
+
+    /// Whether what is typed into it now goes to its session.
+    #[cfg(luna_test)]
+    pub(crate) fn takes_input(&self) -> bool {
+        self.io.takes_input()
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -650,7 +660,7 @@ impl TermPane {
             cx.notify();
             return;
         }
-        if let Ok(spec) = self.models.workspace.read(cx).spec_of(&self.spec.id) {
+        if let Ok(spec) = self.models.workspace.read(cx).spec_of(&self.spec.id, cx) {
             self.spec = spec;
         }
         self.link_start_folder = Self::start_folder(&self.models, &self.spec, cx);
@@ -926,9 +936,12 @@ impl TermPane {
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on {
             self.cancel_osc_copy();
-            crate::diagnostics::keys::detach(self.parser.route());
+            crate::diagnostics::keys::detach(self.parser.route(), "left-pane");
         }
         self.shown = on;
+        if !on {
+            self.drawn.take();
+        }
         if !on && self.scope.session_paths().is_guest() {
             if self.attachment_running() {
                 let id = self.spec.id.clone();
@@ -1269,9 +1282,26 @@ impl TermPane {
         }
         if gap {
             self.start_again("output was missed after the backlog", cx);
-        } else if redraw {
+        } else if redraw && self.shown && !self.shows_parsed(window, cx) {
             cx.notify();
         }
+    }
+
+    /// Whether the screen shows what was parsed already. A key waiting for
+    /// its output to be painted has it then. While it does not, a frame is
+    /// owed, and what comes meanwhile is not compared: a flood of output would
+    /// have the grid copied for each piece.
+    fn shows_parsed(&self, window: &Window, cx: &App) -> bool {
+        let mut drawn = self.drawn.borrow_mut();
+        let focused = self.focus.is_focused(window);
+        // The strip names the target of the link under the pointer, which can
+        // change under the same text.
+        let shows = !drawn.owed && self.link_cell_now(window).is_none() && drawn.shows(&self.parser.term.lock(), self.palette(cx), focused);
+        drawn.owed = !shows;
+        if shows {
+            crate::diagnostics::keys::paint(crate::diagnostics::keys::frame(self.parser.route(), focused && window.is_window_active()));
+        }
+        shows
     }
 
     fn palette(&self, cx: &App) -> &'static colors::TermPalette {
@@ -1373,7 +1403,7 @@ impl TermPane {
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
         if !focused {
             self.cancel_osc_copy();
-            crate::diagnostics::keys::detach(self.parser.route());
+            crate::diagnostics::keys::detach(self.parser.route(), "left-pane");
         }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.io.write(if focused { "\x1b[I" } else { "\x1b[O" });
@@ -1395,7 +1425,7 @@ impl TermPane {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let _input = crate::diagnostics::keys::input_time(0);
+        let _input = crate::diagnostics::keys::input_time();
         if self.take_key(ev, Some(window), cx) {
             cx.stop_propagation();
         }
@@ -1464,11 +1494,11 @@ impl TermPane {
                     && !ev.is_held
                     && !ev.prefer_character_input
                     && mods == (Mods { ctrl: true, ..Mods::NONE })
-                    && ks.key
-                        == match self.spec.provider {
-                            Provider::Claude => "c",
-                            Provider::Codex => "o",
-                        }
+                    // Codex copies the selection on Ctrl+C, its reply on Ctrl+O.
+                    && match self.spec.provider {
+                        Provider::Claude => ks.key == "c",
+                        Provider::Codex => matches!(ks.key.as_str(), "c" | "o"),
+                    }
                     && window.is_some_and(|window| self.can_osc_copy(window, cx));
                 if copy {
                     self.parser.arm_copy();
@@ -1483,26 +1513,68 @@ impl TermPane {
 
     /// The selection's text, if there is any.
     fn selection(&self) -> Option<String> {
-        self.parser.term.lock().selection_to_string().filter(|t| !t.is_empty())
+        copied::text(&self.parser.term.lock()).filter(|t| !t.is_empty())
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_osc_copy();
-        if let Some(text) = self.selection() {
-            self.write_clipboard(text, cx);
-        }
+        self.copy_selection(cx);
     }
 
-    /// `text` onto the host's clipboard, off the window's thread.
+    /// Luna's own selection copied and cleared; false where there is none.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection() else { return false };
+        self.write_clipboard(text, cx);
+        self.parser.term.lock().selection = None;
+        cx.notify();
+        true
+    }
+
+    /// `text`, a selection of the pane's own, onto the host's clipboard, off
+    /// the window's thread. Rows of a screen the CLI draws are said to be
+    /// that once they are there.
     fn write_clipboard(&self, text: String, cx: &mut Context<Self>) {
         self.parser.cancel_copy();
+        // A sign-in pane names no other way: an environment's takes no copy
+        // of the CLI's.
+        let rows = copied::rows(&text, self.mode()).filter(|_| self.login_scope.is_none());
+        let drawn = rows.map(|rows| (rows, self.copies_on_select()));
         let written = self.scope.write_clipboard_text(text);
-        cx.background_spawn(async move {
+        cx.spawn(async move |this, cx| {
             if let Err(e) = written.await {
                 log::warn!("copy: {e}");
+            } else if let Some((rows, copies)) = drawn {
+                let said = copied::notice(rows, copies.await);
+                let _ = this.update(cx, |pane, cx| pane.say_copied(said, cx));
             }
         })
         .detach();
+    }
+
+    /// `copied::copies_on_select` of this pane's chat, as its core tells it.
+    fn copies_on_select(&self) -> impl Future<Output = Option<bool>> + use<> {
+        let provider = self.spec.provider;
+        let started = self.scope.call(cmd::SESSION_PROPERTIES, json!({ "id": self.spec.id }));
+        let today = self.scope.call(crate::panels::cmd::COPY_ON_SELECT, json!({}));
+        async move {
+            let started = started.await.ok().and_then(|v| serde_json::from_value::<Option<crate::dto::SessionProperties>>(v).ok()?);
+            let today = today.await.ok();
+            let started = started.and_then(|chat| chat.launch?.copies_on_select());
+            copied::copies_on_select(provider, started, today.as_ref().and_then(Value::as_str))
+        }
+    }
+
+    /// `said` of a copy in the pane's strip, for a few seconds.
+    fn say_copied(&mut self, said: String, cx: &mut Context<Self>) {
+        let dismiss = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.copy_hint = None;
+                cx.notify();
+            });
+        });
+        self.copy_hint = Some((said, dismiss));
+        cx.notify();
     }
 
     fn can_osc_copy(&self, window: &Window, cx: &App) -> bool {
@@ -1512,6 +1584,23 @@ impl TermPane {
             && window.is_window_active()
             && self.focus.is_focused(window)
             && self.accepts_input(cx)
+    }
+
+    /// A button pressed or the wheel turned anywhere in the window: whatever
+    /// comes next is no longer straight after the selection. The pane's own
+    /// handlers run after this and start from nothing.
+    fn gesture_in_window(&mut self) {
+        self.cancel_osc_copy();
+    }
+
+    /// The pointer moved with a button held, anywhere in the window and
+    /// whether or not the CLI asks for it. A press in this pane has taken a
+    /// selection's evidence back already, so with any left the button is held
+    /// since somewhere else.
+    fn dragged_in_window(&mut self) {
+        if self.cli_selection {
+            self.cancel_osc_copy();
+        }
     }
 
     fn cancel_osc_copy(&mut self) {
@@ -1576,17 +1665,7 @@ impl TermPane {
         let written = self.models.host.write_clipboard_text_if(text, allowed);
         cx.spawn(async move |this, cx| {
             if written.await == Ok(true) {
-                let _ = this.update(cx, |pane, cx| {
-                    let dismiss = cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(4)).await;
-                        let _ = this.update(cx, |pane, cx| {
-                            pane.copy_hint = None;
-                            cx.notify();
-                        });
-                    });
-                    pane.copy_hint = Some((summary, dismiss));
-                    cx.notify();
-                });
+                let _ = this.update(cx, |pane, cx| pane.say_copied(summary, cx));
             }
         })
         .detach();
@@ -1595,14 +1674,11 @@ impl TermPane {
     /// Ctrl+C: a selection is copied and cleared, as in any Windows terminal;
     /// with none it goes on to the session as ^C.
     fn copy_or_interrupt(&mut self, _: &CopyOrInterrupt, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.selection() else {
+        if self.copy_selection(cx) {
+            self.cancel_osc_copy();
+        } else {
             cx.propagate();
-            return;
-        };
-        self.cancel_osc_copy();
-        self.write_clipboard(text, cx);
-        self.parser.term.lock().selection = None;
-        cx.notify();
+        }
     }
 
     /// What the host's clipboard holds, read off the window's thread, typed
@@ -1804,10 +1880,13 @@ impl TermPane {
             .to_owned()
     }
 
+    /// The cell under the pointer while the link modifier is held.
+    fn link_cell_now(&self, window: &Window) -> Option<(usize, usize)> {
+        links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten()
+    }
+
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = (self.links_open() && links::modifier(window.modifiers()))
-            .then(|| self.geom.get().link_cell(window.mouse_position()))
-            .flatten();
+        let cell = self.link_cell_now(window);
         if self.link_cell != cell {
             self.link_cell = cell;
             self.link_preview_scroll = None;
@@ -1815,14 +1894,8 @@ impl TermPane {
         }
     }
 
-    /// The file viewer reads only This PC's files, so a pane of a Docker
-    /// environment offers no file links until it can read the guest's.
-    pub(super) fn links_open(&self) -> bool {
-        !self.models.host.session_paths().is_guest()
-    }
-
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
-        if !self.links_open() || !links::modifier(mods) {
+        if !links::modifier(mods) {
             return None;
         }
         let (col, row) = self.geom.get().link_cell(pos)?;
@@ -1831,7 +1904,7 @@ impl TermPane {
 
     fn file_in_grid(&self, term: &alacritty_terminal::term::Term<parser::Listener>, col: usize, row: usize) -> Option<links::Link> {
         let truncated = self.parser.history_truncated.load(std::sync::atomic::Ordering::Relaxed);
-        links::at(term, col, row, &self.link_start_folder, truncated)
+        links::at(term, col, row, &self.link_start_folder, truncated, self.models.host.session_paths().windows())
     }
 
     fn link_preview_offset(&self, link: &links::Link) -> usize {
@@ -1891,14 +1964,11 @@ impl TermPane {
                 .find_map(|(b, down)| down.then_some(b));
             if self.last_cell != Some((col, row)) && mouse::wants(mode, mouse::Action::Motion, held.is_some()) {
                 let button = held.unwrap_or(mouse::Button::None);
-                if self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row) {
-                    if button == mouse::Button::Left
-                        && let Some(selection) = self.reported_selection.as_mut()
-                    {
-                        selection.dragged = selection.start != (col, row);
-                    } else if self.cli_selection {
-                        self.cancel_osc_copy();
-                    }
+                if self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row)
+                    && button == mouse::Button::Left
+                    && let Some(selection) = self.reported_selection.as_mut()
+                {
+                    selection.dragged = selection.start != (col, row);
                 }
                 self.last_cell = Some((col, row));
             }
@@ -2015,6 +2085,12 @@ impl TermPane {
             self.parser.term.lock().scroll_display(Scroll::Delta(lines));
             cx.notify();
         }
+    }
+
+    /// What the pane's strip says of a copy just made, for the driver.
+    #[cfg(any(test, luna_test))]
+    pub(crate) fn copy_said(&self) -> Option<&str> {
+        self.copy_hint.as_ref().map(|(said, _)| said.as_str())
     }
 
     /// What the pane says over its grid while it waits: never a failure.
@@ -2176,6 +2252,8 @@ impl Focusable for TermPane {
 impl Render for TermPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderTerminal);
+        #[cfg(feature = "shots")]
+        let _part = bench::frames::part(bench::frames::Part::Render);
         self.renders += 1;
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
@@ -2195,7 +2273,6 @@ impl Render for TermPane {
                     .right_0()
                     .px(u(8.))
                     .py(u(2.))
-                    .truncate()
                     .bg(shell.info)
                     .text_color(shell.on_status)
                     .border_b_1()
@@ -2280,6 +2357,7 @@ impl Render for TermPane {
                 marked: self.marked.as_ref().map(|m| m.text.clone()),
                 font_size: FONT_SIZE * crate::scale::current(),
                 palette,
+                drawn: self.drawn.clone(),
                 #[cfg(feature = "shots")]
                 bench: self.bench.clone(),
             })
@@ -2392,7 +2470,7 @@ impl EntityInputHandler for TermPane {
     }
 
     fn replace_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        let _input = crate::diagnostics::keys::input_time(0);
+        let _input = crate::diagnostics::keys::input_time();
         let changed = self.marked.take().is_some();
         if !text.is_empty() {
             self.send_input(text, true, cx);

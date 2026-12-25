@@ -13,4 +13,5 @@ mod manifest_sig;
 pub mod models;
 pub mod oauth;
 pub mod session;
+pub mod theme;
 pub mod trust;

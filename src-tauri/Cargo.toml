@@ -31,7 +31,9 @@ base64 = "0.23"
 jiff = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a settings file Luna edits keeps its keys where the user put them.
-serde_json = { version = "1", features = ["preserve_order"] }
+# A file of someone else's is written back with its keys in place and its
+# numbers to the last digit.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 dirs = "7"
 portable-pty = "0.9"
 # Luna's own requests (src/http.rs) and the updater's: rustls on ring with
@@ -62,6 +64,10 @@ httparse = "1.10.1"
 toml = "1"
 toml_edit = "0.25"
 toml_parser = "1"
+# A skill's front matter (src/library/skill_runs.rs), event by event: it says
+# where a key stands and keeps the same key twice, which serde would not. The
+# version the tree already resolves through the window's crates, no unsafe.
+granit-parser = { version = "1.3", default-features = false, features = ["std"] }
 flate2 = "1"
 tar = "0.4"
 # A terminal emulator in memory, for showing an agent what its helper's
@@ -217,14 +223,27 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
+# Tests run with their dependencies optimized: the window crate's layout tests
+# spend their time in GPUI and what it lays out with. Luna's own crates are
+# built as in any dev build, and debug_assertions and overflow checks stay on
+# everywhere. `cargo build` and clippy use the dev profile, so they are not
+# touched; a first `cargo test`, and one after a dependency moves, compiles
+# longer. A dependency keeps only the debug information a backtrace needs,
+# which takes some of that back.
+[profile.test.package."*"]
+opt-level = 1
+debug = "line-tables-only"
+
 [profile.release]
 strip = true
 lto = true
 codegen-units = 1
 
-# The native window's screenshot harness (scripts/gpui-shots.ps1): optimized
-# as the release is, built in a fraction of its time.
-[profile.shots]
+# The release without its link-time optimization, built in a fraction of its
+# time, for builds nothing ships: the tests and the test build on a PC
+# (scripts/lib.ps1 `Get-TestProfile`), the native window's screenshot harness
+# (scripts/gpui-shots.ps1) and the test Linux core (build-linux-core.ps1 -Test).
+[profile.quick]
 inherits = "release"
 lto = false
 codegen-units = 16

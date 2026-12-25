@@ -1,5 +1,5 @@
-//! The in-app windows over the main one: the library, settings and the
-//! accounts (library/, settings/, accounts/). One is up at a time, over a
+//! The in-app windows over the main one: the library, settings, the accounts
+//! and the environments (library/, settings/, accounts/, environments/). One is up at a time, over a
 //! scrim that keeps the window below from being clicked, the way the page's
 //! dialogs sit over it; Esc or its close button closes it. Each asks the host
 //! for what the page's dialog asks for, by the same commands (`cmd`), and
@@ -17,6 +17,7 @@ mod properties;
 mod tests;
 
 use crate::accounts::AccountsPanel;
+use crate::environments::EnvironmentsPanel;
 use crate::library::LibraryPanel;
 use crate::models::Models;
 use crate::scale::u;
@@ -78,6 +79,20 @@ pub mod cmd {
     pub const LIBRARY_RENAME_INSTRUCTIONS: &str = "library_rename_instructions";
     pub const LIBRARY_DELETE_INSTRUCTIONS: &str = "library_delete_instructions";
     pub const LIBRARY_OPEN: &str = "library_open";
+    /// The Library's own hooks (shared_hooks.rs `Listing`). Each command that
+    /// changes one answers with all of them as they stand then.
+    pub const LIBRARY_HOOKS: &str = "library_hooks";
+    pub const LIBRARY_HOOK_VIEW: &str = "library_hook_view";
+    pub const LIBRARY_HOOK_APPROVE: &str = "library_hook_approve";
+    pub const LIBRARY_HOOK_ACCOUNTS: &str = "library_hook_accounts";
+    pub const LIBRARY_HOOK_SETTLE: &str = "library_hook_settle";
+    pub const LIBRARY_HOOK_LOOK: &str = "library_hook_look";
+    pub const LIBRARY_HOOK_PUT_BACK: &str = "library_hook_put_back";
+    pub const LIBRARY_HOOK_RENAME: &str = "library_hook_rename";
+    pub const LIBRARY_HOOK_REACH: &str = "library_hook_reach";
+    pub const LIBRARY_HOOK_DELETE: &str = "library_hook_delete";
+    pub const LIBRARY_HOOK_SCRIPT: &str = "library_hook_script";
+    pub const LIBRARY_HOOK_SHARE: &str = "library_hook_share";
 
     /// `{}`: `Prefs`, the window's own preferences.
     pub const WINDOW_PREFS: &str = "window_prefs";
@@ -95,6 +110,8 @@ pub mod cmd {
     pub const HELPER_SETTINGS: &str = "helper_settings";
     pub const SET_MAX_HELPERS: &str = "set_max_helpers";
     pub const SET_DELEGATE_AUTO_COMPACT_TOKENS: &str = "set_delegate_auto_compact_tokens";
+    /// `{ on }`: whether chats may read and change Luna's settings; answered as `HELPER_SETTINGS`.
+    pub const SET_AGENT_SETTINGS: &str = "set_agent_settings";
     pub const TRUST_CODEX_HOOKS: &str = "trust_codex_hooks";
     pub const SET_TRUST_CODEX_HOOKS: &str = "set_trust_codex_hooks";
     pub const CODEX_TRUSTED_ROOTS: &str = "codex_trusted_roots";
@@ -104,6 +121,10 @@ pub mod cmd {
     pub const COPY_ON_SELECT: &str = "copy_on_select";
     /// `{ value }`: answered with the value as it then stands.
     pub const SET_COPY_ON_SELECT: &str = "set_copy_on_select";
+    /// `{}`: `WaitingTexts`, what a report ends on when it waits for the person.
+    pub const WAITING_TEXTS: &str = "waiting_texts";
+    /// `{ value }`: answered with the texts as they are then kept.
+    pub const SET_WAITING_TEXTS: &str = "set_waiting_texts";
     pub const CLI_STATUS: &str = "cli_status";
     pub const CLI_VERSIONS: &str = "cli_versions";
     pub const CLI_UPDATE_NOW: &str = "cli_update_now";
@@ -125,6 +146,11 @@ pub mod cmd {
     pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
     pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
     pub const ACCOUNT_HOOKS: &str = "account_hooks";
+    /// `{ accountPath }`: the folders a Claude Code account trusts
+    /// (dto.rs `ClaudeTrustedFolder`).
+    pub const CLAUDE_TRUSTED_FOLDERS: &str = "claude_trusted_folders";
+    /// `{ accountPath, folder }`: whether there was a mark to take back.
+    pub const CLAUDE_UNTRUST_FOLDER: &str = "claude_untrust_folder";
     /// The account's identity with `{ file, revision, change }`
     /// (account_hooks.rs `Change`): what it would do to other hooks.
     pub const ACCOUNT_HOOK_EFFECTS: &str = "account_hook_effects";
@@ -208,6 +234,18 @@ pub mod cmd {
         LIBRARY_RENAME_INSTRUCTIONS,
         LIBRARY_DELETE_INSTRUCTIONS,
         LIBRARY_OPEN,
+        LIBRARY_HOOKS,
+        LIBRARY_HOOK_VIEW,
+        LIBRARY_HOOK_APPROVE,
+        LIBRARY_HOOK_ACCOUNTS,
+        LIBRARY_HOOK_SETTLE,
+        LIBRARY_HOOK_LOOK,
+        LIBRARY_HOOK_PUT_BACK,
+        LIBRARY_HOOK_RENAME,
+        LIBRARY_HOOK_REACH,
+        LIBRARY_HOOK_DELETE,
+        LIBRARY_HOOK_SCRIPT,
+        LIBRARY_HOOK_SHARE,
         WINDOW_PREFS,
         IMPORT_WINDOW_PREFS,
         APP_VERSION,
@@ -216,12 +254,15 @@ pub mod cmd {
         HELPER_SETTINGS,
         SET_MAX_HELPERS,
         SET_DELEGATE_AUTO_COMPACT_TOKENS,
+        SET_AGENT_SETTINGS,
         CODEX_TRUSTED_ROOTS,
         EDIT_CODEX_TRUSTED_ROOT,
         TRUST_CODEX_HOOKS,
         SET_TRUST_CODEX_HOOKS,
         COPY_ON_SELECT,
         SET_COPY_ON_SELECT,
+        WAITING_TEXTS,
+        SET_WAITING_TEXTS,
         CLI_STATUS,
         CLI_VERSIONS,
         CLI_UPDATE_NOW,
@@ -238,6 +279,8 @@ pub mod cmd {
         FORMAT_ACCOUNT_CONFIG,
         WRITE_ACCOUNT_CONFIG_CHECKED,
         ACCOUNT_HOOKS,
+        CLAUDE_TRUSTED_FOLDERS,
+        CLAUDE_UNTRUST_FOLDER,
         ACCOUNT_HOOK_EFFECTS,
         CHANGE_ACCOUNT_HOOK,
         ACCOUNT_CONFIG_DRAFT,
@@ -273,9 +316,9 @@ pub mod event {
 pub(crate) fn reconcile_accounts(models: &Models, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
-        && a.read(cx).belongs_to(models)
+        && let Some(place) = a.read(cx).place_of(models, cx)
     {
-        a.update(cx, |a, cx| a.reconcile(cx));
+        place.update(cx, |place, cx| place.reconcile(cx));
     }
 }
 
@@ -284,22 +327,23 @@ pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut Ap
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if name == event::ACCOUNT_HEALTH {
         if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
-            && a.read(cx).belongs_to(models)
+            && let Some(place) = a.read(cx).place_of(models, cx)
         {
-            a.update(cx, |a, cx| a.reload_accounts(cx));
+            place.update(cx, |place, cx| place.reload_accounts(cx));
         }
         return;
     }
-    if models.host.session_paths().is_guest() {
-        return;
-    }
-    let Some(Open::Settings(s)) = layer.read(cx).open.clone() else { return };
+    let s = match layer.read(cx).open.clone() {
+        Some(Open::Settings(s)) => s,
+        Some(Open::Environments(v)) => return v.update(cx, |v, cx| v.versions_moved(models, cx)),
+        _ => return,
+    };
     match name {
-        event::CLI_STATUS => s.update(cx, |s, cx| s.cli_status(payload.clone(), cx)),
-        // No pass tells of these: Settings → CLIs reads the CLI again, its
+        event::CLI_STATUS => s.update(cx, |s, cx| s.cli_status(models, payload.clone(), cx)),
+        // No pass tells of these: Settings → Updates reads the CLI again, its
         // current version and the versions kept.
         event::CLI_CANARY => match serde_json::from_value::<Provider>(payload["provider"].clone()) {
-            Ok(p) => s.update(cx, |s, cx| s.refresh_cli(p, cx)),
+            Ok(p) => s.update(cx, |s, cx| s.refresh_cli(models, p, cx)),
             Err(e) => log::warn!("{name}: {e}"),
         },
         _ => {}
@@ -423,6 +467,7 @@ pub enum Panel {
     Library,
     Settings,
     Accounts,
+    Environments,
     Properties,
 }
 
@@ -432,12 +477,13 @@ impl Panel {
             Panel::Library => "library",
             Panel::Settings => "settings",
             Panel::Accounts => "accounts",
+            Panel::Environments => "environments",
             Panel::Properties => "properties",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Panel> {
-        [Panel::Library, Panel::Settings, Panel::Accounts, Panel::Properties].into_iter().find(|p| p.name() == name)
+        [Panel::Library, Panel::Settings, Panel::Accounts, Panel::Environments, Panel::Properties].into_iter().find(|p| p.name() == name)
     }
 }
 
@@ -447,6 +493,7 @@ pub(crate) enum Open {
     Library(Entity<LibraryPanel>),
     Settings(Entity<SettingsPanel>),
     Accounts(Entity<AccountsPanel>),
+    Environments(Entity<EnvironmentsPanel>),
     Properties(Entity<properties::PropertiesPanel>),
 }
 
@@ -456,6 +503,7 @@ impl Open {
             Open::Library(v) => v.clone().into(),
             Open::Settings(v) => v.clone().into(),
             Open::Accounts(v) => v.clone().into(),
+            Open::Environments(v) => v.clone().into(),
             Open::Properties(v) => v.clone().into(),
         }
     }
@@ -465,6 +513,7 @@ impl Open {
             Open::Library(_) => Panel::Library,
             Open::Settings(_) => Panel::Settings,
             Open::Accounts(_) => Panel::Accounts,
+            Open::Environments(_) => Panel::Environments,
             Open::Properties(_) => Panel::Properties,
         }
     }
@@ -523,8 +572,11 @@ impl PanelLayer {
         let models = if panel == Panel::Accounts {
             let Some(models) = crate::focused_models(cx) else { return };
             models
-        } else if matches!(panel, Panel::Settings | Panel::Library) {
+        } else if matches!(panel, Panel::Settings | Panel::Library | Panel::Environments) {
             let Some(native) = crate::target_models(&crate::identity::Target::ThisPc, cx) else { return };
+            if panel == Panel::Environments && !native.host.offers_environments() {
+                return;
+            }
             native
         } else {
             self.models.clone()
@@ -534,6 +586,7 @@ impl PanelLayer {
             Panel::Library => Open::Library(cx.new(|cx| LibraryPanel::new(models, layer, window, cx))),
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
+            Panel::Environments => Open::Environments(cx.new(|cx| EnvironmentsPanel::new(models, layer, window, cx))),
             Panel::Properties => {
                 if let Some(id) = models
                     .workspace
@@ -550,10 +603,18 @@ impl PanelLayer {
         });
         let focus = match &self.open {
             Some(Open::Settings(v)) => v.read(cx).focus.clone(),
+            Some(Open::Environments(v)) => v.read(cx).focus.clone(),
             _ => self.focus.clone(),
         };
         focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Where the keyboard goes while a panel is up: `before`, what had it, while
+    /// that is still on the panel, else the panel's frame.
+    fn keyboard(&self, before: Option<&FocusHandle>, window: &Window) -> Option<FocusHandle> {
+        self.open.as_ref()?;
+        Some(before.filter(|f| self.focus.contains(f, window)).unwrap_or(&self.focus).clone())
     }
 
     fn open_properties(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -568,15 +629,17 @@ impl PanelLayer {
     }
 
     /// The keyboard to the panel's frame, as opening it gives it.
-    #[cfg(test)]
-    pub(crate) fn focus_for_test(&self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn take_keyboard(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
     }
 
-    /// Takes the panel down, at once: what asks first has asked already.
+    /// Takes the panel down, at once: what asks first has asked already. The
+    /// keyboard it had goes back as the window finds it lost (root.rs
+    /// `keyboard_lost`).
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open.take().is_some() {
             cx.notify();
+            crate::dialogs::panel_gone(cx);
         }
     }
 
@@ -590,15 +653,20 @@ impl PanelLayer {
             cx.propagate();
             return;
         }
-        let go = match &self.open {
+        if self.may_go(window, cx) {
+            self.close(cx);
+        }
+    }
+
+    /// Whether what is up may go: it asks first where something would be
+    /// lost with it.
+    fn may_go(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match &self.open {
             Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
-            Some(Open::Properties(_)) => true,
-            None => false,
-        };
-        if go {
-            self.close(cx);
+            Some(Open::Environments(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+            Some(Open::Properties(_)) | None => true,
         }
     }
 }
@@ -611,10 +679,57 @@ pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     }
 }
 
-pub(crate) fn settings_open(cx: &App) -> bool {
-    cx.try_global::<Layer>()
-        .and_then(|layer| layer.0.upgrade())
-        .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Settings(_))))
+/// Where the keyboard goes with a panel up and no dialog over it
+/// (`PanelLayer::keyboard`); None while no panel is.
+pub(crate) fn keyboard(before: Option<&FocusHandle>, window: &Window, cx: &App) -> Option<FocusHandle> {
+    cx.try_global::<Layer>()?.0.upgrade()?.read(cx).keyboard(before, window)
+}
+
+/// Whether Environments is up: what it shows of work that went well needs no
+/// notice.
+pub(crate) fn environments_open(cx: &App) -> bool {
+    up(Panel::Environments, cx)
+}
+
+pub(crate) fn up(panel: Panel, cx: &App) -> bool {
+    shown(cx) == Some(panel)
+}
+
+pub(crate) fn any_up(cx: &App) -> bool {
+    shown(cx).is_some()
+}
+
+fn shown(cx: &App) -> Option<Panel> {
+    cx.try_global::<Layer>()?.0.upgrade()?.read(cx).shown()
+}
+
+/// Environments, on the page of the one of that name where there is one. A
+/// panel in the way goes only as Esc would take it.
+pub(crate) fn open_environment(name: Option<String>, window: &mut Window, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    layer.update(cx, |l, cx| {
+        if l.shown() != Some(Panel::Environments) && !l.may_go(window, cx) {
+            return;
+        }
+        l.open(Panel::Environments, window, cx);
+        if let (Some(Open::Environments(v)), Some(name)) = (&l.open, name) {
+            v.update(cx, |v, cx| v.show(&name, cx));
+        }
+    });
+}
+
+/// Settings, on one of its pages, as `open_environment` brings its panel.
+pub(crate) fn open_settings(page: crate::settings::Page, window: &mut Window, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    layer.update(cx, |l, cx| {
+        if l.shown() != Some(Panel::Settings) && !l.may_go(window, cx) {
+            return;
+        }
+        l.open(Panel::Settings, window, cx);
+        if let Some(Open::Settings(v)) = &l.open {
+            v.update(cx, |v, cx| v.show(page, cx));
+        }
+    });
 }
 
 pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window, cx: &mut App) {
@@ -647,12 +762,7 @@ pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window
 pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| {
-            let go = match &l.open {
-                None | Some(Open::Library(_) | Open::Properties(_)) => true,
-                Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-                Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
-            };
-            if !go {
+            if l.shown() != Some(Panel::Library) && !l.may_go(window, cx) {
                 return;
             }
             l.open(Panel::Library, window, cx);
@@ -663,11 +773,86 @@ pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// `panel` from another screen: Accounts on the place `models` is, or one
+/// that is This PC's. A panel in the way goes only as Esc would take it.
+pub(crate) fn open_for(panel: Panel, models: Models, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            if l.shown() != Some(panel) && !l.may_go(window, cx) {
+                return;
+            }
+            l.open(panel, window, cx);
+            if let Some(Open::Accounts(v)) = &l.open {
+                v.update(cx, |v, cx| v.go(models.host.binding().target, cx));
+            }
+        });
+    }
+}
+
+/// Accounts, on the page of one account. What was up has asked already.
+pub(crate) fn open_account(target: crate::identity::Target, account: &crate::library::AccountRef, window: &mut Window, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    layer.update(cx, |l, cx| {
+        l.open(Panel::Accounts, window, cx);
+        if let Some(Open::Accounts(v)) = &l.open {
+            v.update(cx, |v, cx| v.show_account(target, account, cx));
+        }
+    });
+}
+
+/// Accounts, with the form of a new account for the place `models` is.
+pub(crate) fn add_account(models: Models, window: &mut Window, cx: &mut App) {
+    let target = models.host.binding().target;
+    open_for(Panel::Accounts, models, window, cx);
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade())
+        && let Some(Open::Accounts(v)) = layer.read(cx).open.clone()
+    {
+        v.update(cx, |v, cx| v.ask_add(None, Some(target), window, cx));
+    }
+}
+
+/// Library, on the hooks of `account`, `add` with the form of a new one:
+/// Accounts' Hooks. Accounts goes only as
+/// Esc would take it. Called from its own handler, so once that is over.
+pub(crate) fn open_account_hooks(
+    target: crate::identity::Target,
+    account: crate::library::AccountRef,
+    add: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+        layer.update(cx, |l, cx| {
+            if let Some(Open::Accounts(v)) = &l.open
+                && !v.update(cx, |v, cx| v.may_close(window, cx))
+            {
+                return;
+            }
+            l.open(Panel::Library, window, cx);
+            if let Some(Open::Library(v)) = &l.open {
+                v.update(cx, |v, cx| v.show_hooks_of(target, account, add, window, cx));
+            }
+        });
+    });
+}
+
 /// Whether Library is up on Review.
 pub(crate) fn review_open(cx: &App) -> bool {
     cx.try_global::<Layer>()
         .and_then(|l| l.0.upgrade())
         .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Library(v)) if v.read(cx).review_is_open()))
+}
+
+/// A chat changed Luna's settings: the open panel shows them as they now are.
+pub(crate) fn settings_changed(cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    match layer.read(cx).open.clone() {
+        Some(Open::Settings(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
+        Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
+        Some(Open::Library(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
+        _ => {}
+    }
 }
 
 pub(crate) fn incoming(request: Option<&str>, pending: Option<usize>, cx: &mut App) {
@@ -686,7 +871,7 @@ pub(crate) fn incoming(request: Option<&str>, pending: Option<usize>, cx: &mut A
 }
 
 impl Render for PanelLayer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else {
             let Some(request) = &self.library_request else { return div().id("panels") };
             let p = self.models.shell.read(cx).palette();
@@ -712,13 +897,25 @@ impl Render for PanelLayer {
                     .child(crate::kit::button("open-library-review", &p, "Review", true, review)),
             );
         };
+        // A click beside the panel gives the focus to this frame.
+        if self.focus.is_focused(window)
+            && let Open::Library(v) = open
+            && let Some(home) = v.read(cx).approval_focus(cx)
+        {
+            let frame = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if frame.is_focused(window) {
+                    home.focus(window, cx);
+                }
+            });
+        }
         let p = self.models.shell.read(cx).palette();
         div()
             .id("panels")
             .selector(|| "panels".into())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .when(matches!(open, Open::Library(_)), |d| {
+            .when(matches!(open, Open::Library(_) | Open::Environments(_) | Open::Settings(_)), |d| {
                 d.tab_group().on_key_down(|e: &gpui::KeyDownEvent, window, cx| {
                     let key = &e.keystroke;
                     let m = &key.modifiers;
@@ -769,20 +966,26 @@ pub(crate) fn describe(cx: &App) -> String {
 }
 
 /// The driver's lines for the panels (drive.rs, and the shots' scenes):
-/// `panel library|settings|accounts|none`, `select instructions|skill|
-/// system|folder <name>` (the editor focused on it), `new instructions|skill
+/// `panel library|settings|accounts|environments|none`, `environment <verb>
+/// <name>` (environments/view.rs), `trust-folder <environment>` (Settings), `select instructions|skill|
+/// system <name>` (the editor focused on it), `new instructions|skill
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
 /// (the library's folder), `sync`, `menu <id>` (the library's or the
-/// accounts' drop-down open), `library-overview`, `library-problems`,
-/// `library-runs-on` (as the entry picked's link from Placement does),
-/// `library-preview-place <name>|pc`, `library-placement-end`, `compare <system text>`,
-/// `page <key>`, `setting sound on|off`, `setting copy-on-select
+/// accounts' drop-down open), `library-problems`, `library-group
+/// all|instructions|skills|hooks|luna|folders`, `library-rule <environment>|pc
+/// [folder]` (a folder's own choice for the skill picked), `library-check
+/// [chat|lead|helper] [<cli>/<account>] [at=<environment>|pc] [in=<folder>]`
+/// (Check a session), `library-hook <action> [text]` (view/hooks.rs),
+/// `shared-hook <action> [text]` (view/shared.rs),
+/// `library-says` (what the page of the hook that is up says of it, and on
+/// each account, into Luna's log),
+/// `library-page-end`, `library-confirm-layout`, `library-edit <n>` (Review's nth), `compare <system text>`,
+/// `page <key>`, `settings-ask restart|accounts-root|claude|codex [environment]` (a
+/// question of Settings put up), `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
-/// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
-/// `adding` (the add form open), `rename <n>` (the nth account's name in edit),
-/// `delete <n>` (the nth account), `signin <n>` (its login terminal), `yes` (the library's or the accounts'
-/// question up), each doing what its click does. True when the line was one
+/// `update-check`, `update-confirm`, `yes` (the library's question up), and
+/// those of Accounts (accounts/view.rs), each doing what its click does. True when the line was one
 /// of these and its panel is up. No line answers Settings' questions: Luna's update
 /// takes a person's yes.
 #[cfg(any(test, luna_test, feature = "shots"))]
@@ -802,7 +1005,8 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
     }
     let open = layer.read(cx).open.clone();
     match (verb, &open) {
-        ("environment", Some(Open::Settings(v))) => v.update(cx, |v, cx| v.drive_environment(rest, window, cx)),
+        ("environment", Some(Open::Environments(v))) => v.update(cx, |v, cx| v.drive(rest, window, cx)),
+        ("trust-folder", Some(Open::Settings(v))) => v.update(cx, |v, cx| v.drive_trust_folder(rest, window, cx)),
         ("property-section", Some(Open::Properties(v))) => v.update(cx, |v, cx| v.jump(rest, cx)),
         ("property-expand-command", Some(Open::Properties(v))) => {
             v.update(cx, |v, cx| v.expand_command(cx));
@@ -814,7 +1018,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 "instructions" => Sel::Instructions(name.to_owned()),
                 "skill" => Sel::Skill(name.to_owned()),
                 "system" => Sel::System(name.to_owned()),
-                "folder" => Sel::Folder(name.to_owned()),
+
                 _ => return false,
             };
             v.clone().update(cx, |v, cx| {
@@ -879,47 +1083,60 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.update(cx, |v, cx| v.show_incoming(cx));
             true
         }
-        ("library-guest-place", Some(Open::Library(v))) => {
+        ("library-group", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_group(rest, window, cx)),
+        ("library-rule", Some(Open::Library(v))) => {
             let (name, path) = rest.split_once(' ').map_or((rest, None), |(name, path)| (name, Some(path)));
-            v.update(cx, |v, cx| v.drive_guest_place(name, path, window, cx))
+            v.update(cx, |v, cx| v.drive_rule(name, path, window, cx))
         }
-        ("library-runs-on", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_runs_on(window, cx)),
-        ("library-placement-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_placement_end(cx)),
-        ("library-preview-place", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_preview_place(rest, cx)),
+        ("library-check", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_check(rest, cx)),
+        ("library-hook", Some(Open::Library(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.update(cx, |v, cx| v.drive_hook(action, text, window, cx))
+        }
+        ("shared-hook", Some(Open::Library(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.update(cx, |v, cx| v.drive_shared(action, text, window, cx))
+        }
+        ("library-says", Some(Open::Library(v))) => {
+            let said = v.read(cx).hook_told(cx);
+            log::warn!("drive: library-says {said:?}");
+            !said.is_empty()
+        }
+        ("library-confirm-layout", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_layout_question(cx)),
+        ("library-page-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_page_end(cx)),
+        ("library-edit", Some(Open::Library(v))) => match rest.parse::<usize>() {
+            Ok(i) => v.update(cx, |v, cx| v.drive_edit(i, cx)),
+            Err(_) => false,
+        },
         ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
         ("library-accept-all", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept_all(rest == "open", cx)),
         ("library-saved", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_saved(cx)),
-        ("library-overview" | "library-problems", Some(Open::Library(v))) => {
-            v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
+        ("library-problems", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| v.show_layout_problems(cx));
             true
         }
         ("library-create", Some(Open::Library(v))) => {
-            v.clone().update(cx, |v, cx| v.demo_creation(rest, window, cx));
-            true
+            let (kind, name) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.clone().update(cx, |v, cx| v.demo_creation(kind == "skill", name, window, cx));
+            matches!(kind, "skill" | "instructions")
         }
         ("library-split", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.demo_split(cx));
             true
         }
-        ("library-except", Some(Open::Library(v))) => {
-            v.clone().update(cx, LibraryPanel::demo_except);
-            true
-        }
+
         ("yes", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.answer_yes(window, cx));
             true
         }
-        ("yes", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| v.answer_yes(cx));
-            true
-        }
         ("page", Some(Open::Settings(v))) => match crate::settings::Page::ALL.into_iter().find(|p| p.key() == rest) {
             Some(page) => {
-                v.clone().update(cx, |v, cx| v.jump_to(page, false, cx));
+                v.clone().update(cx, |v, cx| v.show(page, cx));
                 true
             }
             None => false,
         },
+        ("settings-ask", Some(Open::Settings(v))) => v.clone().update(cx, |v, cx| v.drive_ask(rest, window, cx)),
         ("setting", Some(Open::Settings(v))) => match rest.split_once(' ') {
             Some(("sound", on)) => {
                 let on = on == "on";
@@ -936,10 +1153,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.toggle_menu(rest, cx));
             true
         }
-        ("menu", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| v.open_parent_menu(rest, cx));
-            true
-        }
         ("compare", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.compare_with_luna(rest.to_owned(), cx));
             true
@@ -952,63 +1165,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.open_update(cx));
             true
         }
-        ("add-account", Some(Open::Accounts(v))) => {
-            let (provider, name) = rest.split_once(' ').unwrap_or((rest, ""));
-            let Some(provider) = Provider::ALL.into_iter().find(|p| p.key() == provider) else { return false };
-            v.clone().update(cx, |v, cx| {
-                v.add_provider = provider;
-                v.add_field_value(name, window, cx);
-                v.create(window, cx);
-            });
-            true
-        }
-        ("signin", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
-            Ok(i) => {
-                v.clone().update(cx, |v, cx| v.sign_in_nth(i, window, cx));
-                true
-            }
-            Err(_) => false,
-        },
-        ("adding", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| v.open_add(window, cx));
-            true
-        }
-        ("edit-account", Some(Open::Accounts(v))) => {
-            let Ok(i) = rest.parse::<usize>() else { return false };
-            v.clone().update(cx, |v, cx| v.edit_nth(i, window, cx));
-            true
-        }
-        ("paste-settings", Some(Open::Accounts(v))) => v.update(cx, |v, cx| v.paste_drive(rest, window, cx)),
-        ("config", Some(Open::Accounts(v))) => {
-            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
-            v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
-        }
-        ("hooks", Some(Open::Accounts(v))) => {
-            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
-            v.clone().update(cx, |v, cx| v.hooks_drive(action, text, window, cx))
-        }
-        ("accounts-target", Some(Open::Accounts(v))) => {
-            v.update(cx, |v, cx| v.pick_target(rest, window, cx));
-            true
-        }
-        ("rename-to", Some(Open::Accounts(v))) => {
-            v.update(cx, |v, cx| v.rename_to(rest, window, cx));
-            true
-        }
-        ("rename", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
-            Ok(i) => {
-                v.clone().update(cx, |v, cx| v.rename_nth(i, window, cx));
-                true
-            }
-            Err(_) => false,
-        },
-        ("delete", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
-            Ok(i) => {
-                v.clone().update(cx, |v, cx| v.ask_delete(i, cx));
-                true
-            }
-            Err(_) => false,
-        },
         ("cli-check", Some(Open::Settings(v))) => match [Provider::Claude, Provider::Codex].into_iter().find(|p| p.key() == rest) {
             Some(provider) => {
                 v.clone().update(cx, |v, cx| v.check_cli(provider, cx));
@@ -1016,6 +1172,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             }
             None => false,
         },
+        (_, Some(Open::Accounts(v))) => v.clone().update(cx, |v, cx| v.drive(verb, rest, window, cx)),
         _ => false,
     }
 }

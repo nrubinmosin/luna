@@ -283,6 +283,29 @@ fn nothing_redraws_while_nothing_happens(cx: &mut TestAppContext) {
     assert_eq!(f.renders(), before);
 }
 
+/// The core hears what the window shows as it comes up, and at each change of
+/// light and dark, not of the choice alone; a core that is down hears it once
+/// it is up.
+#[gpui::test]
+fn the_core_is_told_light_or_dark(cx: &mut TestAppContext) {
+    let mut f = open(cx, ThemePref::System, state(LinkState::Up));
+    let told = |f: &Fixture| f.host.sends_of(cmd::FOLLOW_THEME).iter().map(|a| a["dark"].as_bool().unwrap()).collect::<Vec<_>>();
+    let cycle = |f: &mut Fixture| {
+        f.cx.update(|_, cx| f.models.cycle_theme(cx));
+        f.cx.run_until_parked();
+    };
+    assert_eq!(told(&f), [false]);
+    cycle(&mut f); // Light, as the system is.
+    assert_eq!(told(&f), [false]);
+    cycle(&mut f); // Dark.
+    assert_eq!(told(&f), [false, true]);
+    f.tell(state(LinkState::Down));
+    cycle(&mut f); // The system's light again.
+    assert_eq!(told(&f), [false, true]);
+    f.tell(state(LinkState::Up));
+    assert_eq!(told(&f), [false, true, false]);
+}
+
 #[gpui::test]
 fn the_theme_button_goes_round_and_the_host_keeps_each_choice(cx: &mut TestAppContext) {
     let mut f = open(cx, ThemePref::System, state(LinkState::Up));
@@ -339,6 +362,53 @@ fn restart_asks_the_host_once_and_the_state_tells_the_rest(cx: &mut TestAppConte
     assert_eq!(f.link(), LinkState::Starting);
 }
 
+fn unread(f: &mut Fixture<'_>) -> Option<String> {
+    f.view.read_with(f.cx, |v, cx| v.banner.read(cx).unread_text(cx))
+}
+
+/// Settings the core never read: said by themselves, once it is up, and gone
+/// with the news that they read, which starts a new epoch for what it refused.
+#[gpui::test]
+fn unread_settings_are_said_until_they_read(cx: &mut TestAppContext) {
+    let mut f = open(cx, ThemePref::Light, state(LinkState::Starting));
+    assert_eq!(f.host.calls_of(cmd::SETTINGS_UNREAD).len(), 0, "no core to ask yet");
+    f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+    f.tell(state(LinkState::Up));
+    let text = unread(&mut f).expect("said without a click");
+    assert!(text.contains("settings.json") && text.contains("EOF"), "{text}");
+    // Another reason, as the file is worked on.
+    assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!({ "path": "p", "why": "p: trailing comma" })));
+    f.cx.run_until_parked();
+    assert!(unread(&mut f).unwrap().contains("trailing comma"));
+    // The core's own state comes first.
+    f.tell(state(LinkState::Down));
+    assert_eq!(unread(&mut f), None);
+    f.tell(state(LinkState::Up));
+    assert!(unread(&mut f).is_some());
+
+    let epoch = f.models.core.read_with(f.cx, |c, _| c.epoch());
+    f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+    assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+    f.cx.run_until_parked();
+    assert_eq!(unread(&mut f), None);
+    assert_eq!(f.models.core.read_with(f.cx, |c, _| c.epoch()), epoch + 1);
+}
+
+/// The file repaired while the window's question was on its way: the older
+/// answer does not put the banner back.
+#[gpui::test]
+fn an_answer_about_unread_settings_older_than_their_event_is_dropped(cx: &mut TestAppContext) {
+    let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+    f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+    f.cx.update(|_, cx| {
+        f.models.ask_settings_unread(false, cx);
+        f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+        crate::models::on_event(&f.models, event::SETTINGS_UNREAD, json!(null), cx);
+    });
+    f.cx.run_until_parked();
+    assert_eq!(unread(&mut f), None);
+}
+
 /// The buttons themselves, clicked where they are drawn. Selectors are
 /// recorded only in builds with debug assertions: the Linux tests run these,
 /// the release-built Windows tests do not.
@@ -358,6 +428,83 @@ mod clicks {
         let mut f = open(cx, ThemePref::Light, state(LinkState::Down));
         click(&mut f, "core-restart");
         assert_eq!(f.host.calls_of(cmd::CORE_RESTART).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_unread_settings_file_opens_and_is_tried_again(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+        assert!(f.cx.debug_bounds("settings-open").is_none());
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
+        f.cx.run_until_parked();
+        f.host.fail(cmd::OPEN_TEXT_FILE_EDITOR, Some("no editor"));
+        click(&mut f, "settings-open");
+        assert_eq!(f.host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR), vec![json!({ "path": demo::settings_unread()["path"] })]);
+        assert!(unread(&mut f).unwrap().ends_with("The file did not open: no editor"));
+
+        f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+        click(&mut f, "settings-retry");
+        let text = unread(&mut f).unwrap();
+        assert!(text.contains("still cannot be read") && !text.contains("no editor"), "{text}");
+        f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+        click(&mut f, "settings-retry");
+        assert_eq!(unread(&mut f), None);
+        assert!(f.cx.debug_bounds("settings-retry").is_none());
+    }
+
+    /// The file moved away since: nothing to open, and the defaults only once
+    /// the person was asked. Refused as the file is back, the banner says what
+    /// it is now, and a question still up has nothing left to say yes to.
+    #[gpui::test]
+    fn a_gone_settings_file_offers_the_defaults(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
+        f.cx.run_until_parked();
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
+        f.cx.run_until_parked();
+        assert!(unread(&mut f).unwrap().contains("the file is gone"));
+        let [defaults, retry] = ["settings-defaults", "settings-retry"].map(|b| f.cx.debug_bounds(b).unwrap());
+        assert!(defaults.right() < retry.left() && defaults.top() == retry.top(), "{defaults:?} {retry:?}");
+        assert!(f.cx.debug_bounds("settings-open").is_none());
+        for no in ["defaults-no", "defaults-ask-close"] {
+            click(&mut f, "settings-defaults");
+            assert!(f.cx.debug_bounds("defaults-yes").is_some());
+            f.cx.simulate_keystrokes("enter");
+            assert!(f.cx.debug_bounds("defaults-yes").is_some(), "Enter does not answer it");
+            click(&mut f, no);
+            assert!(f.cx.debug_bounds("defaults-yes").is_none());
+        }
+        assert_eq!(f.host.calls_of(cmd::SETTINGS_DEFAULTS).len(), 0);
+
+        f.host.fail(cmd::SETTINGS_DEFAULTS, Some("it is there again"));
+        f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+        click(&mut f, "settings-defaults");
+        click(&mut f, "defaults-yes");
+        assert!(unread(&mut f).unwrap().contains("EOF"));
+        assert!(f.cx.debug_bounds("settings-defaults").is_none());
+
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
+        f.cx.run_until_parked();
+        f.host.fail(cmd::SETTINGS_DEFAULTS, None);
+        f.host.answer(cmd::SETTINGS_DEFAULTS, json!(null));
+        f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+        click(&mut f, "settings-defaults");
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
+        f.cx.run_until_parked();
+        assert!(f.cx.debug_bounds("defaults-yes").is_none(), "the file is there again");
+        let says = |f: &mut Fixture<'_>| f.cx.update(|_, cx| crate::dialogs::defaults_say(cx)).unwrap().join(" ");
+        let text = says(&mut f);
+        assert!(text.contains("still cannot read it") && !text.contains("goes by it"), "{text}");
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+        f.cx.run_until_parked();
+        let text = says(&mut f);
+        assert!(text.contains("so Luna goes by it") && !text.contains("cannot"), "{text}");
+        click(&mut f, "defaults-no");
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
+        f.cx.run_until_parked();
+        click(&mut f, "settings-defaults");
+        click(&mut f, "defaults-yes");
+        assert_eq!(f.host.calls_of(cmd::SETTINGS_DEFAULTS).len(), 2);
+        assert_eq!(unread(&mut f), None);
     }
 
     #[gpui::test]
@@ -389,7 +536,7 @@ fn the_host_contract_lists_what_the_window_names() {
     for c in [cmd::ENSURE_CLAUDE_SESSION, cmd::ENSURE_CODEX_SESSION, cmd::KILL_SESSION, cmd::SESSION_MODES] {
         assert!(cmd::ALL.contains(&c), "{c}");
     }
-    assert_eq!(cmd::SENT, [cmd::SET_WINDOW_THEME, cmd::WRITE_SESSION, cmd::RESIZE_SESSION, cmd::SAVE_WINDOW_STATE]);
+    assert_eq!(cmd::SENT, [cmd::SET_WINDOW_THEME, cmd::FOLLOW_THEME, cmd::WRITE_SESSION, cmd::RESIZE_SESSION, cmd::SAVE_WINDOW_STATE]);
     for c in [cmd::WINDOW_STATE, cmd::LIST_ACCOUNTS, cmd::SESSIONS_META, cmd::SAVED_TITLE] {
         assert!(cmd::ALL.contains(&c), "{c}");
     }

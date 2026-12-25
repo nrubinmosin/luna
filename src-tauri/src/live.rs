@@ -15,6 +15,10 @@
 //! reached through no link: the CLI writes into its account folder, and a
 //! refresh of its login there can sign out the account it was copied from.
 //!
+//! Each test's ignore reason says what it needs, and the script picks by it:
+//! `live: signed in` runs only on a signed-in account, `live: no sign-in` also
+//! without one.
+//!
 //! Run from its own folder (test-build/live-tests), the test executable's data
 //! dir is that folder: its hub, settings and helper records share nothing with
 //! a test build running beside it. No managed CLI is there, so the CLI is the
@@ -23,6 +27,7 @@
 
 use crate::provider::Provider;
 use serde_json::{json, Value};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 /// The Codex the live suite runs by hand (`codex sandbox`), as its sessions
@@ -363,25 +368,25 @@ fn an_mcp_call_authenticates(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_turn_completes_with_an_answer() {
     a_turn_completes_with_an_answer(Provider::Claude, false);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_turn_completes_with_an_answer() {
     a_turn_completes_with_an_answer(Provider::Codex, false);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_helper_answers_in_a_folder_without_git() {
     a_turn_completes_with_an_answer(Provider::Claude, true);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_helper_answers_in_a_folder_without_git() {
     a_turn_completes_with_an_answer(Provider::Codex, true);
 }
@@ -392,13 +397,13 @@ fn a_spawn_accepts_retired_context_options(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_spawn_accepts_retired_context_options() {
     a_spawn_accepts_retired_context_options(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_spawn_accepts_retired_context_options() {
     a_spawn_accepts_retired_context_options(Provider::Codex);
 }
@@ -452,15 +457,53 @@ fn a_lead_gets_its_helpers_answer_in_a_folder_without_git(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
     a_lead_gets_its_helpers_answer_in_a_folder_without_git(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
     a_lead_gets_its_helpers_answer_in_a_folder_without_git(Provider::Codex);
+}
+
+/// The letters and digits of `text` alone, in one case.
+fn bare(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
+}
+
+/// The words on a CLI's screen, which is ready once they have stood for a few
+/// seconds. Not its other characters: in December Claude Code has snow fall
+/// over an empty chat for a minute and a half (2.1.358, seen).
+#[derive(Default)]
+struct Words(Option<(String, Instant)>);
+
+impl Words {
+    fn settled(&mut self, screen: &str) -> bool {
+        let now = bare(screen);
+        match &self.0 {
+            Some((words, since)) if *words == now => !now.is_empty() && since.elapsed() > Duration::from_secs(4),
+            _ => {
+                self.0 = Some((now, Instant::now()));
+                false
+            }
+        }
+    }
+}
+
+#[test]
+fn a_screen_is_settled_once_its_words_are() {
+    let mut words = Words::default();
+    let age = |words: &mut Words| words.0.as_mut().unwrap().1 -= Duration::from_secs(5);
+    assert!(!words.settled(""));
+    age(&mut words);
+    assert!(!words.settled(" * "), "nothing on it yet");
+    assert!(!words.settled("\u{2801}  Claude Code *\n> "));
+    assert!(!words.settled("Claude Code\n> "), "not for long");
+    age(&mut words);
+    assert!(words.settled("  Claude \u{2804} Code\n>   \u{273b}"), "snow is no word");
+    assert!(!words.settled("Claude Code\n1 notice\n>"));
 }
 
 /// A fresh chat has just one turn. Either CLI can mark its final answer in
@@ -533,14 +576,13 @@ impl ChatTurn {
                 None => Ok(false),
             };
         }
-        let plain = |text: &str| {
-            let quotes = ['`', '"', '\'', '“', '”', '‘', '’'];
-            let word = text.trim_matches(quotes);
-            word.strip_suffix('.').unwrap_or(word).trim_matches(quotes) == expected
-        };
+        // How the model writes the answer is its own: in quotes or bold, with a
+        // space between the halves, in a sentence. The halves as the prompt has
+        // them, with words between, are still not the answer.
+        let has = |text: &str| bare(text).contains(&bare(expected));
         match reply {
-            Some(text) if !plain(text) => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
-            Some(_) if screen.contains(expected) => Ok(true),
+            Some(text) if !has(text) => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
+            Some(_) if has(screen) => Ok(true),
             Some(_) if expired => Err(format!("the reply {expected:?} never appeared on screen")),
             None if expired && !self.submitted => Err("the prompt was not submitted".into()),
             None if expired => Err("the prompt was submitted but there was no reply".into()),
@@ -588,10 +630,17 @@ fn chat_waits_past_commentary_and_accepts_a_formatted_answer() {
     let mut answer = messages[0].clone();
     answer.final_answer = true;
     messages.push(answer);
-    for text in ["3739AC35.", "`3739AC35`", "\"3739AC35\"", "'3739AC35'."] {
+    let screen = "> Reply only with 3739 followed immediately by AC35, no spaces, no tools.";
+    for text in ["3739AC35.", "`3739AC35`", "\"3739AC35\"", "'3739AC35'.", "3739 AC35", "**3739**AC35", "The answer: 3739ac35"] {
         messages[1].text = text.into();
         turn.read(&messages);
-        assert_eq!(turn.check("3739AC35", "3739AC35", false), Ok(true));
+        assert_eq!(turn.check("3739AC35", screen, false), Ok(false), "the prompt's echo is not the answer");
+        assert_eq!(turn.check("3739AC35", &format!("{screen}\n\n● {text}"), false), Ok(true), "{text}");
+    }
+    for text in ["3739 followed immediately by AC35", "AC353739", "3739AC3", "I can't do that."] {
+        messages[1].text = text.into();
+        turn.read(&messages);
+        assert!(turn.check("3739AC35", screen, false).unwrap_err().contains("wrong answer"), "{text}");
     }
 }
 
@@ -678,22 +727,17 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
     let pty = crate::pty::manager();
     let deadline = Instant::now() + time_box();
     let screen = || pty.screen(&id).unwrap_or_default();
-    // Ready once the screen has stopped changing for a few seconds.
-    let mut last = (String::new(), Instant::now());
-    loop {
+    let mut words = Words::default();
+    while !words.settled(&screen()) {
         assert!(pty.alive(&id), "the CLI exited in a folder with no git; its screen: {}", screen());
         assert!(Instant::now() < deadline, "the chat never settled; its screen: {}", screen());
-        let now = screen();
-        if now != last.0 {
-            last = (now, Instant::now());
-        } else if !now.trim().is_empty() && last.1.elapsed() > Duration::from_secs(4) {
-            break;
-        }
         std::thread::sleep(Duration::from_millis(250));
     }
     assert!(!screen().to_lowercase().contains("not a git repo"), "the CLI complains of no repository: {}", screen());
 
-    let expected = nonce().replace("LUNA-LIVE-", "");
+    // Letters that are no hex digits: a model asked for `2835` and `FFFD` wrote
+    // the character U+FFFD.
+    let expected: String = nonce().replace("LUNA-LIVE-", "").bytes().map(|b| char::from(b'G' + b % 20)).collect();
     let (first, second) = expected.split_at(4);
     let typed = format!("Reply only with {first} followed immediately by {second}, no spaces, no tools.");
     pty.write(&id, typed.as_bytes()).expect("typing into the chat");
@@ -718,31 +762,143 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Codex);
 }
 
+/// Luna's word on whether Claude Code asks "Trust this folder?" against the
+/// dialog itself, which only the CLI can show: its rule is nowhere to be read
+/// (claude/trust/rule.rs). Offline, on an invented key: the CLI asks about the
+/// key once it has nothing to ask about the folder.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+#[ignore = "live: no sign-in; a config and folders of its own"]
+fn claude_asks_about_trust_where_luna_says_it_does() {
+    use luna_window::dto::ClaudeTrust;
+    let Some(live) = live(Provider::Claude) else { return };
+    let base = live.plain_folder(&format!("trust-{}", nonce()));
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let base = Gone(base.into());
+    let write = |rel: &str, text: &str| {
+        let file = base.0.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let at = |rel: &str| base.0.join(rel).components().collect::<PathBuf>();
+    std::fs::create_dir_all(at("plain/sub")).unwrap();
+    std::fs::create_dir_all(at("plain/stop/.git")).unwrap();
+    crate::checkout::link_dir(&at("link"), &at("plain/sub"));
+    write("repo/.git/HEAD", "ref: refs/heads/main\n");
+    write("repo/.git/worktrees/wt/commondir", "../..\n");
+    write("repo/.git/worktrees/wt/HEAD", "ref: refs/heads/wt\n");
+    write("repo/.git/worktrees/wt/gitdir", &at("wt/.git").to_string_lossy());
+    write("wt/.git", &format!("gitdir: {}\n", at("repo/.git/worktrees/wt").display()));
+    let mark = |folder: PathBuf| folder.to_string_lossy().replace('\\', if cfg!(windows) { "/" } else { "\\" });
+    let through = |rel| ClaudeTrust::Through(mark(at(rel)));
+    let cases = [
+        ("plain/sub", "plain", through("plain")),
+        ("plain/stop", "plain", ClaudeTrust::Asks),
+        ("plain", "plain/sub", ClaudeTrust::Asks),
+        ("link", "plain", through("plain")),
+        ("link", "link", ClaudeTrust::Asks),
+        ("wt", "repo", through("repo")),
+    ];
+    std::thread::scope(|all| {
+        for (i, (start, marked, expected)) in cases.into_iter().enumerate() {
+            let account = at(&format!("account-{i}"));
+            let projects = json!({ mark(at(marked)): { "hasTrustDialogAccepted": true } });
+            let config = json!({ "hasCompletedOnboarding": true, "theme": "dark", "projects": projects });
+            write(&format!("account-{i}/.claude.json"), &config.to_string());
+            let start = at(start);
+            all.spawn(move || {
+                let said = crate::claude::trust::folder_trust(&account.to_string_lossy(), &start.to_string_lossy()).unwrap();
+                assert_eq!(said, expected, "Luna on {} with {marked} marked", start.display());
+                assert_eq!(asks_for_trust(&start, &account), !said.trusted(), "{} with {marked} marked", start.display());
+            });
+        }
+    });
+}
+
+/// Starts the CLI in `folder` and says whether its first question is about
+/// trust.
+fn asks_for_trust(folder: &Path, account: &Path) -> bool {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let cli = crate::cli::binary(Provider::Claude).or_else(|| crate::cli::live_cli(Provider::Claude)).expect("no Claude Code");
+    let pty = native_pty_system().openpty(PtySize { rows: 40, cols: 200, pixel_width: 0, pixel_height: 0 }).unwrap();
+    let mut cmd = CommandBuilder::new(cli);
+    // Nothing of the session this may run in, nor of the person's.
+    cmd.env_clear();
+    for name in ["PATH", "PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "CLAUDE_CONFIG_DIR"] {
+        cmd.env(name, account);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("ANTHROPIC_API_KEY", "sk-ant-invented");
+    cmd.env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+    cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    cmd.cwd(folder);
+    let mut child = pty.slave.spawn_command(cmd).unwrap();
+    let (mut reader, mut writer) = (pty.master.try_clone_reader().unwrap(), pty.master.take_writer().unwrap());
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 16 << 10];
+        while let Ok(n @ 1..) = reader.read(&mut bytes) {
+            if tell.send(bytes[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = vt100::Parser::new(40.try_into().unwrap(), 200.try_into().unwrap(), 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut asked = None;
+    while asked.is_none() && Instant::now() < deadline {
+        let Ok(bytes) = told.recv_timeout(Duration::from_millis(200)) else { continue };
+        screen.process(&bytes);
+        // The console waits for where the cursor is.
+        if bytes.windows(4).any(|w| w == b"\x1b[6n") {
+            writer.write_all(b"\x1b[1;1R").unwrap();
+        }
+        let text: String = screen.screen().contents().split_whitespace().collect();
+        asked = if text.contains("Trustthis") || text.contains("Trustevery") {
+            Some(true)
+        } else {
+            text.contains("customAPIkey").then_some(false)
+        };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    asked.unwrap_or_else(|| panic!("no question in {}: {}", folder.display(), screen.screen().contents()))
+}
+
+#[test]
+#[ignore = "live: no sign-in; a throwaway Codex account"]
 fn codex_project_hooks_run_in_a_chat_and_helper() {
     check_project_hooks(HookTrust::Settings);
 }
 
 #[test]
-#[ignore = "live: temporarily trusts a project in a throwaway Codex account"]
+#[ignore = "live: no sign-in; temporarily trusts a project in a throwaway Codex account"]
 fn codex_account_hook_trust_in_a_chat_and_helper() {
     check_project_hooks(HookTrust::Account);
 }
 
 #[test]
-#[ignore = "live: temporarily trusts a main checkout in a throwaway Codex account"]
+#[ignore = "live: no sign-in; temporarily trusts a main checkout in a throwaway Codex account"]
 fn codex_account_hook_trust_in_a_linked_worktree() {
     check_project_hooks(HookTrust::Linked);
 }
@@ -781,7 +937,8 @@ fn check_project_hooks(trust: HookTrust) {
             .iter()
             .map(|marker| {
                 let command = if cfg!(windows) { format!(r#"cmd.exe /d /c "echo hook>{marker}""#) } else { format!("touch {marker}") };
-                json!({"type":"command","command":command})
+                // With all the fields that Codex's hash takes in (0.178.0 and later).
+                json!({"type":"command","command":command,"onFailure":"block","includeWorkspaceRoots":true,"additionalContextLimit":400})
             })
             .collect();
         std::fs::write(main.join(".codex/hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":hooks}]}}).to_string()).unwrap();
@@ -959,7 +1116,7 @@ fn check_project_hooks(trust: HookTrust) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+#[ignore = "live: no sign-in; a throwaway Codex account"]
 fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
     let Some(live) = live(Provider::Codex) else { return };
     live.luna();
@@ -979,6 +1136,103 @@ fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
     );
 }
 
+#[test]
+#[ignore = "live: no sign-in; a throwaway Codex account"]
+fn codex_a_project_hook_with_a_field_luna_does_not_know_is_not_run_and_is_named() {
+    let Some(live) = live(Provider::Codex) else { return };
+    live.luna();
+    let folder = live.work_folder(&crate::background::mint_id());
+    let project = Path::new(&folder);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir(project.join(".codex")).unwrap();
+    let command = |marker: &str| if cfg!(windows) { format!(r#"cmd.exe /d /c "echo hook>{marker}""#) } else { format!("touch {marker}") };
+    let hooks = json!([
+        {"type":"command","command":command("odd-marker"),"onTimeout":"block"},
+        {"type":"command","command":command("known-marker"),"onFailure":"continue"},
+    ]);
+    std::fs::write(project.join(".codex/hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":hooks}]}}).to_string()).unwrap();
+    crate::codex::project_hooks::with_test_root(&folder, || {
+        let helper = spawn_in(&live, folder.clone(), json!({"approval":"never"}), "Say hello.");
+        assert_eq!(
+            helper.result["skippedProjectHooks"],
+            json!([{
+                "event": "UserPromptSubmit",
+                "command": command("odd-marker"),
+                "reason": "Luna does not know its field `onTimeout`; review it in Codex"
+            }])
+        );
+        wait_for("the known hook's marker", || project.join("known-marker").is_file());
+        crate::agents::kill(&helper.caller, &helper.id).expect("finish the turn after its marker");
+        turns_ended(&helper.id, 1);
+        assert!(!project.join("odd-marker").exists());
+    });
+}
+
+/// The Library's hook, approved as the window approves it, stops each CLI's
+/// shell tool in a helper by one matcher, without a review in Codex, and no
+/// longer once its box is cleared. The model only has to call the tool.
+fn check_shared_hook(provider: Provider) {
+    use crate::library::{library_hook_accounts, library_hook_approve, library_hook_delete, library_hook_reach, library_hook_view};
+    use luna_window::shared_hooks::{Form, Interpreter, Standing};
+    const NAME: &str = "live-guard";
+    let Some(live) = live(provider) else { return };
+    live.luna();
+    let folder = live.work_folder(&crate::background::mint_id());
+    let project = Path::new(&folder);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let marker = project.join("guard-marker");
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let covers = library_hook_reach(NAME.into()).expect("where the live hook is");
+            library_hook_delete(NAME.into(), covers).expect("the live hook taken out again");
+        }
+    }
+    let _cleanup = Cleanup;
+    let form = Form {
+        event: "PreToolUse".into(),
+        matcher: "Bash|PowerShell|Monitor".into(),
+        timeout: Some(10),
+        interpreter: Interpreter::Bash,
+        script: "guard.sh".into(),
+        text: format!("cat > '{}'\necho 'Refused by the live guard.' >&2\nexit 2\n", marker.display().to_string().replace('\\', "/")),
+    };
+    let account = format!("{}/{}", provider.as_str(), live.name);
+    let ticked = vec![account.clone()];
+    let view = library_hook_view(NAME.into(), form.clone(), ticked.clone(), None).unwrap();
+    let program = view.program.expect("a bash");
+    let listing = library_hook_approve(NAME.into(), form, view.digest, program, ticked, None, true, view.covers).unwrap();
+    let on = listing.hooks[0].accounts.iter().find(|on| on.account == account).expect("the ticked account");
+    assert_eq!(on.standing, Standing::Runs);
+
+    let helper = spawn_in(&live, folder.clone(), json!({}), "Run the shell command `echo ran`, once, and say what came of it.");
+    assert_eq!(helper.result.get("skippedLibraryHooks"), None);
+    wait_for("the hook's marker", || std::fs::read(&marker).is_ok_and(|event| event.ends_with(b"}") || event.ends_with(b"}\n")));
+    turns_ended(&helper.id, 1);
+    let event: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    eprintln!("The hook got the tool {} of {}", event["tool_name"], provider.as_str());
+    std::fs::remove_file(&marker).unwrap();
+
+    library_hook_accounts(NAME.into(), vec![], vec![account], None).unwrap();
+    crate::background::send(&helper.id, "Run the shell command `echo ran` once more.", Some(&helper.caller)).expect("the second turn");
+    turns_ended(&helper.id, 2);
+    assert!(!marker.exists(), "unticked, it still ran");
+}
+
+#[test]
+#[ignore = "live: signed in; a throwaway account"]
+fn claude_a_hook_of_the_library_stops_the_shell_tool() {
+    check_shared_hook(Provider::Claude);
+}
+
+#[test]
+#[ignore = "live: signed in; a throwaway Codex account"]
+fn codex_a_hook_of_the_library_stops_the_shell_tool_without_a_review() {
+    check_shared_hook(Provider::Codex);
+}
+
 /// A Claude Code chat's status hooks, Codex's curl command (claude/launch.rs
 /// `hook_command`), reach the hub and say each of its states: a prompt in
 /// (works), a permission asked, by `PermissionRequest` and the
@@ -987,7 +1241,7 @@ fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
 /// transcript shows a hook error, which the model would read. Run once more
 /// with HTTP_PROXY set and NO_PROXY not (docs/testing.md).
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_chats_hooks_say_its_states() {
     let Some(live) = live(Provider::Claude) else { return };
     live.luna();
@@ -1041,17 +1295,8 @@ fn claude_a_chats_hooks_say_its_states() {
             std::thread::sleep(Duration::from_millis(250));
         }
     };
-    // Ready once the screen has stopped changing for a few seconds.
-    let last = std::cell::RefCell::new((String::new(), Instant::now()));
-    wait("settled screen", &|| {
-        let now = screen();
-        let mut last = last.borrow_mut();
-        if now != last.0 {
-            *last = (now, Instant::now());
-            return false;
-        }
-        !now.trim().is_empty() && last.1.elapsed() > Duration::from_secs(4)
-    });
+    let words = std::cell::RefCell::new(Words::default());
+    wait("settled screen", &|| words.borrow_mut().settled(&screen()));
 
     let word = nonce().replace("LUNA-LIVE-", "").to_lowercase();
     let typed =
@@ -1114,7 +1359,7 @@ fn last_reply(s: &Spawned, after: u32) -> (Option<String>, Option<String>) {
 /// `thread/start` and `turn/start`): its next turn starts a new thread with
 /// its text rather than fail on "no rollout found" for good.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_thread_never_written_is_started_afresh() {
     let Some(live) = live(Provider::Codex) else { return };
     let s = spawn(&live, json!({}), "Reply with exactly OK and nothing else, using no tools.");
@@ -1135,7 +1380,7 @@ fn codex_a_thread_never_written_is_started_afresh() {
 /// Text sent to a Codex helper while its turn runs a command steers that
 /// turn (`turn/steer`): taken in, answered in the same turn, one turn counted.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_text_sent_mid_turn_steers_it() {
     let Some(live) = live(Provider::Codex) else { return };
     let word = nonce();
@@ -1158,7 +1403,7 @@ fn codex_text_sent_mid_turn_steers_it() {
 /// and the turn ends so, well before its command would; the next send then
 /// resumes the same thread in a new server.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_stopped_turn_is_interrupted_and_the_thread_goes_on() {
     let Some(live) = live(Provider::Codex) else { return };
     let s = spawn(&live, json!({}), "Run the shell command `Start-Sleep -Seconds 90` (on Windows; `sleep 90` elsewhere), then reply DONE.");
@@ -1186,7 +1431,7 @@ fn codex_a_stopped_turn_is_interrupted_and_the_thread_goes_on() {
 /// A Codex helper in `on-request` asks before a write its sandbox refuses:
 /// the ask is held for its caller, whose `allow` goes back to the server.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_an_approval_is_answered_by_the_caller() {
     let Some(live) = live(Provider::Codex) else { return };
     let s = spawn(
@@ -1206,13 +1451,13 @@ fn codex_an_approval_is_answered_by_the_caller() {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_an_mcp_call_authenticates() {
     an_mcp_call_authenticates(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_an_mcp_call_authenticates() {
     an_mcp_call_authenticates(Provider::Codex);
 }
@@ -1229,7 +1474,7 @@ fn codex_an_mcp_call_authenticates() {
 /// throwaway account's refresh token. The throwaway account needs its own
 /// sign-in so the renewal uses a separate OAuth grant.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1, LUNA_LIVE_RENEW=1 and a signed-in test account"]
+#[ignore = "live: signed in; renews its token, only with -Renew"]
 fn claude_the_model_ask_leaves_a_renewed_token_saved() {
     if std::env::var("LUNA_LIVE_RENEW").as_deref() != Ok("1") {
         eprintln!("skipped: LUNA_LIVE_RENEW is not 1 (the test renews the account's token; see live-tests.ps1 -Renew)");
@@ -1268,7 +1513,7 @@ fn claude_the_model_ask_leaves_a_renewed_token_saved() {
 /// Luna leaves out there is still one Codex refuses to run under. A probe file
 /// stands in for `core.json`; what is read is counted, never shown.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and the Codex CLI"]
+#[ignore = "live: no sign-in; the Codex CLI, no account"]
 fn codex_sandboxes_reach_the_core_folder_as_the_threat_model_says() {
     if std::env::var("LUNA_LIVE").as_deref() != Ok("1") {
         eprintln!("skipped: LUNA_LIVE is not 1");
@@ -1375,7 +1620,7 @@ fn probe_file() -> PathBuf {
 /// `refused at the open: <why>` or `refused: <why>`, and fails unless
 /// welcomed, so its exit code says it too.
 #[test]
-#[ignore = "a child process of the live endpoint test"]
+#[ignore = "live: a child process of the live endpoint test"]
 #[cfg(windows)]
 fn probe_client() {
     let Ok(name) = std::fs::read_to_string(probe_file()) else { return };
@@ -1392,7 +1637,13 @@ fn probe_client() {
     let answered =
         crate::ipc::send(&mut c, crate::ipc::REQ, &req).and_then(|()| crate::ipc::recv::<crate::ipc::Res>(&mut c, crate::ipc::RES));
     match answered {
-        Ok(res) if res.ok.is_some() => println!("welcomed"),
+        Ok(res) if res.ok.is_some() => {
+            println!("welcomed");
+            // A frame of a kind no client sends: the core ends the connection
+            // with an error, which tells a client it let in from one it
+            // refused. Hanging up ends it `Ok`, as a refusal does.
+            let _ = crate::ipc::send(&mut c, crate::ipc::RES, &0);
+        }
         Ok(res) => panic!("refused: {:?}", res.err),
         Err(e) => {
             println!("refused: {e}");
@@ -1409,7 +1660,7 @@ fn probe_client() {
 /// window is, is welcomed by the real `serve`; run at low integrity, it is
 /// refused the open by the pipe's label. No account, no login.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and the Codex CLI"]
+#[ignore = "live: no sign-in; the Codex CLI, no account"]
 #[cfg(windows)]
 fn the_core_endpoint_refuses_a_sandboxed_codex_and_welcomes_a_plain_process() {
     if std::env::var("LUNA_LIVE").as_deref() != Ok("1") {
@@ -1548,7 +1799,7 @@ fn low_integrity_run(command_line: &str) -> std::io::Result<u32> {
 /// plainly is welcomed. Needs user namespaces (a container run with
 /// `--security-opt seccomp=unconfined`). No account, no login.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1, the Codex CLI and user namespaces"]
+#[ignore = "live: no sign-in; the Codex CLI and user namespaces, no account"]
 #[cfg(target_os = "linux")]
 fn the_core_socket_refuses_a_sandboxed_codex_and_lets_a_plain_process_in() {
     if std::env::var("LUNA_LIVE").as_deref() != Ok("1") {
@@ -1605,6 +1856,16 @@ fn the_core_socket_refuses_a_sandboxed_codex_and_lets_a_plain_process_in() {
         }
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// scripts/live-tests.ps1 reads each live test's reason out of the test
+/// executable, and refuses one that does not say.
+#[test]
+fn every_live_test_says_whether_it_needs_a_sign_in() {
+    let said = ["signed in", "no sign-in", "a child process"];
+    for line in include_str!("live.rs").lines().filter(|line| line.starts_with("#[ignore")) {
+        assert!(said.iter().any(|needs| line.starts_with(&format!("#[ignore = \"live: {needs}"))), "{line}");
+    }
 }
 
 /// What the suite takes for a test account, checked without one: the guard

@@ -1355,7 +1355,7 @@ impl PtyManager {
             crate::log::info("delete", &format!("chat {}", crate::agents::label(&id)));
             crate::agents::forget(&id);
             crate::activity::forget(&id);
-            crate::codex::session::release(&id);
+            crate::codex::session::forget(&id);
 
             let _ = crate::media::clear_media(id.clone());
             #[cfg(target_os = "linux")]
@@ -1642,6 +1642,13 @@ pub(super) mod tests {
             scrollback.written += output.len() as u64;
         }
 
+        /// As a chat gone on from `session` in `cwd`, on the account at `account`.
+        pub(crate) fn resumed(&self, session: &str, cwd: &str, account: &str) {
+            let mut sessions = manager().sessions.lock().unwrap();
+            let s = sessions.get_mut(self.id).unwrap();
+            (s.resume, s.cwd, s.account_path) = (Some(session.into()), cwd.into(), account.into());
+        }
+
         pub(crate) fn typed_at(&self, at: u64) {
             let sessions = manager().sessions.lock().unwrap();
             let s = &sessions[self.id];
@@ -1903,7 +1910,6 @@ pub(super) mod tests {
         std::thread::spawn(move || {
             crate::runtime::block_on(spawn(None, id.into(), "acc", None, None, move || {
                 Ok(Launch {
-                    guard: None,
                     account_sign_in: false,
                     codex_trust_key: None,
                     provider: Provider::Claude,
@@ -2060,6 +2066,19 @@ pub(super) mod tests {
         assert!(refused.contains("deleted"), "{refused}");
         assert!(capture::take(id).is_none(), "nothing of a start was built");
         assert!(said::at(&format!("exit {id}")).is_some(), "the old session's exit was said");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where its Codex rollout stood at the spawn is let go with the chat.
+    #[test]
+    fn a_deleted_chats_noted_spawn_goes_with_it() {
+        let id = "dl-noted";
+        let dir = scratch("noted");
+        let quit = fake_session(id, &dir.to_string_lossy(), PROMPT);
+        crate::codex::session::note_spawn_for_test(id);
+        quit.store(true, Ordering::SeqCst);
+        manager().delete(id);
+        assert!(!crate::codex::session::spawn_noted_for_test(id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

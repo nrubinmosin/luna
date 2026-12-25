@@ -636,6 +636,7 @@ pub(super) fn life_of(e: &Entry) -> crate::activity::Life {
             ..Default::default()
         },
         turns_ended: e.turns_ended,
+        at_prompt: false,
     }
 }
 

@@ -2,6 +2,7 @@
 //! settled or standing, and the turns notices start.
 
 use crate::agents::ask::{ask_of, live};
+use crate::agents::delivery::Reader;
 use crate::agents::lost::{never_started_what, sentence, undelivered_for, undelivered_line, undelivered_text};
 use crate::agents::notifier::{LineEvidence, Settled};
 use crate::agents::owed::{requests_through, Owed, QUEUED_GRACE_MS};
@@ -496,7 +497,7 @@ fn notice_line_inner(
         let (ids, texts): (Vec<_>, Vec<_>) = crate::background::undelivered_snapshot(id, caller, parent).into_iter().unzip();
         if !ids.is_empty() {
             let requests = requests_through(caller, id, o, ended);
-            let file = note_file(id, &undelivered_text(&texts));
+            let file = note_file(Reader(caller), id, &undelivered_text(&texts));
             let lost = undelivered_line(&texts, false, file.as_deref());
             let why = failed.as_deref().map(|why| format!(" {}", sentence(why))).unwrap_or_default();
             let (stopped, stopped_ids) = background_stopped_line(id, caller).unwrap_or_default();
@@ -623,7 +624,11 @@ fn notice_line_inner(
                     (_, Some(line)) if said.requests().len() <= 1 => {
                         format!("it wrote {messages} since your last notice{}: \"{line}\"", answering(&said))
                     }
-                    (_, _) => format!("it wrote {messages} since your last notice{}; {}{quoted}", answering(&said), answer_file(id, &said)),
+                    (_, _) => format!(
+                        "it wrote {messages} since your last notice{}; {}{quoted}",
+                        answering(&said),
+                        answer_file(Reader(caller), id, &said)
+                    ),
                 };
                 let failed = match (failed, halted) {
                     (Some(why), _) => format!(" Its last turn stopped on an error: {}", sentence(&why)),
@@ -735,7 +740,7 @@ fn notice_line_inner(
         // Not answers to several requests, which the file sets apart.
         let inline =
             if lost.is_empty() && failed.is_none() && !cut && replies.requests().len() <= 1 { inline_answer(&replies) } else { None };
-        let file = text.as_deref().filter(|_| inline.is_none()).and_then(|t| note_file(id, t));
+        let file = text.as_deref().filter(|_| inline.is_none()).and_then(|t| note_file(Reader(caller), id, t));
         let span = report_span(&replies);
         *evidence = LineEvidence {
             requests: requests.clone(),
@@ -2488,10 +2493,7 @@ mod tests {
         let (known, o, path) = job_over_helper("jr-s", "jr-c", &format!("{prompt}{result}"));
         let pty = crate::pty::manager();
         // As `wait` puts it for `job_done`.
-        assert_eq!(
-            reply_text("jr-s", &said_since(pty, "jr-s", Provider::Claude, o.cursor), true).as_deref(),
-            Some("Here are the real results.")
-        );
+        assert_eq!(reply_text(&said_since(pty, "jr-s", Provider::Claude, o.cursor)).as_deref(), Some("Here are the real results."));
         // The same as the notice brings: nothing is settled without its report.
         let mut stood = o;
         stood.held = Some((3, now_ms() - BACKGROUND_GRACE_MS));
@@ -2501,7 +2503,7 @@ mod tests {
         assert!(line.contains("it wrote 1 message since your last notice"), "{line}");
         // Nothing since: nothing to hand over, not an old message.
         let (_, o2, path2) = job_over_helper("jr-q", "jr-c", "");
-        assert_eq!(reply_text("jr-q", &said_since(pty, "jr-q", Provider::Claude, o2.cursor), true), None);
+        assert_eq!(reply_text(&said_since(pty, "jr-q", Provider::Claude, o2.cursor)), None);
         for id in ["jr-s", "jr-q"] {
             crate::background::gone_for_test(id);
             forget(id);

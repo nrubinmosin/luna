@@ -1,14 +1,23 @@
 #!/bin/sh
 # Claude Code PreToolUse guard for path rewriting in Git Bash on Windows.
-# LUNA_HOOK_UNAME substitutes for uname -s in the tests.
-case ${LUNA_HOOK_UNAME:-$(uname -s)} in
-    MINGW* | MSYS*) ;;
+# LUNA_HOOK_UNAME substitutes for uname -s in the tests. With no answer from
+# uname the command is judged as Git Bash's.
+case ${LUNA_HOOK_UNAME:-$(uname -s 2>/dev/null)} in
+    MINGW* | MSYS* | '') ;;
     *) exit 0 ;;
 esac
 
+# Read by the shell itself, so that what the command mentions is still known
+# when a tool this leans on is not there.
+input=
+while IFS= read -r line || [ -n "$line" ]; do
+    input="$input$line
+"
+done
+
 # Read the JSON as data so neither shell code nor JSON escapes can be mistaken
 # for another field. Only tool_name and tool_input.command affect the decision.
-decision=$(LC_ALL=C awk '
+decision=$(printf '%s' "$input" | LC_ALL=C awk '
     function take(n,    head) {
         head = substr(json, 1, n)
         json = substr(json, n + 1)
@@ -314,7 +323,43 @@ decision=$(LC_ALL=C awk '
         value("root")
         if (peek() == "" && tool == "Bash" && tolower(command) ~ /docker/ && blocked(command)) print "block"
     }
-' 2>/dev/null) || exit 0
+' 2>/dev/null)
+status=$?
+
+# awk is missing or failed: refuse whatever may be a Docker command, and only
+# that, so that the rest of Bash still works. Only the command's own string
+# counts, as the JSON writes it: not the folder it runs in or its description.
+# Where there is no such string to find, the whole input does.
+if [ "$status" -ne 0 ]; then
+    command=$input
+    case $input in
+        *'"command"'*)
+            rest=${input#*'"command"'}
+            rest=${rest#*'"'}
+            command=
+            # It ends at the first quote that no backslash escapes, which is
+            # one after an even number of them.
+            while :; do
+                part=${rest%%'"'*}
+                command=$command$part
+                [ "$part" != "$rest" ] || break
+                rest=${rest#*'"'}
+                slashes=${part##*[!\\]}
+                [ $((${#slashes} % 2)) -eq 1 ] || break
+                command=$command'"'
+            done
+            ;;
+    esac
+    case $command in
+        *[Dd][Oo][Cc][Kk][Ee][Rr]* | *'\u00'[4-7]*)
+            printf '%s\n' \
+                "The Docker mount guard could not judge this command: awk is missing or failed (exit $status)." \
+                'Run docker from pwsh (the PowerShell tool) instead. Bash still takes commands that do not mention docker.' >&2
+            exit 2
+            ;;
+    esac
+    exit 0
+fi
 
 if [ "$decision" = block ]; then
     printf '%s\n' \

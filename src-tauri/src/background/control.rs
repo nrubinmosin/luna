@@ -798,13 +798,16 @@ pub(super) fn go_on(id: &str) {
 /// Admission is open again after a power-off was called off: the turns it
 /// refused (`requeue_refused`) start on their queued batch. Nothing else
 /// waits with a queue and no turn but what a hold keeps back, which `go_on`
-/// leaves be. Not called in a test build, where a turn it started would be real
-/// (power/ `close`).
-#[cfg_attr(test, allow(dead_code))]
+/// leaves be. The same once settings never read do. In a test, only the
+/// helpers of its own.
 pub fn resume_waiting() {
     let ids: Vec<String> =
         lock().entries.iter().filter(|(_, e)| e.run.is_none() && !e.queue.is_empty()).map(|(id, _)| id.clone()).collect();
     for id in ids {
+        #[cfg(test)]
+        if !crate::agents::sweep_includes(&id) {
+            continue;
+        }
         go_on(&id);
     }
 }

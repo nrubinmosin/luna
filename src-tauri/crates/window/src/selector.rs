@@ -41,6 +41,7 @@ pub mod clips {
 
     thread_local! {
         static CLIPS: RefCell<HashMap<String, Note>> = RefCell::new(HashMap::new());
+        static LINES: RefCell<HashMap<String, (Bounds<Pixels>, Bounds<Pixels>)>> = RefCell::new(HashMap::new());
         static NEXT: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -79,6 +80,28 @@ pub mod clips {
         .size_full()
     }
 
+    /// The same for a line of explanation, which has no selector: what is laid
+    /// out wider than the room it is given is cut off at its end.
+    pub fn line(text: String) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let mask = window.content_mask().bounds;
+                LINES.with(|l| l.borrow_mut().insert(text, (bounds, mask)));
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The lines of explanation drawn since `forget`, each with its bounds and
+    /// the mask it was painted under.
+    pub fn lines() -> Vec<(String, Bounds<Pixels>, Bounds<Pixels>)> {
+        LINES.with(|l| l.borrow().iter().map(|(text, (b, mask))| (text.clone(), *b, *mask)).collect())
+    }
+
     /// The mask `selector` was last painted under.
     pub fn of(selector: &str) -> Option<Bounds<Pixels>> {
         CLIPS.with(|c| c.borrow().get(selector).map(|n| n.mask))
@@ -102,5 +125,6 @@ pub mod clips {
     /// Forgets every note, as a new window opens.
     pub fn forget() {
         CLIPS.with(|c| c.borrow_mut().clear());
+        LINES.with(|l| l.borrow_mut().clear());
     }
 }

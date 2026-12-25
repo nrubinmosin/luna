@@ -10,8 +10,18 @@ function Get-RepoFromUrl([string]$Url) {
     $null
 }
 
-# The ci.yml run for a commit among what `gh run list` returned for a branch:
-# one whose head is $Sha (a full sha, or a prefix of at least 7 characters).
+# The full sha of a commit given by a prefix, from the checkout at $Root; a full
+# one is taken as it is, there or not. $null when the prefix fits no commit there,
+# or several.
+function Resolve-CiSha([string]$Sha, [string]$Root) {
+    if ($Sha.Length -eq 40) { return $Sha.ToLowerInvariant() }
+    $full = git -C $Root rev-parse --verify --quiet "$Sha^{commit}" 2>$null
+    if ($LASTEXITCODE) { return $null }
+    "$full".Trim()
+}
+
+# The ci.yml run for a commit among what `gh run list` returned for a branch, or
+# for the commit: one whose head is $Sha (a full sha, or a prefix of at least 7 characters).
 # Several runs can share a commit (a rerun, a push and a pull request): the
 # newest, by id, is the one that counts. $null when there is none yet. A prefix
 # that fits runs of different commits is refused, naming them.
@@ -256,8 +266,10 @@ function Write-RunFailure($Ctx, $Run, $Jobs, [bool]$Running) {
 # is no $RunId yet), else $null; also $null when the list could not be read. When
 # no run exists yet it sets what was last seen.
 function Get-NewerCiRun($Ctx, [string]$Branch, [string]$Sha, [string]$Short, $RunId) {
-    $runs = Get-CiJson $Ctx 'list' @('run', 'list', '-R', $Ctx.Repo, '--branch', $Branch, '--workflow', 'ci.yml', '--limit', '50',
-        '--json', 'databaseId,headSha,status,conclusion,workflowName,url')
+    # Without a branch GitHub is asked for the commit, by its full sha.
+    $by = if ($Branch) { '--branch', $Branch } else { '--commit', $Sha }
+    $runs = Get-CiJson $Ctx 'list' (@('run', 'list', '-R', $Ctx.Repo) + $by + @('--workflow', 'ci.yml', '--limit', '50',
+            '--json', 'databaseId,headSha,headBranch,status,conclusion,workflowName,url'))
     if ($null -eq $runs) { return $null }
     $runs = @($runs.Json)
     try { $run = Select-CiRun $runs $Sha } catch { Stop-Ci 3 $_.Exception.Message }
@@ -267,7 +279,7 @@ function Get-NewerCiRun($Ctx, [string]$Branch, [string]$Sha, [string]$Short, $Ru
     }
     if (-not $RunId) {
         $newest = @($runs | Sort-Object { [long]$_.databaseId } -Descending | Select-Object -First 1)
-        $Ctx.Last = if ($newest) { "no CI run for $Short on $Branch ($(@($runs).Count) runs there, the newest for $($newest[0].headSha.Substring(0, 8)))" } else { "no CI run on $Branch at all" }
+        $Ctx.Last = if (-not $Branch) { "no CI run for $Short on any branch yet (is it the tip of a push?)" } elseif ($newest) { "no CI run for $Short on $Branch ($(@($runs).Count) runs there, the newest for $($newest[0].headSha.Substring(0, 8)))" } else { "no CI run on $Branch at all" }
     }
     $null
 }
@@ -279,7 +291,7 @@ function Wait-CiRun($Ctx, [string]$Branch, [string]$Sha, [int]$PollSeconds, [boo
     if ($auth.Code) { Stop-Ci 3 "gh is not logged in (run 'gh auth login'):`n$($auth.Out -join "`n")" }
 
     $short = $Sha.Substring(0, [Math]::Min(8, $Sha.Length))
-    Write-Host "Waiting for CI on $Repo, branch $Branch, commit $short (up to $($Ctx.TimeoutMinutes) min)"
+    Write-Host "Waiting for CI on $Repo, $(if ($Branch) { "branch $Branch" } else { 'any branch' }), commit $short (up to $($Ctx.TimeoutMinutes) min)"
     $runId = $null
     $attempt = $null
     $lastPrinted = $null
@@ -290,6 +302,7 @@ function Wait-CiRun($Ctx, [string]$Branch, [string]$Sha, [int]$PollSeconds, [boo
         $found = Get-NewerCiRun $Ctx $Branch $Sha $short $runId
         if ($found) {
             if ($runId) { Write-Host "a newer run for this commit, $($found.databaseId): following it instead of $runId" }
+            elseif (-not $Branch) { Write-Host "run $($found.databaseId) is on branch $($found.headBranch)" }
             $runId = $found.databaseId
             $attempt = $null
             $stoppedPolls = 0

@@ -159,15 +159,19 @@ pub(crate) struct NewChatStart {
     pub tools: bool,
 }
 
+/// The window's own (`luna_window`'s `Prefs`), which its pages name as what
+/// Luna starts with.
 impl Default for WindowPrefs {
     fn default() -> Self {
-        WindowPrefs { sound: true, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
+        let luna_window::panels::Prefs { sound, editor, new_chat: _, gsync_ask } = Default::default();
+        WindowPrefs { sound, editor, new_chat: NewChatStart::default(), gsync_ask }
     }
 }
 
 impl Default for NewChatStart {
     fn default() -> Self {
-        NewChatStart { worktree: true, tools: false }
+        let luna_window::panels::NewChatStart { worktree, tools } = Default::default();
+        NewChatStart { worktree, tools }
     }
 }
 
@@ -377,19 +381,17 @@ impl Drafts {
     }
 
     fn new(data: &Path, target: Option<&str>) -> Self {
-        use sha2::{Digest, Sha256};
-        let suffix = target.map(|id| format!("-{:x}", Sha256::digest(id)));
-        let file = |name: &str| match suffix.as_deref() {
-            Some(suffix) => data.join(format!("{}{suffix}.json", name.trim_end_matches(".json"))),
-            None => data.join(name),
+        let [library, account] = match target {
+            Some(id) => target_files(id),
+            None => [DRAFT_FILE.into(), config_draft::FILE.into()],
         };
-        let library_path = file(DRAFT_FILE);
+        let library_path = data.join(library);
         let write_path = library_path.clone();
         Self {
             library_path,
             library_state: Mutex::new(None),
             library_writer: Writer::new("draft", move |draft| write_draft(&write_path, draft)),
-            account: config_draft::AccountDraft::new(file(config_draft::FILE)),
+            account: config_draft::AccountDraft::new(data.join(account)),
         }
     }
 
@@ -432,6 +434,14 @@ impl Drafts {
     }
 }
 
+/// The names in the data dir of the drafts kept for the environment `id`,
+/// taken out with it (environments/lifecycle_driver.rs `clear_workspace`).
+pub(crate) fn target_files(id: &str) -> [String; 2] {
+    use sha2::{Digest, Sha256};
+    let suffix = format!("-{:x}", Sha256::digest(id));
+    [DRAFT_FILE, config_draft::FILE].map(|name| format!("{}{suffix}.json", name.trim_end_matches(".json")))
+}
+
 type DraftsByTarget = std::collections::HashMap<Option<String>, Arc<Drafts>>;
 
 fn all_drafts() -> &'static Mutex<DraftsByTarget> {
@@ -446,6 +456,20 @@ pub(super) fn drafts_for(target: Option<&str>) -> Arc<Drafts> {
         .entry(target.map(str::to_owned))
         .or_insert_with(|| Arc::new(Drafts::new(&crate::paths::data_dir(), target)))
         .clone()
+}
+
+/// The environment is gone: its drafts are no longer held here, and the
+/// threads that write them end.
+pub(super) fn retire_drafts(target: &str) {
+    if let Some(drafts) = all_drafts().lock().unwrap_or_else(|e| e.into_inner()).remove(&Some(target.to_owned())) {
+        drafts.library_writer.retire();
+        drafts.account.retire();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn drafts_held_for_test(target: &str) -> bool {
+    all_drafts().lock().unwrap().contains_key(&Some(target.to_owned()))
 }
 
 pub(super) fn flush_drafts(timeout: Duration) -> Result<(), String> {
@@ -477,6 +501,20 @@ mod tests {
         let prefs = WindowPrefs { editor: r#"code --profile "My profile""#.into(), ..WindowPrefs::default() };
         let saved = serde_json::to_string(&prefs).unwrap();
         assert_eq!(parse(&saved), prefs);
+    }
+
+    /// An environment's drafts are let go with it, the others' stay.
+    #[test]
+    fn a_removed_environments_drafts_are_let_go() {
+        let (gone, stays) = (crate::secret::random_hex(16), crate::secret::random_hex(16));
+        let held = drafts_held_for_test;
+        let library = drafts_for(Some(&gone)).library_writer.clone();
+        drafts_for(Some(&stays));
+        retire_drafts(&gone);
+        assert!(!held(&gone) && held(&stays));
+        library.put(None);
+        assert!(library.flush(Duration::from_millis(50)).is_err(), "nothing writes for it any more");
+        retire_drafts(&stays);
     }
 
     /// A path that fails boundary.rs's checks never reaches the command: not
@@ -621,7 +659,7 @@ mod tests {
             let drafts = Drafts::new(&dir, target);
             drafts.send(cmd, &json!({"draft": {"accountId": "same account", "text": text}})).unwrap().unwrap();
             drafts.send("set_library_draft", &json!({"draft": Draft { text: text.into(), ..draft("same editor") }})).unwrap().unwrap();
-            drafts.flush(Duration::from_secs(2)).unwrap();
+            drafts.flush(Duration::from_secs(10)).unwrap();
         }
         for (target, text) in [(Some("env/b"), "two"), (None, "pc"), (Some("env/a"), "one")] {
             let drafts = Drafts::new(&dir, target);

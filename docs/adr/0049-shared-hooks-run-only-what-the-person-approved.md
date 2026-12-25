@@ -1,7 +1,7 @@
 # ADR-0049: A shared hook runs only what the person approved in the window
 
 - **Status:** Accepted
-- **Date:** 2026-12-23
+- **Date:** 2026-12-23, amended 2026-12-24 ([below](#amendments))
 
 ## Context
 
@@ -82,11 +82,22 @@ This PC.
 In this order: one sentence (which accounts, what event, the matcher as it is
 written, which places, "without asking", and for each place whether Codex asks
 in sessions Luna starts there), saying where Codex ignores the matcher; the
-exact command for each CLI; the whole script, with changes since the approved
-version marked. In all three, lines wrap, invisible characters are escaped and
-long runs of spaces are counted, as in the approval dialog (`show`), applied to
-a script line by line with its tabs kept. **Let it run** opens at the script's
-end. The script is UTF-8 text of at most 64 KiB.
+exact command for each CLI; the whole script. For each fact that differs from
+the approved version (the event, the matcher, the timeout, the interpreter with
+its path, each command) the old one stands beside the new, and in the script
+the lines that went and came are marked. What no line shows, other line endings
+or a final line break, is said in words. In all three, lines wrap, invisible
+characters are escaped and long runs of spaces, tabs and blank lines are
+counted, applied to a script line by line. The lines of a script have numbers,
+and what a long one goes on with has none. **Let it run** opens at the script's
+end, which the keyboard reaches too, by the rule of
+[ADR-0050](0050-a-chat-gives-nothing-without-a-click.md). The script is UTF-8 text of at most
+64 KiB.
+
+Every account that gets the hook by the yes is named, one that is away
+included, as the core gives them with the view. The window sends back what it
+showed, and **the core refuses the yes where it would now do something else**
+in any of them. A deletion is asked and held to the same way.
 
 The core reads the script once, and shows, hashes and saves those bytes. **The
 yes names all that decides the command**, and Luna writes no command that the
@@ -119,12 +130,23 @@ written into each account. *From the Library folder an unread edit would run.
 In the account folder every account needs a copy. At one fixed path an approval
 in Codex would carry over to new bytes.*
 
-- The folder is private to this user. A pass checks each version in use: other
-  bytes or an extra file, and it is written again from the Library folder if
-  that still holds the approved version. If not, the entries come out and the
-  page asks for a new yes.
-- **Versions are not swept**: a session started outside Luna may still hold a
-  path, and a version is small.
+- The folder is private to this user. A pass checks each version in use. An
+  extra file is taken away, and one that does not go leaves the entry, while
+  Codex gets no grant; other bytes are written again from the Library
+  folder if that still holds the approved version. If not, the entries come out
+  and the page asks for a new yes.
+- **An entry comes out only on proof**: its files are read and are not those
+  approved, or the Claude Code on record is too old for it. A read that fails,
+  or a program not found just now, leaves it. *A scanner that holds a file for a
+  moment must not take a guard out.* The log names each one that comes out, the
+  account and why.
+- **A version goes 90 days after it was last in an account's file**, unless a
+  hook has it approved, an account's record or its hook files name it, whoever
+  wrote that, or a session that Luna runs has been on one of its accounts since
+  before then. The files are those of every account under the accounts' folder
+  and under each such folder before it where Luna wrote; if one cannot be read,
+  the version stays. *At once would break a session started outside Luna, which
+  may still hold the path; never would let them pile up.*
 
 **The command.** Luna builds it from an interpreter (`bash`, `sh`, `pwsh`,
 `powershell`, `python`, `node`), its own flags and the script's path. Only
@@ -143,7 +165,8 @@ PowerShell gets flags: `-NoProfile -NonInteractive -ExecutionPolicy Bypass
   Codex: no PowerShell found".
 - **Script names** are up to 64 of `A-Z a-z 0-9 . _ -`, start with a letter or
   digit, do not end in a dot, and are neither `hook.json` nor a Windows device
-  name, in any case.
+  name, in any case. For PowerShell they end in `.ps1`: any other makes it end
+  with an error of its own, which refuses nothing.
 - **Full paths** of both are refused, for both CLIs, if they have `"`, a
   control character or anything that `plain` in `hooks/script.rs` refuses (`$`,
   `%`, `` ` ``, `!`, curly quotes and others), which itself lets `"` through.
@@ -191,7 +214,11 @@ conflict: Luna leaves the file alone and shows it under **N to fix**, with
 
 A deleted entry is a conflict too; a session that makes one could switch all
 hooks off as well. If the person added a handler to Luna's group, taking Luna's
-out first says what Codex will do to the other, as the editor does.
+out first says what Codex will do to the other, as the editor does. So does
+putting another approved version in its place: it waits, and the person applies
+it from the row with the effects named. **Until then the version before runs
+on**, and Luna goes on granting it in Codex. *It had its yes too, and granting
+only the newest would leave the session without either.*
 
 **Copies between accounts.** Shared settings and **Paste from…** leave out
 Luna's entries and keep the target's own. **Accounts → Hooks** marks an entry
@@ -208,7 +235,8 @@ After the Library's pass (chats plan their grants before it today,
 process's one `-c hooks.state` table only if
 
 - it is still ticked for this account, and its entry is found once, just as
-  written, and is what the yes covers, the interpreter's path included;
+  written, and is what the yes covers, the interpreter's path included, or what
+  the yes before it covered while the newer version waits to be written;
 - the script it names, read without following links, still gives its digest;
 - Codex loads the file, by both `read_events` and `not_loaded`, since one
   malformed hook drops them all;
@@ -264,7 +292,7 @@ What Luna adds or changes without a click (for an account or environment that
 is back) is what was approved and ticked, and waits for a free account. Taking
 out never waits.
 
-The dialog says how many sessions run: Claude Code's follow at their next turn,
+The dialog names the accounts where sessions run: Claude Code's follow at their next turn,
 Codex's keep the old version until they start again. One that reloads its
 config before that asks about the new version, which its grant does not cover.
 
@@ -273,7 +301,11 @@ config before that asks about the new version, which its grant does not cover.
 **Share…** on an own hook opens the form filled in from it, with the script
 read from its path and the accounts with an equal hook ticked. After the yes
 Luna's entry takes the old one's place **in one write per account**; where the
-old one shares a group, it goes and Luna's group is added at the end. That is
+old one shares a group, it goes and Luna's group is added at the end. What is
+replaced is the hook as it was when the person shared it, by its event, matcher
+and content, whatever they then change in the form. If it changed since, the yes
+is refused. Another hook of the account with that script stays, and the view
+says that both run. That is
 refused where Codex would change its mind about another hook. Share is offered
 for a command that is one interpreter from the list and one script by its full
 path. **It is refused, naming the field, for any field of the handler or its
@@ -296,10 +328,19 @@ This PC sends each environment, beside the shared settings
 and takes out what it no longer names, so no script can hold back a removal,
 and each transfer stays below the 512 KiB limit there. A hook that the list
 names in another version keeps its old entry until the new script has arrived
-and been checked, so an update leaves no gap. Digests and names are checked
+and been checked, so an update leaves no gap. Each hook has an id that it keeps
+under every name and version, and the environment files its entries by that. By
+name, one hook deleted and another renamed to its name between two lists would
+lose or double an entry. An entry whose version another hook of the list has
+now goes to that one. Of several copies of one entry all but the first come
+out, since nobody there can be asked. Digests and names are checked
 again on arrival. An older core is sent neither, by a capability tied to its
-build, and the page says "Refresh dev-box first". Back comes one code from a
-fixed list for each hook, never text. A core in an environment refuses the
+build, and the page says "Update dev-box first"; a tick there can be cleared all
+the same. Back comes one code from a
+fixed list for each hook and account, never text, and the page says that a hook
+runs there only while the newest answer has such a code. This PC notes what it
+is about to send before it does, so an entry that a lost answer leaves open
+stays on the page and in what a deletion names. A core in an environment refuses the
 commands that approve or tick a hook, as it does `library_set_runs_on`
 (`shared_account_command`).
 
@@ -312,13 +353,21 @@ Codex confines, not against the agent's user, who can change what is checked. A
 hook there guards against mistakes, not against the agent, and the place's tick
 says so.
 
+The ticks are This PC's, by the environment's id and the account's name there.
+The page settles nothing inside an environment beyond the tick: an entry changed
+by hand there, or an equal hook of the account's own, is left as it is and shown
+with the file it is in and what to do. An account renamed inside starts unticked
+under its new name, and the entry it brought along is taken out, or shown where
+it cannot be.
+
 ### 8. Taking away
 
 - **A tick cleared or a hook deleted:** the entries go at once, in a stopped
   environment before its first session. A deleted hook's folder goes to
   `library-backups`.
 - **An account off the list** keeps its entries and they go on running; Luna
-  tidies up once it is back. **A renamed one** keeps them too, and its ticks
+  tidies up once it is back. The hook's page and a deletion name it until then.
+  For one that never comes back, **Forget it** drops Luna's record of it. **A renamed one** keeps them too, and its ticks
   and index record move with it; outside Luna Codex asks again, since its key
   has the file's path in it.
 - **An older Luna** ignores `hooks/` and `library-hooks`. Entries go on as the
@@ -336,8 +385,11 @@ says so.
   for one Codex start if the file changes between Luna's check and Codex's
   reading, which no helper's result names. The action then goes on. The page
   says what it can see; the session does not.
-- **Uninstalled with its data**, Luna leaves entries that name scripts that are
-  gone. The uninstaller has to say so.
+- **Uninstalled**, Luna leaves the entries and `library-hooks`, whatever the
+  uninstaller's box says, so the hooks go on running and nothing of
+  Luna's is left to change them. The uninstaller asks before it removes
+  anything, for entries kept as an account's own too, since those run the same
+  scripts. **Cancel** is its default.
 - **The yes is Luna's rule, not the system's.** An unconfined process of this
   user can write `settings.json`, the index, or act as the window (R3 in the
   [threat model](../security/threat-model.md)). A confined session can do
@@ -377,6 +429,115 @@ seen in a `stream-json` session, the save as an "always allow" rule); Linux,
 macOS and environments; a Codex chat taking up a change after `/hooks`, and the
 grant in a chat's terminal (seen in `app-server` and `exec`); live reload on
 the oldest versions Luna runs (2.1.325, 0.169.0).
+
+## Amendments
+
+**2026-12-24, what a skill's folder can run.** Section 1 holds for a skill too:
+it can carry hooks of its own, or a plugin that has some
+([what the CLIs do with them](../cli-compatibility.md#what-a-skills-folder-can-run)).
+
+- **No session adds or changes them**, in `luna_library_propose` or from an
+  environment: `hooks` in the front matter of any `SKILL.md` in the folder, and
+  the files of a Claude Code plugin (`.claude-plugin` at the folder's top, and
+  every JSON file beside it), whatever the case or escapes they are spelled
+  with. The session is told to leave them out and tell the operator. In Review
+  such an edit can only be rejected.
+- **Front matter that cannot be read is refused to a session**, where the edit
+  adds or changes it, with a sentence saying how to write it plainly. For the
+  person, whose own front matter it may be, Review only warns.
+- **What only needs a look is named** above the diff, and **Accept all** leaves
+  it for a single **Accept**: `allowed-tools`, `context: fork`, commands that the
+  text runs as it loads, tools that Codex may add as an MCP server, a changed
+  file that any of these can run, and front matter that cannot be read. Where
+  the names do not fit in the window, **Accept** waits until their end has been
+  in view.
+- **Nothing of it is left out unsaid.** Each is named by itself, the changed
+  files past six by their number. An edit with more than 64 others is refused.
+  Luna's words, the file's path in quotes and the skill's own words stand apart,
+  and a value too long to show says how much more there is. A value of several
+  lines stays so, and what would not show in it is spelled out. Where a value is
+  cut or spelled out, the diff shows every line of that file. Of a file's commands
+  only those count that the edit brings or changes.
+- **Only what an edit adds or changes counts.** The text of a skill with hooks
+  can still be edited by a session.
+- **The person's own hand is free.** What they put into the Library folder or
+  write in the window is laid out as before, and the skill's page names it. So
+  is what a session with write access to that folder puts there: that is R3 in
+  the threat model, as for all of the Library's text.
+- **Front matter is read as YAML, and only where it can be read one way.**
+  *Options: matching text; a YAML parser's result taken as it is; a parser, and
+  a refusal of what two readers may take differently.* The third. Matching text
+  took harmless descriptions for hooks and missed an escaped key. A parser alone
+  would differ from the CLI's in some corner. So these count as "cannot be read":
+  anchors, aliases, tags and `<<`, the same key twice, a line at the margin that
+  starts no key, line breaks only some readers know, more than 64 KB or 32
+  levels. So does a comment after the value of `hooks`, `allowed-tools`,
+  `context` or `dependencies`, though what the value says is named as well. An
+  anchor or a tag before the text of any other key is passed over: a description
+  may open with `&` or `!`. Text that is no YAML, such as
+  `description: Git hooks: a && b` or `description: **Bold** text`, is read
+  with its values in quotes, as Claude Code does on its second try; a value there
+  that opens with a quote and does not end with it cannot be read. The parser,
+  `granit-parser`, was already in the tree and has no unsafe code.
+- **A changed file is named only if something can run it.** Not for
+  `allowed-tools` with commands such as `git` or `ls`, which start a file of the
+  skill only by unusual options. A Markdown file or a picture counts where a
+  command names it. So with `Bash(sh *)` a change to `steps.md` is not named,
+  though `sh` could be given it.
+
+**2026-12-24, with the core on This PC.** The operator decided that nothing Luna
+keeps may pile up without end while what is in use stays: versions are swept
+(3). The 90 days count from when a version was last *in* an account, so it is
+noted both when it is written in and when it comes out. Counted from the
+writing alone, a hook approved four months ago and replaced today would lose
+its script under a Codex session that still has it.
+
+Settled while it was built:
+
+- **Share (6)** also takes `python3`, an interpreter by its full path, and any
+  of Luna's own flags for PowerShell. The view shows the command that comes
+  instead.
+- **Luna runs a copy**, with nothing beside it. The view warns of a script that
+  names its own folder (`$0`, `BASH_SOURCE`, `__file__` and the like).
+- **Which `bash`:** the view shows its full path, and says that it is Git's
+  and not WSL's.
+- **Events of one CLI** are allowed. The other CLI's accounts get no entry, and
+  the row says why.
+- **Tool names in Codex** (0.180.0, source): a matcher of names joined by `|`
+  is compared name by name. Its shell tool goes by `Bash`, so
+  `Bash|PowerShell|Monitor` reaches it by the first. `Edit` and `Write` reach
+  `apply_patch`, and the script is told that name. The view says both.
+- **An older Claude Code on record** takes the entries out; none on record only
+  keeps new ones from being written, so that a gap in Luna's notes removes no
+  guard.
+- **An entry kept as the account's own** still names Luna's script. Ticking the
+  account again asks about it first, since both would run.
+- **New accounts:** one made or renamed to a name that has ticks from an
+  account deleted outside Luna starts without them.
+- **A version is one hook's alone.** A hook whose form and script equal those of
+  another is refused, naming that one; so is one that a deleted hook still has
+  in an account. *Two hooks would have the same entry there: neither could take
+  it out without the other's, and each would keep the other's in place.*
+- **A rename moves only the name.** The digest does not hold it, so no yes is
+  asked for and nothing changes in the accounts.
+- **Whatever names a path under `library-hooks`** counts as such an entry, in
+  another version or another data folder too, and with no index to tell of it.
+  Copies between accounts leave it out by the path alone, and put the target's
+  own back with every field of the hook and its group. Where that cannot be
+  done, the copy is refused and names the hook.
+- **Moved by hand** between `config.toml` and `hooks.json`, unchanged, an entry
+  is still Luna's.
+- **A program that is missing today** (PowerShell for Codex, a version on record
+  for Claude Code) is said beside the command that comes once it is there. The
+  entry is then written without another yes, since the view showed it.
+- **Ticks** are sent as those set and those cleared, and a yes only adds to
+  them: a window that shows an older state unticks nothing.
+- **An index that does not read** stops every change of a hook, and with it
+  making, renaming and deleting accounts, whose ticks could not follow. The
+  message names the file and says what to do. Copies between accounts go on.
+- **A clock set far ahead** once ends the 90 days early. What an account's file
+  or a session of Luna's has stays all the same; only a session started outside
+  Luna can lose the script of a version replaced since.
 
 **Decided by the operator on 2026-12-23:** sessions on This PC may not propose
 a hook, for now; an entry changed or deleted by hand is left and asked about;

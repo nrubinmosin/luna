@@ -93,11 +93,6 @@ impl Outbox {
 }
 
 static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
-/// Events no window was there to take that the next one must still get: a
-/// chat an agent deleted would otherwise come back with the next window and
-/// resume, and a helper asked for would never be made.
-static HELD: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-const KEPT_FOR_A_WINDOW: [&str; 2] = ["agent://deleted", "agent://spawn"];
 /// Since when nothing has kept the core: no window, no session. Epoch ms.
 static ALONE_SINCE: AtomicU64 = AtomicU64::new(0);
 
@@ -129,7 +124,7 @@ pub fn from_args() -> bool {
         crate::power::set_window_exe(exe);
     }
     crate::log::install_panic_hook();
-    if let Err(why) = crate::environments::guard::configure() {
+    if let Err(why) = crate::environments::check_core_setup() {
         crate::log::error("core", why);
         return true;
     }
@@ -169,7 +164,7 @@ pub fn stop_from_args() -> bool {
     if std::env::args().nth(1).as_deref() != Some("--stop-core") {
         return false;
     }
-    if !crate::corelink::shut_down() {
+    if crate::corelink::shut_down().is_err() {
         std::process::exit(STILL_RUNNING);
     }
     true
@@ -262,14 +257,18 @@ fn run(probe: bool) {
         // A CLI rollback the last core went away in the middle of, finished
         // before any session starts on the version it was rolling back from.
         crate::cli::finish_rollbacks();
-        // Here and not in the window: session_meta, which turns a Claude
-        // transcript's tokens into a share of the window, runs in this process.
-        crate::claude::context::refresh_soon();
         // The helpers the last core left and what it kept of the chats, before a
         // window or an MCP call can ask after them.
         // An update's stop the last core of this build left standing, first:
         // nothing it restores may start while it stands.
         crate::agents::restore_update_stop();
+        // Before anything goes by them, a thread of its own included: with none
+        // read, nothing starts (`crate::starts`) until they are, and a look
+        // before this one would take a file being replaced for a first run.
+        let settings_read = crate::settings::first_read();
+        // Here and not in the window: session_meta, which turns a Claude
+        // transcript's tokens into a share of the window, runs in this process.
+        crate::claude::context::refresh_soon();
         #[cfg(target_os = "linux")]
         crate::library::exchange::watch();
         crate::agents::restore_chats();
@@ -287,11 +286,19 @@ fn run(probe: bool) {
         crate::hub::start();
         crate::agents::init();
         crate::agents::register_dev_caller();
-        crate::background::resume_stopped();
+        if !settings_read {
+            crate::background::hold_resumes();
+        }
         crate::activity::start();
         crate::pty::prune_session_files_periodically();
         crate::media::prune_periodically();
-        start_settings_services();
+        crate::log::info("core", "starting CLI refresh and account settings sync services");
+        crate::cli::refresh_periodically();
+        if settings_read {
+            go_on();
+        } else {
+            crate::settings::watch(settings_read_late);
+        }
         if crate::core_volume::root().is_none() {
             coordinator::watch();
         }
@@ -341,12 +348,23 @@ fn run(probe: bool) {
     }
 }
 
-// Only the process holding the core lock starts these services. Reattaching
-// or restarting a window does not start another pass.
-fn start_settings_services() {
-    crate::log::info("core", "starting CLI refresh and account settings sync services");
-    crate::cli::refresh_periodically();
+/// What a core does by itself that goes by the settings, once in its life: as
+/// it starts, or when they read at last (`settings_read_late`). Reattaching or
+/// restarting a window does not start another pass.
+fn go_on() {
+    crate::background::resume_stopped();
     crate::account_settings::sync_on_start();
+}
+
+/// `go_on` of a core that started without its settings, with what else that
+/// start left.
+fn settings_read_late() {
+    crate::library::merge_old_notes_now();
+    go_on();
+    // On the watch's thread, with no lock held: no need of `starts::reopened`.
+    if crate::starts::open_to_all() {
+        crate::background::resume_waiting();
+    }
 }
 
 /// The socket file to take along on the way out, off Windows, where a pipe
@@ -565,10 +583,6 @@ fn broadcast(event: &str, payload: serde_json::Value) {
         let _time = crate::diagnostics::time("lock-wait", "broadcast-windows");
         WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
     };
-    if windows.is_empty() && KEPT_FOR_A_WINDOW.contains(&event) {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
-        return;
-    }
     windows.retain(|w| match w.tx.try_send(frame.clone()) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
@@ -654,7 +668,7 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
         && hello.guest.as_ref().is_some_and(|id| id.accepts(&welcome))
         && hello.version.as_deref() == Some(welcome.version.as_str())
         && hello.fingerprint.as_deref() == Some(welcome.fingerprint.as_str());
-    // A one-shot Quit never registers as a window or drains HELD.
+    // A one-shot Quit never registers as a window.
     let is_window = subscribes(&hello.role, guest_ui);
     let window = caller.filter(|_| is_window && !stop_only);
     if let Some(window) = window {
@@ -692,10 +706,6 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
     // One let in only to stop the core hears none of its events either.
     if is_window && !stop_only {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the windows' lock, so nothing held can slip past in between.
-        for frame in HELD.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            let _ = tx.try_send(frame);
-        }
         windows.push(Window { id, native: coordinator.is_some(), tx: tx.clone(), stream: stream.try_clone()? });
         drop(windows);
         crate::agents::operator::show_open();
@@ -1092,6 +1102,88 @@ mod tests {
         assert_eq!((closes.get(), reopens.get()), (3, 1), "closed, to leave");
     }
 
+    /// A helper the last core cut off waits for settings never read, with no
+    /// word of a turn cut short meanwhile, and goes on once when they read.
+    /// (Its folder is gone: the turn it starts ends at once.)
+    #[test]
+    fn a_helper_cut_off_waits_for_settings_never_read_and_goes_on_once() {
+        use crate::background::{hold_resumes, resume_stopped, resume_waits, turns_for_test};
+        use crate::settings::OwnSettings;
+        let id = "late-resume";
+        let _sweep = crate::agents::test_support::sweep_only(&[id]);
+        let own = OwnSettings::new("late-resume", Some(OwnSettings::CUT));
+        let resumes = serde_json::json!({ "background": true, "resumeOnRestart": true });
+        crate::agents::register(id, crate::provider::Provider::Claude, "C:\\p", "C:\\acc", None, false, resumes);
+        crate::background::take_up_for_test(id, "C:\\luna-no-such-folder", 3, &[], None);
+        assert_eq!(turns_for_test(id), 4);
+        assert_eq!(hold_resumes(), [id]);
+        // A shutdown taken back meanwhile asks for them too.
+        assert_eq!(resume_stopped(), 0);
+        own.remove();
+        assert_eq!(resume_stopped(), 0);
+        assert!(resume_waits(id), "still to go on");
+        assert_eq!(turns_for_test(id), 4, "nothing started");
+
+        own.write("{}");
+        settings_read_late();
+        let until = Instant::now() + Duration::from_secs(20);
+        while resume_waits(id) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!resume_waits(id));
+        assert_eq!(turns_for_test(id), 5, "one turn tried");
+        crate::background::remove(id);
+        crate::agents::forget(id);
+    }
+
+    /// A turn that waits in a helper's queue, refused at the gate, starts when
+    /// the settings read. (Its folder is gone: the turn ends at once.)
+    #[test]
+    fn a_queued_turn_goes_on_when_the_settings_read_at_last() {
+        use crate::background::{queued_for_test, queued_since_for_test, turns_for_test};
+        use crate::settings::OwnSettings;
+        let id = "late-queue";
+        let _sweep = crate::agents::test_support::sweep_only(&[id]);
+        let own = OwnSettings::new("late-queue", Some(OwnSettings::CUT));
+        crate::background::take_up_for_test(id, "C:\\luna-no-such-folder", 3, &[], None);
+        queued_since_for_test(id, "sent meanwhile");
+        let before = turns_for_test(id);
+        crate::background::resume_waiting();
+        assert_eq!((queued_for_test(id), turns_for_test(id)), (vec!["sent meanwhile".to_owned()], before));
+        own.write("{}");
+        settings_read_late();
+        assert!(queued_for_test(id).is_empty() && turns_for_test(id) > before, "tried");
+        crate::background::remove(id);
+    }
+
+    /// `run`, whose steps no test can take: the settings are looked at before
+    /// anything that goes by them, and what waits for them is held, then done
+    /// at once or handed to the watch.
+    #[test]
+    fn a_core_starts_with_its_settings() {
+        let body: Vec<&str> =
+            include_str!("coreproc.rs").lines().skip_while(|l| !l.starts_with("fn run(probe: bool)")).take_while(|l| *l != "}").collect();
+        let body = body.join("\n");
+        let mut from = 0;
+        for step in [
+            "let settings_read = crate::settings::first_read();",
+            "crate::claude::context::refresh_soon();",
+            "crate::agents::restore_chats();",
+            "crate::background::restore(",
+            "crate::hub::start();",
+            "crate::agents::init();",
+            "if !settings_read {\n            crate::background::hold_resumes();",
+            "crate::cli::refresh_periodically();",
+            "if settings_read {\n            go_on();\n        } else {\n            crate::settings::watch(settings_read_late);",
+            "coordinator::watch();",
+        ] {
+            assert_eq!(body.matches(step).count(), 1, "{step}");
+            let at = body.find(step).unwrap();
+            assert!(at >= from, "{step} comes too early");
+            from = at;
+        }
+    }
+
     /// A window's queue is full past its bytes as well as past its frames;
     /// what the writer has written makes room again.
     #[test]
@@ -1106,17 +1198,6 @@ mod tests {
         assert!(tx.try_send(vec![0; 1]).is_ok());
         let (alone, _rx) = Outbox::new(QUEUE);
         assert!(alone.try_send(vec![0; QUEUE_BYTES as usize + 1]).is_ok(), "one frame alone may be larger");
-    }
-
-    #[test]
-    fn with_no_window_only_what_must_not_be_missed_is_held() {
-        broadcast("pty://output", serde_json::json!({ "id": "x", "data": "hi" }));
-        broadcast("agent://deleted", serde_json::json!({ "id": "x" }));
-        let held = HELD.lock().unwrap().len();
-        assert_eq!(held, 1, "a deleted chat waits for the next window; output does not");
-        broadcast("agent://spawn", serde_json::json!({ "id": "y" }));
-        assert_eq!(HELD.lock().unwrap().len(), 2, "and so does a spawn request");
-        HELD.lock().unwrap().clear();
     }
 
     /// `hello` on the core's end of a fresh connection to the endpoint, the
@@ -1510,11 +1591,35 @@ mod tests {
         let hooks = include_str!("../windows/hooks.nsh");
         let after = &hooks[hooks.find("--stop-core'").expect("the uninstaller stops the core")..];
         let checked = after.find("${If} $0 == 0").expect("its exit code checked");
-        let refused = after.find("${Else}").expect("the running core is left alone");
-        for path in [r"$INSTDIR\core", r"$LOCALAPPDATA\${LOCALDIR}\core"] {
-            let cleanup = after.find(&format!("RMDir /r /REBOOTOK \"{path}\"")).expect("locked core copies removed at reboot");
+        let refused = after.find("A Luna core is still running").expect("the running core is left alone");
+        for removal in [r#"!insertmacro LunaRemove "un." "$INSTDIR\core""#, r#"StrCpy $R0 "core""#] {
+            let cleanup = after.find(removal).expect("the core copies go");
             assert!(checked < cleanup && cleanup < refused);
         }
+    }
+
+    /// `--hooks-left` is asked before Luna is closed or anything removed, and
+    /// an update asks nothing (library/hooks).
+    #[test]
+    fn the_uninstaller_asks_about_the_librarys_hooks_first() {
+        let installer = include_str!("../windows/installer.nsi");
+        let section = &installer[installer.find("Section Uninstall").unwrap()..];
+        let asked = section.find("Call un.LunaHooksLeft").expect("the question");
+        assert!(asked < section.find("Call un.LunaCheckIfRunning").unwrap());
+        let hooks = include_str!("../windows/hooks.nsh").replace("\r\n", "\n");
+        assert!(hooks.contains(&format!("!define LUNA_HOOKS_LEFT {}\n", crate::library::HOOKS_LEFT)));
+        for path in [r"$INSTDIR\library-hooks", r"$LOCALAPPDATA\${LOCALDIR}\library-hooks"] {
+            assert!(hooks.contains(path), "{path}");
+        }
+        let asks = &hooks[hooks.find("Function un.LunaHooksLeft").unwrap()..];
+        assert!(asks.find("$UpdateMode = 1").unwrap() < asks.find("--hooks-left").unwrap());
+        assert!(asks.contains("MB_OKCANCEL|MB_DEFBUTTON2"), "Enter goes the way back");
+        // Where the folder may be another Luna's, so may the hooks: no word
+        // to take them out as this one's, nor of the folder as its own.
+        let unproven = &asks[asks.find("${AndIf} $LunaLocalOurs <> 1").expect("whose the folder is")..];
+        assert!(asks.find("Call un.LunaFindData").unwrap() < asks.find("$LunaLocalOurs").unwrap());
+        let said = &unproven[..unproven.find("${Else}").unwrap()];
+        assert!(said.contains("Another Luna may use them too.") && !said.contains("If you delete $1"));
     }
 
     #[test]

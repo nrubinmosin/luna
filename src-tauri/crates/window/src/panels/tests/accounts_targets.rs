@@ -24,14 +24,15 @@ pub(super) fn add(f: &mut Fixture<'_>, name: &str, hex: char, state: &str) -> (M
     (f.cx.update(|_, cx| crate::target_models(&target, cx).unwrap()), host)
 }
 
-fn choose(f: &mut Fixture<'_>, name: &str) -> Entity<AccountsPanel> {
+/// The panel on the place called `name`, unless a window of its keeps it
+/// where it is.
+pub(super) fn choose(f: &mut Fixture<'_>, name: &str) -> Entity<AccountsPlace> {
     f.cx.update(|w, cx| assert!(super::super::drive("accounts-target", name, w, cx)));
     f.cx.run_until_parked();
-    let Some(Open::Accounts(panel)) = f.open() else { panic!() };
-    panel
+    f.accounts()
 }
 
-fn rename_work(f: &mut Fixture<'_>, panel: &Entity<AccountsPanel>) {
+fn rename_work(f: &mut Fixture<'_>, panel: &Entity<AccountsPlace>) {
     panel.update_in(f.cx, |v, w, cx| v.rename_nth(0, w, cx));
     f.cx.run_until_parked();
     panel.update_in(f.cx, |v, w, cx| v.rename_to("office", w, cx));
@@ -64,7 +65,7 @@ fn this_pc_account_rename_names_guests_without_changing_their_rules(cx: &mut Tes
 }
 
 #[gpui::test]
-fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &mut TestAppContext) {
+fn accounts_ask_each_place_of_its_own_and_leave_one_that_is_down_alone(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let pc = f.accounts();
     let (_, stopped) = add(&mut f, "staging", 'c', "stopped");
@@ -75,7 +76,8 @@ fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &m
         ["This PC", "work", "staging"]
     );
     let calls = stopped.calls().len();
-    assert_eq!(choose(&mut f, "staging"), pc);
+    let staging = choose(&mut f, "staging");
+    assert!(staging.read_with(f.cx, |v, _| v.accounts.is_none()));
     assert_eq!(stopped.calls().len(), calls);
     let panel = choose(&mut f, "work");
     assert!(panel.read_with(f.cx, |v, _| v.belongs_to(&models) && v.sync.is_some()));
@@ -100,9 +102,90 @@ fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &m
     f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2,"error":"Engine unavailable"}));
     f.cx.run_until_parked();
     assert!(panel.read_with(f.cx, |v, _| v.accounts.is_none()));
-    let native = choose(&mut f, "This PC");
-    assert_eq!(choose(&mut f, "work"), native);
+    assert_eq!(choose(&mut f, "This PC"), pc);
+    assert!(pc.read_with(f.cx, |v, _| v.accounts.is_some()), "the others are as they were");
+    assert_eq!(choose(&mut f, "work"), panel);
     assert!(f.host.calls_of(cmd::ENVIRONMENT_START).is_empty());
+}
+
+/// Beside a stopped environment stands Start, and beside one in trouble the
+/// way to its page.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accounts_start_a_stopped_environment_and_lead_to_one_in_trouble(cx: &mut TestAppContext) {
+    let id = "b".repeat(32);
+    let mut f = open_as(cx, |host| {
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":7,"available":true,"canCreate":true,"environments":[
+                {"id":id,"name":"work","fingerprint":"fp","status":"Stopped","containerId":"container","volume":"work-luna"}
+            ]}),
+        );
+        host.defer(cmd::ENVIRONMENT_START);
+    });
+    let (_, guest) = add(&mut f, "work", 'b', "stopped");
+    f.accounts();
+    choose(&mut f, "This PC");
+    press(&mut f, "accounts-place-1-start");
+    assert_eq!(f.calls(cmd::ENVIRONMENT_START).len(), 1);
+    assert!(f.cx.debug_bounds("accounts-place-1-start").is_none(), "it is starting");
+    assert!(f.host.resolve(cmd::ENVIRONMENT_START, Err("no engine".into())));
+    f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2}));
+    f.cx.run_until_parked();
+    press(&mut f, "accounts-place-1-open");
+    let Some(Open::Environments(panel)) = f.open() else { panic!("its page is not up") };
+    assert!(panel.read_with(f.cx, |v, cx| v.said("work", cx)).is_some_and(|(say, _)| say == "work did not start."));
+}
+
+/// Turns the wheel, down and then up, to where `selector` shows, and presses it.
+#[cfg(debug_assertions)]
+fn reach(f: &mut Fixture<'_>, selector: &'static str) {
+    for step in [-80.; 60].into_iter().chain([80.; 60]) {
+        let at = f.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
+        let shown = crate::selector::clips::of(selector).expect("a probe in it");
+        if shown.contains(&at) {
+            return press(f, selector);
+        }
+        f.cx.simulate_event(gpui::ScrollEvent {
+            position: shown.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(step))),
+            ..Default::default()
+        });
+        f.cx.run_until_parked();
+    }
+    panic!("{selector} never came into view");
+}
+
+/// Each environment's CLIs stand beside this PC's in Settings, and what is
+/// pressed there is asked of that environment.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn settings_check_the_clis_of_the_environment_they_are_listed_for(cx: &mut TestAppContext) {
+    let (up, off) = ("b".repeat(32), "c".repeat(32));
+    let mut f = open_as(cx, |host| {
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":7,"available":true,"canCreate":true,"environments":[
+                {"id":up,"name":"work","fingerprint":"fp","status":"Running","containerId":"container"},
+                {"id":off,"name":"staging","fingerprint":"fp","status":"Stopped","containerId":"other"}
+            ]}),
+        );
+    });
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    let (_, stopped) = add(&mut f, "staging", 'c', "stopped");
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(2400.)));
+    f.settings();
+    f.cx.update(|window, cx| assert!(super::super::drive("page", "updates", window, cx)));
+    f.cx.run_until_parked();
+    let id = |id: String| -> &'static str { Box::leak(id.into_boxed_str()) };
+    reach(&mut f, id(format!("settings-cli-check-codex-{up}")));
+    assert_eq!(guest.calls_of(cmd::CLI_UPDATE_NOW), [json!({"provider":"codex"})]);
+    assert!(f.calls(cmd::CLI_UPDATE_NOW).is_empty());
+    assert!(stopped.calls_of(cmd::CLI_VERSIONS).is_empty());
+    reach(&mut f, id(format!("settings-cli-codex-{off}-start")));
+    assert_eq!(f.calls(cmd::ENVIRONMENT_START).len(), 1);
+    reach(&mut f, "settings-open-environments");
+    assert!(matches!(f.open(), Some(Open::Environments(_))));
 }
 
 #[gpui::test]
@@ -126,7 +209,7 @@ fn guest_focus_selects_accounts_but_settings_and_library_always_edit_this_pc(cx:
 }
 
 #[gpui::test]
-fn switching_or_losing_accounts_cancels_the_login_on_its_own_link(cx: &mut TestAppContext) {
+fn closing_or_losing_a_login_ends_it_on_its_own_link(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let (_, guest) = add(&mut f, "work", 'b', "up");
     f.accounts();
@@ -136,7 +219,9 @@ fn switching_or_losing_accounts_cancels_the_login_on_its_own_link(cx: &mut TestA
         f.cx.run_until_parked();
         assert!(panel.read_with(f.cx, |v, _| v.login().is_some()));
         if i == 0 {
-            choose(&mut f, "This PC");
+            assert_eq!(choose(&mut f, "This PC"), panel, "the sign-in is over the panel");
+            assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+            f.cx.run_until_parked();
         } else {
             guest.disconnect();
             f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2}));
@@ -144,14 +229,14 @@ fn switching_or_losing_accounts_cancels_the_login_on_its_own_link(cx: &mut TestA
         }
         assert!(panel.read_with(f.cx, |v, _| v.login().is_none()));
     }
-    // Switching can send a kill. The dropped reader cannot. The guest
+    // Closing can send a kill. The dropped reader cannot. The guest
     // core owns cancellation on EOF, never the replacement reader.
     assert_eq!(guest.calls_of(crate::cmd::KILL_SESSION), [json!({"id":"login:claude:work"})]);
     assert!(f.calls(crate::cmd::KILL_SESSION).is_empty());
 }
 
 #[gpui::test]
-fn guest_account_editor_and_delete_do_not_follow_a_switch(cx: &mut TestAppContext) {
+fn a_guests_editor_and_delete_ask_the_guest_alone(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let (_, guest) = add(&mut f, "work", 'b', "up");
     demo::account_editor(&guest, "accounts-editor-json");
@@ -165,9 +250,10 @@ fn guest_account_editor_and_delete_do_not_follow_a_switch(cx: &mut TestAppContex
     panel.update(f.cx, |v, cx| v.ask_delete(0, cx));
     f.cx.run_until_parked();
     assert!(panel.read_with(f.cx, |v, _| v.asking_delete().is_some()));
-    choose(&mut f, "This PC");
+    assert_eq!(choose(&mut f, "This PC"), panel, "its question is over the panel");
     panel.update(f.cx, |v, cx| v.answer_yes(cx));
-    assert!(guest.calls_of(cmd::DELETE_ACCOUNT_CHECKED).is_empty());
+    f.cx.run_until_parked();
+    assert_eq!(guest.calls_of(cmd::DELETE_ACCOUNT_CHECKED).len(), 1);
     assert!(f.calls(cmd::DELETE_ACCOUNT_CHECKED).is_empty());
 }
 
@@ -258,7 +344,7 @@ fn destination_rules_name_existing_accounts_and_unchecked_registrations(cx: &mut
     let calls = busy.calls_of(cmd::LIST_ACCOUNTS).len();
     rename_work(&mut f, &panel);
     let text = panel.read_with(f.cx, |v, _| v.rules_question().unwrap().to_owned());
-    assert!(text.contains("office on other") && text.contains("agent block, skill review"), "{text}");
+    assert!(text.contains("claude/office is on other.") && text.contains("kept from helpers, skill review"), "{text}");
     assert!(text.contains("Could not check: old (Archived), busy"), "{text}");
     assert_eq!(busy.calls_of(cmd::LIST_ACCOUNTS).len(), calls);
     panel.update(f.cx, |v, cx| v.decide_rules(false, cx));
@@ -274,7 +360,7 @@ fn a_changed_rule_refuses_the_guest_rename_before_the_folder_moves(cx: &mut Test
     f.accounts();
     let panel = choose(&mut f, "work");
     rename_work(&mut f, &panel);
-    assert!(panel.read_with(f.cx, |v, _| v.rules_question().unwrap().contains("loses any agent block")));
+    assert!(panel.read_with(f.cx, |v, _| v.rules_question().unwrap().contains("By that name: kept from helpers.")));
     f.host.answer(cmd::ACCOUNT_SELECTORS, json!({"revision":"new","from":[],"to":["skill review"]}));
     panel.update(f.cx, |v, cx| v.decide_rules(true, cx));
     f.cx.run_until_parked();
@@ -312,12 +398,14 @@ fn a_shared_agent_block_without_a_local_folder_can_be_cleared_on_this_pc(cx: &mu
     let (_, guest) = add(&mut f, "work", 'b', "up");
     f.host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work", "codex/only-there"]));
     f.accounts();
-    let panel = choose(&mut f, "This PC");
-    assert_eq!(panel.read_with(f.cx, |v, _| v.other_blocks()), [(Provider::Codex, "only-there".to_string())]);
+    choose(&mut f, "This PC");
+    let panel = f.accounts_panel();
+    assert_eq!(panel.read_with(f.cx, |v, cx| v.closed(cx)), [(Provider::Codex, "only-there".to_string())]);
     f.host.answer(cmd::SET_AGENT_ACCOUNT, json!(["claude/work"]));
-    panel.update(f.cx, |v, cx| v.set_access(Provider::Codex, "only-there", true, cx));
+    let native = f.accounts();
+    native.update(f.cx, |v, cx| v.set_access(Provider::Codex, "only-there", true, cx));
     f.cx.run_until_parked();
-    assert!(panel.read_with(f.cx, |v, _| v.other_blocks().is_empty()));
+    assert!(panel.read_with(f.cx, |v, cx| v.closed(cx).is_empty()));
     assert_eq!(f.calls(cmd::SET_AGENT_ACCOUNT), [json!({"provider":"codex","name":"only-there","allowed":true})]);
     assert!(guest.calls_of(cmd::SET_AGENT_ACCOUNT).is_empty());
 }

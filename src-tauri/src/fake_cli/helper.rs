@@ -184,12 +184,12 @@ fn fixture_reply(provider: Provider, args: &[String], cwd: &Path, prompt: &str) 
     if prompt.lines().any(|line| line.trim() == "acceptance-tools-path") {
         interactive::environment_tools(cwd)?;
     }
-    #[cfg(target_os = "linux")]
-    if let Some(fixture) = prompt.lines().map(str::trim).find(|line| matches!(*line, "guard-fixture" | "guard-retry" | "guard-replay")) {
+    if prompt.lines().any(|line| line.trim() == "core-markers") {
+        interactive::no_core_markers()?;
         if std::env::var_os("LUNA_MCP_TOKEN").is_some() {
-            return Err("the fake guard helper must not have a Luna MCP token".into());
+            return Err("a helper without Luna's tools has their token".into());
         }
-        return interactive::Config::load(provider, args)?.guard_fixture(provider, true, cwd, fixture);
+        return Ok(interactive::CORE_MARKERS_KEPT.into());
     }
     #[cfg(target_os = "linux")]
     if prompt.lines().any(|line| line.trim() == "acceptance-project-hook") {

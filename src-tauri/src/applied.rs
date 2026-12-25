@@ -79,12 +79,14 @@ items! {
         "The Git worktree box: the CLI works in a checkout of its own.";
     Fullscreen = "claude.fullscreen", Runtime,
         "Claude Code draws on the alternate screen with its own scrollback, as Luna's terminal wants, whatever the account's settings say: asked for at every start, nothing written into the account.";
+    ClaudeTheme = "claude.theme", Runtime,
+        "On Windows the terminal cannot tell Claude Code whether Luna is light or dark, so with the account's theme at auto, or at Luna's own, Luna gives the chat a theme of its own that follows Luna's, kept in one small file in the account. Any other theme you pick with /theme goes before it.";
     TuiSettings = "codex.tui-settings", Runtime,
         "Codex's TUI is told, at every start and nothing written into the account, to raise no desktop notification (Luna says when a chat waits).";
     CopyOnSelect = "copy-on-select", UserAction,
-        "Settings › Chats › Copy on select: whether selecting text in a chat copies it at once. Codex is told at every start, nothing written into the account; Claude Code reads it from the account's .claude.json alone, which no start can reach, so Luna writes that one key there before the chat starts, and only where it differs.";
+        "Settings → New chats → Copy text as you select it: whether selecting text in a chat copies it at once. Codex is told at every start, nothing written into the account; Claude Code reads it from the account's .claude.json alone, which no start can reach, so Luna writes that one key there before the chat starts, and only where it differs.";
     Editor = "editor", UserAction,
-        "Settings › Editor: the program that opens this chat's prompt on Ctrl+G. Given only where neither VISUAL nor EDITOR is set already.";
+        "Settings → Window → Editor: the program that opens this chat's prompt on Ctrl+G. Given only where neither VISUAL nor EDITOR is set already.";
     FreshPrompt = "claude.fresh-prompt", Runtime,
         "Claude Code renders this chat's system prompt afresh at every start, a resume's included, rather than reusing the one its conversation began with: the role layers it is given take effect as they are now.";
     NoAutoUpdate = "no-self-update", Runtime,
@@ -128,7 +130,7 @@ items! {
     Agent = "agent", UserAction,
         "The agent that spawned it asked for it to run as this agent.";
     TrustedRoot = "trusted-root", UserAction,
-        "Settings › Trusted roots: the folder is under one, trusted for this run, nothing written.";
+        "Settings → Trusted folders: the folder is under one, trusted for this run, nothing written.";
     SessionTrust = "session-trust", UserAction,
         "You approved this Codex project for runs of this chat.";
     SessionTrustDropped = "session-trust-dropped", Boundary,
@@ -155,6 +157,8 @@ items! {
         "The Library entry selected by the layout pass for this account's instructions file.";
     LibraryAudience = "library.audience", UserAction,
         "In the Library window you set these for some roles only: given to this session alone, or kept from it, by its role.";
+    LibraryHooks = "library.hooks", UserAction,
+        "Hooks of the Library that you ticked for this account, each in the version you approved in Luna: the account's own settings have them. For Codex that approval stands for its review of them in this run; nothing of it is written into the account.";
     LibraryInstructions = "library.instructions", UserAction,
         "The session's role layers from a file of Luna's. A chat's instructions are appended to its system prompt. A helper reads its role text, library instructions for its role, and constraints as memory from a folder of Luna's.";
     MemoryNarrowed = "library.memory-narrowed", Runtime,

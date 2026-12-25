@@ -20,8 +20,10 @@ pub struct AccountInfo {
 }
 
 /// The folder the user picked in settings, or the default (`default_root`).
+/// Unknown while the settings were never read: the default folder's accounts
+/// are not the ones the person uses.
 pub fn accounts_root() -> Result<PathBuf, String> {
-    accounts_root_for(crate::settings::get().accounts_root.as_deref(), crate::core_volume::root(), default_accounts_root)
+    accounts_root_for(crate::settings::known()?.accounts_root.as_deref(), crate::core_volume::root(), default_accounts_root)
 }
 
 pub(crate) fn default_accounts_root() -> Result<PathBuf, String> {
@@ -90,7 +92,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 /// root that is a file) is an error: an empty list would stop the page's and
 /// the window's retries and leave every chat without an account to start on.
 pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
-    let snapshot = crate::settings::get();
+    let snapshot = crate::settings::known()?;
     let volume = crate::core_volume::root();
     let root = accounts_root_for(snapshot.accounts_root.as_deref(), volume, default_accounts_root)?;
     let root_id = (!snapshot.provider_account_health.is_empty()).then(|| folder_identity(&root.to_string_lossy())).flatten();
@@ -168,7 +170,7 @@ impl GuestProvider {
 }
 
 /// The account folders in `root`, none where it is not there.
-fn list_in(root: &Path, provider: Provider) -> Result<Vec<AccountInfo>, String> {
+pub(crate) fn list_in(root: &Path, provider: Provider) -> Result<Vec<AccountInfo>, String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -206,7 +208,14 @@ pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount
     let root = accounts_root()?;
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
-        return guest_sync::create(&root, provider, name);
+        let made = guest_sync::create(&root, provider, name)?;
+        // Its copies come with the next pass: now, not within a minute.
+        crate::library::exchange::save_point();
+        return Ok(made);
+    }
+    let _editing = crate::account_settings::editing()?;
+    if !root.join(provider.accounts_dir()).join(&name).exists() {
+        crate::library::forget_account(provider, &name)?;
     }
     create_in(&root, provider, name)
 }
@@ -305,17 +314,14 @@ pub(crate) fn rename_account(
             // Guest folder rules follow the local account in the same
             // transaction. The shared selectors still belong to This PC.
             if crate::core_volume::root().is_some() {
-                return crate::settings::update(|s| crate::library::rename_folder_account(&mut s.library, &old_key, &new_key));
+                return crate::settings::update(|s| {
+                    crate::library::rename_folder_account(&mut s.library, &old_key, &new_key);
+                    s.settings_parents.follow(provider, &name, Some(&to));
+                });
             }
             crate::settings::update_checked(|s| {
                 crate::library::apply_selector_choice(s, &old_key, &new_key, selectors.as_ref(), library)?;
-                let parent = match provider {
-                    Provider::Claude => &mut s.settings_parents.claude,
-                    Provider::Codex => &mut s.settings_parents.codex,
-                };
-                if parent.as_deref() == Some(name.as_str()) {
-                    *parent = Some(to.clone());
-                }
+                s.settings_parents.follow(provider, &name, Some(&to));
                 Ok(())
             })
         },
@@ -664,6 +670,7 @@ pub fn delete_account_checked(provider: Provider, name: String, path: String, id
                     library(&mut s.library);
                 }
                 s.provider_account_health.remove(&id);
+                s.settings_parents.follow(provider, &name, None);
             })
         },
     )

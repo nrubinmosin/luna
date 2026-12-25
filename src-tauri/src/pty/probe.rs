@@ -23,6 +23,11 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
         let Ok(entries) = std::fs::read_dir(crate::paths::data_dir().join(sub)) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
+            // A real folder, never a link to one.
+            if sub == "hooks" && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                removed += usize::from(prune_layers_folder(&path, &live));
+                continue;
+            }
             let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             if path.extension().and_then(|e| e.to_str()) != Some("json") || live.contains(name) {
                 continue;
@@ -57,22 +62,71 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
             }
         }
     }
-    // Long messages handed over as files (agents/delivery.rs `spill`): read at once,
-    // kept a week for whoever wants to see what was sent.
-    if let Ok(entries) = std::fs::read_dir(crate::agents::notes_dir()) {
-        for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600));
-            if old && std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-            }
+    removed + prune_notes(&crate::agents::notes_dir())
+}
+
+/// Removes what Luna wrote for its sessions (agents/said.rs `note_file`): read at
+/// once, kept a week for whoever wants to see what was sent. A reader's folder
+/// goes with the last file in it.
+fn prune_notes(notes: &std::path::Path) -> usize {
+    let old = |entry: &std::fs::DirEntry| {
+        let written = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        written.is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600))
+    };
+    let prune = |entry: std::fs::DirEntry| old(&entry) && std::fs::remove_file(entry.path()).is_ok();
+    let mut removed = 0;
+    for entry in std::fs::read_dir(notes).into_iter().flatten().flatten() {
+        // A real folder, never a link to one.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let files = std::fs::read_dir(entry.path()).into_iter().flatten().flatten();
+            removed += files.map(prune).filter(|gone| *gone).count();
+            // Only an empty one goes.
+            let _ = std::fs::remove_dir(entry.path());
+        } else {
+            removed += usize::from(prune(entry));
         }
     }
     removed
+}
+
+/// Removes a session's folder of role layers (start.rs `claude_instructions_dir`),
+/// under the rule of the files beside it: a delete takes it, a crash or a chat
+/// lost some other way leaves it. Only one that is nothing but that: a folder
+/// with anything else in it is not Luna's to judge.
+fn prune_layers_folder(dir: &std::path::Path, live: &std::collections::HashSet<String>) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return false };
+    if live.contains(name) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let Ok(names) = entries.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>() else { return false };
+    if names.iter().any(|n| n != "CLAUDE.md") {
+        return false;
+    }
+    // Written again at each start: in place, which leaves the folder's own
+    // time as it was, or by a rename, which leaves the file's.
+    let old = [dir.to_path_buf(), dir.join("CLAUDE.md")].iter().all(|path| match std::fs::symlink_metadata(path) {
+        Ok(m) => m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= std::time::Duration::from_secs(600)),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    });
+    let Some(hooks) = dir.parent().filter(|_| old) else { return false };
+    crate::held::Dir::open_itself(hooks).and_then(|hooks| hooks.remove_tree(name, None)).unwrap_or(false)
+}
+
+fn sweep() {
+    // The chats running and the background helpers, between turns too:
+    // a helper's plugin is read while its turn runs.
+    let live: std::collections::HashSet<String> = {
+        let state = manager();
+        let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.keys().cloned().chain(crate::background::ids()).collect()
+    };
+    let removed = prune_session_files(&live);
+    if removed > 0 {
+        crate::log::info("pty", &format!("removed {removed} hook, mcp and note file(s) no longer needed"));
+    }
+    crate::library::exchange::expire_archives();
+    crate::environments::coordinator::clean_images();
 }
 
 /// At startup and every few hours after, like the media sweep: the app can
@@ -80,35 +134,119 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
 pub fn prune_session_files_periodically() {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(15 * 60));
-        // The chats running and the background helpers, between turns too:
-        // a helper's plugin is read while its turn runs.
-        let live: std::collections::HashSet<String> = {
-            let state = manager();
-            let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            sessions.keys().cloned().chain(crate::background::ids()).collect()
-        };
-        let removed = prune_session_files(&live);
-        if removed > 0 {
-            crate::log::info("pty", &format!("removed {removed} hook, mcp and note file(s) no longer needed"));
-        }
+        sweep();
         std::thread::sleep(std::time::Duration::from_secs(6 * 3600 - 15 * 60));
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod prune_tests {
     use super::*;
+
+    /// A sweep looks at the folders every test of the process shares.
+    static SWEEPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_sweep_looks_at_the_librarys_archives_too() {
+        let _alone = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let _data = crate::library::TestData::at(tmp.path());
+        let kept = tmp.path().join("library-conflicts");
+        crate::secret::private_dir(&kept).unwrap();
+        sweep();
+        assert!(kept.join("expiry.json").is_file(), "what is kept there was counted");
+    }
+
+    /// A session's role layers left by a crash go like its hook file; a live
+    /// session's, a fresh one's, a folder with something else in it and what a
+    /// link leads to stay.
+    #[test]
+    fn the_sweep_takes_role_layers_of_sessions_that_are_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = tmp.path().join("hooks");
+        let make = |name: &str, old: bool| {
+            let dir = hooks.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("CLAUDE.md");
+            std::fs::write(&file, "layers").unwrap();
+            if old {
+                age(&file);
+                age(&dir);
+            }
+            dir
+        };
+        let live: std::collections::HashSet<String> = ["live".to_string()].into();
+        let (gone, live_one, fresh) = (make("gone", true), make("live", true), make("fresh", false));
+        let rewritten = make("rewritten", true);
+        std::fs::File::options().write(true).open(rewritten.join("CLAUDE.md")).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+        let other = make("other", true);
+        std::fs::write(other.join("notes.txt"), "mine").unwrap();
+        age(&other);
+        assert!(prune_layers_folder(&gone, &live) && !gone.exists());
+        for (dir, why) in [
+            (&live_one, "a live session's"),
+            (&fresh, "a launch under way"),
+            (&rewritten, "written again a moment ago"),
+            (&other, "something of somebody else's in it"),
+        ] {
+            assert!(!prune_layers_folder(dir, &live) && dir.join("CLAUDE.md").exists(), "{why}");
+        }
+        // A link in the folder's place is no folder of Luna's.
+        let link = hooks.join("link");
+        crate::checkout::link_dir(&link, &live_one);
+        assert!(!prune_layers_folder(&link, &std::collections::HashSet::new()));
+        assert!(live_one.join("CLAUDE.md").exists(), "never through a link");
+    }
+
+    /// What Luna wrote for its sessions goes after a week, in each one's folder
+    /// and straight beside them, a folder with its last file, and nothing a link
+    /// leads to.
+    #[test]
+    fn the_sweep_takes_a_weeks_old_notes_and_the_folders_they_leave_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (notes, outside) = (tmp.path().join("agents"), tmp.path().join("outside"));
+        let make = |dir: &std::path::Path, name: &str, days: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = dir.join(name);
+            std::fs::write(&file, "said").unwrap();
+            age_by(&file, days * 24 * 3600);
+            file
+        };
+        let (gone, kept) = (notes.join("gone"), notes.join("kept"));
+        let old = [make(&notes, "flat.md", 8), make(&gone, "a.md", 8), make(&gone, "b.md", 9), make(&kept, "a.md", 8)];
+        let stay = [make(&notes, "new.md", 6), make(&kept, "b.md", 6), make(&outside, "a.md", 8)];
+        crate::checkout::link_dir(&notes.join("link"), &outside);
+        assert_eq!(prune_notes(&notes), old.len());
+        assert!(old.iter().all(|file| !file.exists()) && stay.iter().all(|file| file.exists()));
+        assert!(!gone.exists() && kept.exists());
+        assert_eq!(prune_notes(&tmp.path().join("none")), 0);
+    }
+
+    fn age(path: &std::path::Path) {
+        age_by(path, 3600);
+    }
+
+    fn age_by(path: &std::path::Path, secs: u64) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        let mut open = std::fs::File::options();
+        #[cfg(windows)]
+        {
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for a folder.
+            use std::os::windows::fs::OpenOptionsExt;
+            open.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(path).unwrap().set_modified(old).unwrap();
+    }
 
     /// A session's folder-skill plugin that nothing runs and nobody has made
     /// for ten minutes goes; a running session's and a fresh one stay.
     #[test]
     fn the_sweep_takes_plugins_of_sessions_that_are_gone() {
+        let _alone = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
         let top = crate::paths::data_dir().join(crate::library::PLUGINS_DIR);
         let name = |s: &str| crate::paths::id_file_name(s);
-        let age = |dir: &std::path::Path| {
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
-        };
         for s in ["sweep-gone", "sweep-live", "sweep-fresh"] {
             std::fs::create_dir_all(top.join(name(s)).join("repo")).unwrap();
         }
@@ -325,6 +463,10 @@ pub struct ChatLook {
     /// None: no live session (its CLI exited or never started), or an
     /// account folder that is none of Luna's.
     pub meta: Option<SessionMeta>,
+    /// Without a live session: what its last report still asks (`SessionMeta`
+    /// has it otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<luna_window::dto::Question>,
 }
 
 /// Name, status and context of every chat the window shows, read off what
@@ -339,14 +481,16 @@ pub struct ChatLook {
 /// failed did. The files read are kept by their stamp (`stamped`), so at
 /// idle a tick reads next to nothing.
 pub fn sessions_meta(chats: Vec<MetaAsk>) -> Vec<ChatLook> {
-    looks(chats, |path| crate::boundary::AccountPath::try_from(path.to_string()).is_ok(), session_meta)
+    looks(chats, |path| crate::boundary::AccountPath::try_from(path.to_string()).is_ok(), session_meta, crate::agents::question_of)
 }
 
-/// `sessions_meta`, the account check and the look at one chat given.
+/// `sessions_meta`, the account check, the look at one chat and what one at
+/// rest asks given.
 fn looks(
     chats: Vec<MetaAsk>,
     mut account_ok: impl FnMut(&str) -> bool,
     mut look: impl FnMut(&str, String) -> Option<SessionMeta>,
+    mut asks: impl FnMut(&str) -> Option<luna_window::dto::Question>,
 ) -> Vec<ChatLook> {
     let mut checked: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     chats
@@ -357,7 +501,8 @@ fn looks(
                 None => *checked.entry(c.account_path.clone()).or_insert(account_ok(&c.account_path)),
             };
             let meta = if ok { look(&c.id, c.account_path) } else { None };
-            ChatLook { id: c.id, meta }
+            let question = if ok && meta.is_none() { asks(&c.id) } else { None };
+            ChatLook { id: c.id, meta, question }
         })
         .collect()
 }
@@ -387,6 +532,7 @@ fn window_meta(probe: &Probe) -> Option<SessionMeta> {
     m.held = crate::agents::held_count(id);
     m.prompt_hidden = m.held > 0 && probe.provider == Provider::Codex && draft.is_none();
     m.limit = crate::activity::limit_of(id);
+    m.question = crate::agents::question_of(id);
     if let Some((tokens, window)) = m.context_tokens.zip(m.context_window) {
         let launch = probe.compaction_launch(m.cwd.clone());
         if let Some((context, left)) =
@@ -414,7 +560,7 @@ pub(crate) fn resumed_claude_look_for_test(id: &str, account: &str, pid: u32) ->
         account_path: account.into(),
         codex_compaction: None,
     };
-    ChatLook { id: probe.id.clone(), meta: window_meta(&probe) }
+    ChatLook { id: probe.id.clone(), meta: window_meta(&probe), question: None }
 }
 
 impl PtyManager {
@@ -523,7 +669,7 @@ mod pin_tests {
     #[test]
     fn a_chat_on_a_refused_account_is_not_looked_at_and_each_account_is_checked_once() {
         let ask = |id: &str, account: &str| MetaAsk { id: id.into(), account_path: account.into() };
-        let (mut checks, mut looked) = (Vec::new(), Vec::new());
+        let (mut checks, mut looked, mut asked) = (Vec::new(), Vec::new(), Vec::new());
         let got = looks(
             vec![ask("lk-1", "A"), ask("lk-2", "bad"), ask("lk-3", "A"), ask("lk-4", "bad")],
             |path| {
@@ -534,7 +680,13 @@ mod pin_tests {
                 looked.push(format!("{id}@{account}"));
                 (id == "lk-1").then(SessionMeta::default)
             },
+            |id| {
+                asked.push(id.to_owned());
+                Some(Default::default())
+            },
         );
+        assert_eq!(asked, ["lk-3"], "what one at rest asks, its account passed");
+        assert!(got[2].question.is_some() && got.iter().filter(|l| l.question.is_some()).count() == 1);
         assert_eq!(checks, ["A", "bad"]);
         assert_eq!(looked, ["lk-1@A", "lk-3@A"]);
         let ids: Vec<(&str, bool)> = got.iter().map(|l| (l.id.as_str(), l.meta.is_some())).collect();

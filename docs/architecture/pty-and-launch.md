@@ -100,7 +100,7 @@ claude [--model <id|alias>] [--effort <a level of the model's, or ultracode>]
 A chat is given no `--add-dir` of Luna's: since 2.1.326 an interactive
 session asks at every start whether to trust each added folder, "No, exit"
 focused, and keeps no answer. Its notes folder is readable by a `Read` allow
-rule in the settings file (`claude/launch.rs` `notes_allow`), and its role
+rule in the settings file (`claude/launch.rs` `notes_rules`), and its role
 layers are appended to its system prompt. A chat with role layers, Luna
 tools, library plugins, or a named agent passes `--system-prompt-snapshot off`
 (`FRESH_PROMPT`) so its prompt can reflect changes between starts. Resuming
@@ -111,7 +111,9 @@ replays the recorded system prompt to keep the prompt cache warm and reduce
 uncached input tokens.
 
 The settings file asks for the fullscreen renderer with `tui: "fullscreen"`.
-Fullscreen auto-scroll follows Claude Code's settings.
+Fullscreen auto-scroll follows Claude Code's settings. On Windows, with the
+account's theme at `auto` or `custom:luna`, it names Luna's own theme too
+([accounts](accounts.md#themeslunajson-lunas-light-or-dark-on-windows)).
 
 `cwd` is the chat's folder; `CLAUDE_CONFIG_DIR` is the account folder;
 `DISABLE_AUTOUPDATER=1`; `CLAUDE_CODE_NO_FLICKER=1`, which asks for the
@@ -124,7 +126,10 @@ it to helpers, and only a Claude Code chat or login is given it again.
 `hooks/<chat>/`, `media/`, a note's name) is the id as `paths::id_file_name`
 spells it: Luna's own ids as they are, any
 other byte as `.` and two hex digits, so the login pane's
-`login:<provider>:<name>` could never make a name Windows refuses. A login
+`login:<provider>:<name>` could never make a name Windows refuses. What a crash
+leaves of them for a session that neither runs nor is a helper goes with the
+periodic sweep (`pty/probe.rs` `prune_session_files`), ten minutes old at least;
+of `hooks/<chat>/` only a real folder with nothing but Luna's `CLAUDE.md`. A login
 session (its folder the account folder) is no chat and writes no file at all:
 no hooks, tools, notes or library, and its one setting, the
 core-folder deny and `tui`, goes inline as `--settings {"permissions":{…},"tui":"fullscreen"}`. A worktree chat whose worktree is known resumes from
@@ -145,8 +150,8 @@ codex [resume <uuid>] -C <cwd> --no-daemon [--worktree] [--model <m>]
 
 `CODEX_HOME` is the account folder. The three `tui`/update `-c`s are what a
 Codex TUI is told at every start instead of a line in the account's
-`config.toml` (keys seen in 0.169.0). `tui.copy_on_select` follows Settings ›
-Chats › Copy on select: `"never"` for off (the default), `"always"` for on,
+`config.toml` (keys seen in 0.169.0). `tui.copy_on_select` follows Settings →
+New chats → Copy text as you select it: `"never"` for off (the default), `"always"` for on,
 and no `-c` at all where it is left to the account (0.171.0 takes `auto`,
 `always` or `never`). A helper's `app-server` has no TUI and
 takes the update check alone. A background helper passes `-c projects=…`
@@ -316,13 +321,20 @@ carries the library's `skillOverrides` and `claudeMdExcludes`
 (`claude_settings_file`), since only one `--settings` flag is taken. With the
 library's instructions, a helper's `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
 would have Claude Code read the memory of every added folder, so
-`claudeMdExcludes` also names the memory files of the others: the notes
-folder, the library's skills folders, the user's
+`claudeMdExcludes` also names the memory files of the others: the user's
 `permissions.additionalDirectories` (`claude/launch.rs` `memory_excludes`),
 each unless it lies above or below the folder worked in. A chat, its role
 layers in its system prompt, is given neither the variable nor these
-patterns. A chat with tools gets one more rule there: `permissions.allow`
-`Read(//<data>/agents/**)`, its notes folder (`notes_allow`).
+patterns. A chat or helper with tools gets one more rule there:
+`permissions.allow` `Read(//<data>/agents/<session>/**)`, the folder of what Luna
+writes for it (`notes_rules`). One that resumes a conversation begun before the
+last of the files straight in that folder was written, when sessions had no
+folders of their own, also gets `Read(//<data>/agents/*.md)` while any is left:
+`*.md` and not `*`, which would open the folders too. A chat's began at the first
+time in its transcript (`began_ms`), a helper's when it was spawned. Each of
+these rules, the `core/` deny too, comes twice where the data folder is reached by a link,
+as it is spelled and as it resolves, and has `*`, `[` and `]` of its path escaped
+(`read_rules`).
 
 Luna gets a helper's status from its stream. A Codex chat gets Luna's status hooks as
 `-c hooks.<Event>` overrides, each trusted for that run alone by a `-c
@@ -366,7 +378,12 @@ count for a new worktree and reasons for withholding grants.
 Held directory handles and relative opens refuse links and junctions while
 reading the source. Each grant binds Codex's effective source key, event and
 handler position to a hash of its normalized declaration. Codex opens the
-configuration independently when it loads. The chat combines project and status
+configuration independently when it loads. The hash takes in the fields that
+Codex hashes ([the list](../cli-compatibility.md#what-codexs-hook-hash-holds)).
+Codex leaves a field it does not know out of its hash and still runs the hook,
+so `for_roots` grants none that has a field Luna does not know, on the handler
+or its group. It names the field as the reason instead. `unsure` decides this
+for the grants and for the account's list alike. The chat combines project and status
 trust in a single `-c hooks.state` table. The helper puts project trust on
 the app-server command line for each turn and returns the skipped hooks from
 its first launch plan. Luna pins the first set of keys and hashes in the
@@ -480,8 +497,13 @@ configuration writes.
   In a padded composer the cursor must be in column 3 or later.
   A background fill identifies the block across blank input lines.
   With plain padding the first blank row ends the input. An empty
-  padded prompt requires the dim `Ask Codex to do anything` placeholder
-  and the cursor in column 3 on that row. The mode scanner follows the
+  padded prompt requires a dim placeholder (words, no arrow) and the cursor
+  in column 3 on that row.
+  Neither CLI's placeholder is told by its words, which change with the
+  version and with what the chat has just done: Codex's is dim, and Claude
+  Code's dim or a plain gray (`claude_placeholder`), with the caret, where the
+  pane has the focus, on its first letter. Text a person typed is in the
+  default color or a hue. The mode scanner follows the
   same bytes as the emulator so a partial repaint cannot clear a draft.
 
 ## Invariants

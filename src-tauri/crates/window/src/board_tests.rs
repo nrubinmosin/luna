@@ -542,8 +542,13 @@ fn guest_rebind_retries_an_unfinished_mode_read(cx: &mut TestAppContext) {
 }
 
 fn attach_catalog(w: &mut W<'_>, catalog: &WindowState, core: Value) -> (Models, Arc<FakeHost>) {
+    attach_nth(w, 1, "b", catalog, core)
+}
+
+/// The `n`th environment attached, its id `digit` over and over.
+fn attach_nth(w: &mut W<'_>, n: usize, digit: &str, catalog: &WindowState, core: Value) -> (Models, Arc<FakeHost>) {
     let guest = FakeHost::new();
-    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from(digit.repeat(32)).unwrap());
     guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
     *guest.target.lock().unwrap() = target.clone();
     guest.answer(cmd::CORE_STATE, core);
@@ -552,9 +557,58 @@ fn attach_catalog(w: &mut W<'_>, catalog: &WindowState, core: Value) -> (Models,
     guest.answer(cmd::SESSIONS_META, json!([]));
     guest.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached("", 1));
     guest.answer(cmd::ENSURE_CODEX_SESSION, demo::attached("", 1));
-    assert!(w.mailbox.attachment(1, "guest".into(), guest.clone()));
+    let name = if n == 1 { "guest".to_owned() } else { format!("guest {n}") };
+    assert!(w.mailbox.attachment(n, name, guest.clone()));
     w.cx.run_until_parked();
     (w.cx.update(|_, cx| crate::target_models(&target, cx).unwrap()), guest)
+}
+
+/// A target's header, picked with none of its chats on the board, puts its
+/// empty sheet up; a chat of it put in a pane then closes the sheet and has
+/// the keyboard, and what is typed goes to that chat of that target alone.
+#[gpui::test]
+fn a_chat_put_under_its_targets_empty_sheet_takes_the_keyboard(cx: &mut TestAppContext) {
+    use crate::state::Place;
+    let mut w = chats(cx, 2);
+    let (one, one_host) = attach_nth(&mut w, 1, "a", &demo::chats_state(2, true), up());
+    let (two, two_host) = attach_nth(&mut w, 2, "b", &demo::chats_state(2, true), up());
+    let targets = [(w.models.clone(), w.host.clone()), (one, one_host), (two, two_host)];
+    let typed = |i: usize| {
+        let sends = targets[i].1.sends_of(cmd::WRITE_SESSION);
+        sends.iter().map(|a| (a["id"].as_str().unwrap().to_owned(), a["data"].as_str().unwrap().to_owned())).collect::<Vec<_>>()
+    };
+    w.ws(|w, cx| {
+        w.state.auto_tile = false;
+        w.set_layout(2, cx);
+    });
+    for (from, to) in [(1, 0), (0, 1), (1, 2), (2, 1)] {
+        for chat in ["c-parser", "c-codex"] {
+            let target = targets[to].0.host.binding().target;
+            let other = Place::new(&targets[from].0.host.binding().target, chat);
+            w.ws(|w, cx| {
+                w.unseat(0, cx);
+                w.unseat(1, cx);
+                w.put(0, other, cx);
+            });
+            w.cx.run_until_parked();
+            w.cx.update(|window, cx| crate::focus_target(targets[to].0.clone(), None, window, cx));
+            w.cx.run_until_parked();
+            assert_eq!(w.state().peek, Some(Peek::Vacant(target.clone())));
+            let before = [0, 1, 2].map(typed);
+            w.keys("x");
+            assert_eq!([0, 1, 2].map(typed), before, "the sheet takes no text");
+            let place = Place::new(&target, chat);
+            w.ws(|w, cx| w.put(0, place.clone(), cx));
+            w.cx.run_until_parked();
+            assert_eq!((w.state().peek.clone(), w.state().home_chat()), (None, Some(&place)));
+            w.keys("y enter");
+            for (i, before) in before.iter().enumerate() {
+                let new: Vec<_> = typed(i)[before.len()..].iter().map(|(id, data)| format!("{id} {data:?}")).collect();
+                let expected = if i == to { vec![format!("{chat} \"y\""), format!("{chat} \"\\r\"")] } else { vec![] };
+                assert_eq!(new, expected, "{chat} from {from} to {to}, target {i}");
+            }
+        }
+    }
 }
 
 #[gpui::test]
@@ -966,7 +1020,7 @@ fn failed_guest_attach_leaves_the_native_workspace_editable(cx: &mut TestAppCont
         host.fail(panels_cmd::ENVIRONMENT_ATTACH, Some("Test attachment refused"));
     });
     let before = w.state();
-    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
     w.cx.run_until_parked();
     w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "attach work", window, cx)));
     w.cx.run_until_parked();
@@ -1138,6 +1192,17 @@ fn adoption_reports_the_shared_board_read_error(cx: &mut TestAppContext) {
     });
 }
 
+/// The dialog went as if the changes were made.
+#[gpui::test]
+fn what_the_person_allowed_and_was_not_made_is_said_until_dismissed(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    assert_eq!(w.notice_of("not-made"), None);
+    w.event(event::SETTINGS_NOT_MADE, Value::Null);
+    assert!(w.notice_of("not-made").is_some_and(|says| says.contains("were not made")));
+    w.ws(|w, cx| w.dismiss("not-made", cx));
+    assert_eq!(w.notice_of("not-made"), None);
+}
+
 #[gpui::test]
 fn guest_toasts_have_a_per_target_cooldown_and_plain_bounded_titles(cx: &mut TestAppContext) {
     let mut w = chats(cx, 1);
@@ -1279,11 +1344,11 @@ fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx:
 }
 
 #[gpui::test]
-fn settings_open_during_startup_loads_environments_on_each_coordinator(cx: &mut TestAppContext) {
+fn the_environments_opened_during_startup_load_on_each_coordinator(cx: &mut TestAppContext) {
     let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), json!({"state":"starting"}), json!([]), |host| {
         host.answer(panels_cmd::ENVIRONMENT_LIST, json!({"revision":1,"available":true,"canCreate":true,"environments":[]}));
     });
-    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
     w.cx.run_until_parked();
     assert!(w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).is_empty());
     for revision in 1..=2 {
@@ -1306,7 +1371,7 @@ fn a_legacy_active_id_never_switches_away_from_this_pc(cx: &mut TestAppContext) 
             }),
         );
     });
-    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
     w.cx.run_until_parked();
     assert!(w.host.calls_of(panels_cmd::ENVIRONMENT_ATTACH).is_empty());
     assert_eq!(w.models.host.binding().target, crate::identity::Target::ThisPc);
@@ -1340,6 +1405,12 @@ impl W<'_> {
 
     fn terminal_of(&mut self, id: &str) -> Option<gpui::EntityId> {
         self.view.read_with(self.cx, |v, cx| v.board.read(cx).terminal_of(id).map(|t| t.entity_id()))
+    }
+
+    /// Everything chat `id`'s session wrote is parsed, and drawn if it is shown.
+    fn settle(&mut self, id: &str) {
+        self.view.read_with(self.cx, |v, cx| v.board.read(cx).terminal_of(id).unwrap().read(cx).parser().settle());
+        self.cx.run_until_parked();
     }
 
     fn focus(&mut self, id: &str) {
@@ -2080,6 +2151,22 @@ fn stale_or_failed_looks_change_nothing(cx: &mut TestAppContext) {
     assert!(w.models.workspace.read_with(w.cx, |w, _| w.rounds) > rounds, "not stuck behind the hung one");
 }
 
+/// What is counted and told of a chat by its id goes at the look after the
+/// chat leaves the list, not under a look on its way.
+#[gpui::test]
+fn a_chat_off_the_list_leaves_no_count_behind(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    w.host.answer(cmd::SESSIONS_META, json!([{ "id": "c-parser", "meta": { "status": "waiting" } }]));
+    w.tick();
+    w.ws(|w, cx| w.on_exit("c-parser", cx));
+    w.tick();
+    let kept = |w: &mut W| w.models.workspace.read_with(w.cx, |w, _| w.kept_of("c-parser"));
+    assert_eq!(kept(&mut w), (true, true), "exited once, and told of its wait since");
+    w.ws(|w, cx| w.unlist_promoted("c-parser", cx));
+    w.tick();
+    assert_eq!(kept(&mut w), (false, false));
+}
+
 #[gpui::test]
 fn a_wait_is_told_once_and_rows_wait_for_the_core(cx: &mut TestAppContext) {
     let mut w = chats(cx, 1);
@@ -2124,6 +2211,78 @@ fn a_restart_resumes_the_session_as_it_is_now_and_lets_hidden_ones_go(cx: &mut T
     assert_eq!(last["resume"], "s-now");
     assert_eq!(w.host.calls_of(cmd::ENSURE_CODEX_SESSION).len(), codex_starts, "the hidden one is not started");
     assert!(w.terminal_of("c-codex").is_none(), "and let go");
+}
+
+/// Output of a chat kept warm off the board is parsed and draws no frame:
+/// the board used to draw for it as for a pane of its own.
+#[gpui::test]
+fn output_of_a_chat_off_the_board_draws_nothing(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 4);
+    // Each layout has seats of its own.
+    w.ws(|w, cx| {
+        w.set_layout(1, cx);
+        w.put(0, "c-parser", cx);
+    });
+    let frames = |w: &mut W<'_>| w.view.read_with(w.cx, |v, cx| v.title_bar.read(cx).controls.painted.get());
+    let before = frames(&mut w);
+    let hidden = ["c-codex", "c-notes", "c-old"];
+    for id in hidden.into_iter().cycle().take(30) {
+        assert!(w.host.output(id, b"\r\nstill at work"), "{id} is warm");
+        w.settle(id);
+    }
+    assert_eq!(frames(&mut w), before);
+    // On the board again, it shows what it was sent meanwhile.
+    w.ws(|w, cx| w.set_layout(4, cx));
+    let shown = frames(&mut w);
+    assert!(shown > before);
+    assert!(w.host.output("c-codex", b"\r\nstill at work"));
+    w.settle("c-codex");
+    assert_eq!(frames(&mut w), shown + 1);
+}
+
+/// Output that leaves the screen as it was draws no frame either: a CLI at
+/// work animates its window title, and hides and shows the cursor.
+#[gpui::test]
+fn output_that_changes_nothing_on_screen_draws_nothing(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 4);
+    let frames = |w: &mut W<'_>| w.view.read_with(w.cx, |v, cx| v.title_bar.read(cx).controls.painted.get());
+    assert!(w.host.output("c-codex", b"at work"));
+    w.settle("c-codex");
+    let before = frames(&mut w);
+    for title in ["* At work", "+ At work"] {
+        assert!(w.host.output("c-codex", format!("\x1b]0;{title}\x07\x1b[?25l\x1b[?25h\x1b[1;1Hat work").as_bytes()));
+        w.settle("c-codex");
+    }
+    assert_eq!(frames(&mut w), before);
+    // A move of the cursor alone shows.
+    assert!(w.host.output("c-codex", b"\x1b[1;1H"));
+    w.settle("c-codex");
+    assert_eq!(frames(&mut w), before + 1);
+}
+
+/// The whole board draws for one pane's output, but only the rows that
+/// changed are shaped anew: none in the other panes.
+#[gpui::test]
+fn one_panes_output_shapes_only_the_rows_it_changed(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 4);
+    let all = ["c-parser", "c-codex", "c-notes", "c-old"];
+    for id in all {
+        assert!(w.host.output(id, b"\x1b[2J\x1b[Hone\r\ntwo\r\nthree"));
+        w.settle(id);
+    }
+    let shaped = |w: &mut W<'_>| {
+        w.view.read_with(w.cx, |v, cx| {
+            let board = v.board.read(cx);
+            all.map(|id| board.terminal_of(id).unwrap().read(cx).drawn.borrow().shaped)
+        })
+    };
+    let before = shaped(&mut w);
+    for glyph in ["*", "+", "."] {
+        assert!(w.host.output("c-codex", format!("\x1b7\x1b[2;1H{glyph}\x1b8").as_bytes()));
+        w.settle("c-codex");
+    }
+    let after = shaped(&mut w);
+    assert_eq!(std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]), [0, 3, 0, 0]);
 }
 
 /// An exit of a spawn before the one the pane runs rests nothing.
@@ -2173,6 +2332,164 @@ fn the_next_waiting_chat_is_the_one_shown_waiting(cx: &mut TestAppContext) {
         w.next_waiting(cx);
     });
     assert_eq!(w.state().active.as_deref(), Some("c-notes"));
+}
+
+fn asking(status: &str, count: u32, goes_on: bool, tell: &str) -> Value {
+    json!([{ "id": "c-parser", "meta": {
+        "status": status,
+        "question": { "count": count, "waits": !goes_on, "goesOn": goes_on, "key": format!("k{tell}"), "tell": tell },
+    } }])
+}
+
+/// The same chat with no session of its own running.
+fn asking_at_rest(tell: &str) -> Value {
+    let mut look = asking("idle", 1, false, tell);
+    let question = look[0]["meta"]["question"].take();
+    look[0]["meta"] = Value::Null;
+    look[0]["question"] = question;
+    look
+}
+
+/// Neither an exit nor a core started anew answers a question: a chat whose
+/// session does not run shows it, is counted and gone to, and is told of once.
+#[gpui::test]
+fn a_question_stands_while_the_chats_session_does_not_run(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let shown = |w: &mut W<'_>| {
+        w.models.workspace.read_with(w.cx, |ws, cx| (ws.shown_status(ws.state.find("c-parser").unwrap(), cx), ws.waiting_count(cx)))
+    };
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 1, false, "1"));
+    w.tick();
+    w.ws(|w, cx| w.on_exit("c-parser", cx));
+    assert_eq!(shown(&mut w), (Status::Waiting, 1), "at once, before the next look");
+    w.host.desktop.notices.lock().unwrap().clear();
+    w.host.answer(cmd::SESSIONS_META, asking_at_rest("1"));
+    w.tick();
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Waiting, 1));
+    assert_eq!(w.host.desktop.notices.lock().unwrap().len(), 0);
+    w.ws(|w, cx| w.show_chat("c-codex", cx));
+    w.ws(|w, cx| w.next_waiting(cx));
+    assert_eq!(w.state().active.as_deref(), Some("c-parser"));
+    // Its CLI ended before the report was looked at.
+    w.host.answer(cmd::SESSIONS_META, asking_at_rest("2"));
+    w.tick();
+    w.tick();
+    assert_eq!(w.host.desktop.notices.lock().unwrap().len(), 1);
+    w.host.answer(cmd::SESSIONS_META, json!([{ "id": "c-parser", "meta": null }]));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Resting, 0));
+}
+
+/// An environment's chat asks as one of This PC's does. Its notifications share
+/// a budget: one held back is told by a later look, not lost.
+#[gpui::test]
+fn an_environments_question_is_shown_and_told_within_its_budget(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+    // This PC's window shows them, its own chats having nothing to say.
+    w.host.answer(cmd::SESSIONS_META, json!([]));
+    w.tick();
+    w.host.desktop.notices.lock().unwrap().clear();
+    let bodies = |w: &W<'_>| w.host.desktop.notices.lock().unwrap().iter().map(|n| n.body.clone()).collect::<Vec<_>>();
+    let told = |w: &W<'_>| guest.workspace.read_with(w.cx, |ws, _| ws.state.find("c-parser").unwrap().question_told.clone());
+    host.answer(cmd::SESSIONS_META, asking("busy", 1, true, "1"));
+    w.tick();
+    assert_eq!(guest.workspace.read_with(w.cx, |ws, _| ws.live("c-parser").question_tag(false)).as_deref(), Some("1 question"));
+    assert_eq!((bodies(&w).len(), told(&w).as_deref()), (1, Some("1")));
+    host.answer(cmd::SESSIONS_META, asking("idle", 2, false, "2"));
+    w.tick();
+    assert_eq!((bodies(&w).len(), told(&w).as_deref()), (1, Some("1")), "within 30 s of the last");
+    w.cx.executor().advance_clock(Duration::from_secs(31));
+    w.cx.run_until_parked();
+    w.tick();
+    let shown = bodies(&w);
+    assert!(shown.len() == 2 && shown[1].ends_with("waits for you, with 2 questions"), "{shown:?}");
+    assert_eq!(told(&w).as_deref(), Some("2"));
+}
+
+/// A chat at rest whose report asks something waits; one at work stays at
+/// work with the question a mark beside it. Ctrl+Shift+W goes to either.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_question_shows_beside_what_the_chat_does(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    let shown = |w: &mut W<'_>| {
+        w.models.workspace.read_with(w.cx, |ws, cx| {
+            let chat = ws.state.find("c-parser").unwrap();
+            (ws.shown_status(chat, cx), ws.waiting_count(cx), ws.questions(cx))
+        })
+    };
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 0, false, "1"));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Waiting, 1, 0));
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 3, false, "1b"));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Waiting, 1, 3), "a chat that waits has its questions in the count too");
+    w.host.answer(cmd::SESSIONS_META, asking("busy", 2, true, "2"));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Working, 0, 2));
+    assert!(w.cx.debug_bounds("sidebar-question-c-parser").is_some());
+    assert!(w.cx.debug_bounds("pane-1-question").is_some());
+    w.ws(|w, cx| w.show_chat("c-codex", cx));
+    w.ws(|w, cx| w.next_waiting(cx));
+    assert_eq!(w.state().active.as_deref(), Some("c-parser"));
+    w.host.answer(cmd::SESSIONS_META, json!([{ "id": "c-parser", "meta": { "status": "busy" } }]));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Working, 0, 0));
+    assert!(w.cx.debug_bounds("sidebar-question-c-parser").is_none());
+}
+
+/// The core says which report is news (`Question::tell`); each is told once,
+/// by this window or one started after it.
+#[gpui::test]
+fn a_question_is_told_once_and_says_whether_the_chat_goes_on(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    w.host.desktop.notices.lock().unwrap().clear();
+    let told = |w: &mut W<'_>, looks: Value| {
+        w.host.answer(cmd::SESSIONS_META, looks);
+        w.tick();
+        w.tick();
+        let notices = std::mem::take(&mut *w.host.desktop.notices.lock().unwrap());
+        notices.into_iter().map(|n| (n.title, n.body)).collect::<Vec<_>>()
+    };
+    assert_eq!(told(&mut w, asking("idle", 1, false, "")), [], "asked before Luna looked");
+    let name = w.state().find("c-parser").unwrap().name.clone();
+    let says = |title: &str, body: &str| vec![(title.to_owned(), format!("\u{201c}{name}\u{201d} {body}"))];
+    assert_eq!(told(&mut w, asking("busy", 1, true, "1")), says("Claude Code has 1 question", "goes on, with 1 question for you"));
+    assert_eq!(told(&mut w, asking("idle", 1, true, "1")), [], "the same question in the next report");
+    assert_eq!(told(&mut w, asking("idle", 0, false, "2")), says("Claude Code is waiting", "waits for you"));
+    assert_eq!(told(&mut w, asking("idle", 2, false, "3")), says("Claude Code is waiting", "waits for you, with 2 questions"));
+    let mut neither = asking("idle", 1, true, "4");
+    neither[0]["meta"]["question"]["goesOn"] = false.into();
+    assert_eq!(told(&mut w, neither), says("Claude Code has 1 question", "has 1 question for you"), "it said neither");
+    assert_eq!(w.state().find("c-parser").unwrap().question_told.as_deref(), Some("4"), "kept for the next window");
+}
+
+/// Clear question, in the list's menu and the pane's: gone at once, and the
+/// core told which report it was.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_question_is_cleared_from_the_menus(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    let menu = |w: &mut W<'_>| {
+        let at = w.cx.debug_bounds("row-c-parser").unwrap().center();
+        w.cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        w.cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        w.cx.run_until_parked();
+    };
+    menu(&mut w);
+    assert!(w.cx.debug_bounds("sidebar-menu-clear-question").is_none(), "nothing to clear");
+    w.keys("escape");
+    w.host.answer(cmd::CLEAR_QUESTION, json!(null));
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 1, false, "1"));
+    w.tick();
+    menu(&mut w);
+    let item = w.cx.debug_bounds("sidebar-menu-clear-question").expect("the item").center();
+    w.cx.simulate_click(item, gpui::Modifiers::none());
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(cmd::CLEAR_QUESTION), [json!({ "id": "c-parser", "key": "k1" })]);
+    assert!(w.models.workspace.read_with(w.cx, |ws, _| ws.live("c-parser").question.is_none()));
 }
 
 /// Esc in a peek: the frame has the keyboard as it opens, and Esc closes
@@ -2334,8 +2651,22 @@ fn a_pane_waits_for_the_core_and_for_an_account_it_knows(cx: &mut TestAppContext
         c.account = "nobody".into();
         cx.notify();
     });
-    let why = w.models.workspace.read_with(w.cx, |w, _| w.spec_of("c-parser").unwrap_err());
+    let why = w.models.workspace.read_with(w.cx, |w, cx| w.spec_of("c-parser", cx).unwrap_err());
     assert!(why.contains("not one Luna knows"), "{why}");
+}
+
+/// While Luna's settings do not read, no list of accounts comes: the pane
+/// says that, not that it waits for the list.
+#[gpui::test]
+fn a_pane_whose_accounts_cannot_come_says_why(cx: &mut TestAppContext) {
+    let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+        host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+        host.fail(cmd::LIST_ACCOUNTS, Some("Luna cannot read its settings."));
+    });
+    assert!(w.host.calls_of(cmd::ENSURE_CLAUDE_SESSION).is_empty());
+    let why = w.models.workspace.read_with(w.cx, |w, cx| w.spec_of("c-parser", cx).unwrap_err());
+    let said = w.cx.update(|_, cx| crate::banner::settings_said(w.models.core.read(cx)));
+    assert_eq!(Some(why), said);
 }
 
 #[gpui::test]
@@ -2729,15 +3060,89 @@ mod clicks {
         serde_json::to_value(CoreState { state: LinkState::Mismatch, core: None, error: Some("another core".into()), revision }).unwrap()
     }
 
+    /// The core runs, so the start did its work: that the window cannot use it
+    /// is said of the link, and a stop later is a stop.
     #[gpui::test]
-    fn settings_asks_again_for_the_offer_when_a_guest_link_turns_into_a_mismatch(cx: &mut TestAppContext) {
+    fn a_start_that_reached_a_core_of_another_version_did_not_fail(cx: &mut TestAppContext) {
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |_| {});
+        let stopped = |revision| serde_json::to_value(CoreState { state: LinkState::Stopped, core: None, error: None, revision }).unwrap();
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), stopped(1));
+        let target = guest.host.binding().target;
+        let finish = |w: &mut W<'_>| {
+            guest.workspace.update(w.cx, |ws, cx| ws.finish_start(Some("The guest core does not match.".into()), cx));
+        };
+        let failed =
+            |w: &W<'_>| guest.workspace.read_with(w.cx, |ws, _| matches!(ws.environment_start, workspace::EnvironmentStart::Failed(_)));
+        finish(&mut w);
+        assert!(failed(&w));
+        // The link's word comes after the start's, or before it.
+        w.mailbox.local(target.clone(), event::CORE_STATE, mismatch(2));
+        w.cx.run_until_parked();
+        assert!(!failed(&w));
+        finish(&mut w);
+        assert!(!failed(&w));
+        w.mailbox.local(target, event::CORE_STATE, stopped(3));
+        w.cx.run_until_parked();
+        assert!(!failed(&w), "a stop in Docker is no failed start");
+    }
+
+    /// A core of this build that cannot be used is no start that worked.
+    #[gpui::test]
+    fn a_start_whose_core_of_this_build_refused_keeps_its_error(cx: &mut TestAppContext) {
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |_| {});
+        let refused = crate::dto::Core { refused: Some("elevated".into()), ..demo::core() };
+        let link = CoreState { state: LinkState::Mismatch, core: Some(refused), error: None, revision: 1 };
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), serde_json::to_value(link).unwrap());
+        guest.workspace.update(w.cx, |ws, cx| ws.finish_start(Some("The guest core refused.".into()), cx));
+        assert!(guest.workspace.read_with(w.cx, |ws, _| matches!(ws.environment_start, workspace::EnvironmentStart::Failed(_))));
+    }
+
+    /// The same for the panel's word of a failed Start, once the row runs.
+    #[gpui::test]
+    fn the_panel_drops_a_failed_start_that_reached_another_version(cx: &mut TestAppContext) {
+        use crate::environments::EnvironmentWork;
+        let older = crate::dto::Core { version: "0.0.1".into(), ..demo::core() };
+        for (core, kept) in [(older, false), (demo::core(), true)] {
+            let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+                host.answer(panels_cmd::ENVIRONMENT_LIST, guest_rows(json!({})));
+            });
+            let link = CoreState { state: LinkState::Mismatch, core: Some(core), error: None, revision: 1 };
+            attach_catalog(&mut w, &demo::chats_state(1, true), serde_json::to_value(link).unwrap());
+            let id = "b".repeat(32);
+            w.models.core.update(w.cx, |core, _| {
+                let failed =
+                    EnvironmentWork::Failed { name: "guest".into(), reason: "No match.".into(), command: panels_cmd::ENVIRONMENT_START };
+                core.environment_work.insert(id.clone(), failed);
+            });
+            w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+            w.cx.run_until_parked();
+            assert_eq!(w.models.core.read_with(w.cx, |core, _| core.environment_work.contains_key(&id)), kept);
+        }
+    }
+
+    #[gpui::test]
+    fn the_panel_says_that_the_list_waits_for_the_core_to_be_restarted(cx: &mut TestAppContext) {
+        let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), mismatch(1), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, json!(null)); // it offers environments
+            host.defer(panels_cmd::ENVIRONMENT_LIST);
+        });
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("environments-need-core").is_some());
+        w.mailbox.local(crate::identity::Target::ThisPc, event::CORE_STATE, replaced(2));
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("environments-need-core").is_none(), "now it is being read");
+    }
+
+    #[gpui::test]
+    fn the_panel_asks_again_for_the_offer_when_a_guest_link_turns_into_a_mismatch(cx: &mut TestAppContext) {
         let rows = guest_rows(json!({}));
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
             host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
         });
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
         let target = guest.host.binding().target;
-        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
         w.cx.run_until_parked();
         let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
         assert_eq!(asked(&w), 1, "the offers are asked once, with the rows");
@@ -2756,14 +3161,14 @@ mod clicks {
     }
 
     #[gpui::test]
-    fn settings_asks_for_the_offer_of_a_mismatch_that_arrives_while_the_offers_are_still_out(cx: &mut TestAppContext) {
+    fn the_panel_asks_for_the_offer_of_a_mismatch_that_arrives_while_the_offers_are_still_out(cx: &mut TestAppContext) {
         let rows = guest_rows(json!({}));
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
             host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
         });
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
         w.host.defer(panels_cmd::ENVIRONMENT_LIST);
-        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
         w.cx.run_until_parked();
         let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
         while asked(&w) == 0 {
@@ -2791,21 +3196,21 @@ mod clicks {
         });
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
         let label = |w: &W<'_>| guest.core.read_with(w.cx, |core, _| core.expected_shutdown);
-        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
         w.cx.run_until_parked();
         for reply in [Ok(rows.clone()), Err("Recovery failed.".to_owned())] {
             assert_eq!(label(&w), None);
-            assert!(w.cx.debug_bounds("environment-alert").is_some());
+            assert!(w.cx.debug_bounds("environment-why-0").is_some());
             w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "recover guest", window, cx)));
             w.cx.run_until_parked();
-            assert_eq!(label(&w), Some("Recovering…"));
-            assert!(w.cx.debug_bounds("environment-alert").is_none(), "no red beside the operation's label");
+            assert_eq!(label(&w), Some("Finishing the update…"));
+            assert!(w.cx.debug_bounds("environment-why-0").is_none(), "no red beside the operation's label");
             assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_RECOVER).len(), 1 + usize::from(reply.is_err()));
             assert!(w.host.resolve(panels_cmd::ENVIRONMENT_RECOVER, reply.clone()));
             w.cx.run_until_parked();
             // A failure leaves nothing hidden: the link and the operation's error show.
             assert_eq!(label(&w), None);
-            assert!(w.cx.debug_bounds("environment-alert").is_some());
+            assert!(w.cx.debug_bounds("environment-why-0").is_some());
             w.host.defer(panels_cmd::ENVIRONMENT_RECOVER);
         }
     }
@@ -2980,6 +3385,136 @@ mod clicks {
         assert_eq!(w.state().current().splits(), Splits::default());
         w.ws(|w, cx| w.set_layout(4, cx));
         assert_eq!(w.state().current().splits(), Splits::default(), "every layout's");
+    }
+
+    /// The rows a pane keeps as drawn are those it draws from nothing,
+    /// whatever changed on it since: its text, selection, place, theme or
+    /// scale.
+    #[gpui::test]
+    fn rows_kept_as_drawn_are_the_rows_drawn_from_nothing(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let pane = |w: &mut W<'_>| w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_of("c-parser").unwrap());
+        let rows = |w: &mut W<'_>| pane(w).read_with(w.cx, |p, _| p.drawn.borrow().rows());
+        let text = "\x1b[2J\x1b[Hplain \x1b[1;31mbold red\x1b[0m \u{754c}e\u{301}\r\n\x1b[4munder\x1b[4:3mwavy\x1b[0m \u{256d}\u{2500}\u{2573}\u{2588}\r\nlast";
+        assert!(w.host.output("c-parser", text.as_bytes()));
+        w.settle("c-parser");
+        let at = |w: &mut W<'_>, col: f32| {
+            let g = pane(w).read_with(w.cx, |p, _| p.geom());
+            gpui::point(g.origin.x + g.cell_w * col, g.origin.y + g.line_h * 0.5)
+        };
+        type Change<'a> = (&'static str, &'a dyn Fn(&mut W<'_>));
+        let changes: [Change<'_>; 6] = [
+            ("text", &|w| {
+                assert!(w.host.output("c-parser", b"\x1b[3;1Hother"));
+                w.settle("c-parser");
+            }),
+            ("a selection", &|w| {
+                let (from, to) = (at(w, 0.2), at(w, 8.8));
+                drag(w, Some(from), &[to]);
+                let_go(w, to);
+            }),
+            ("another place", &|w| w.ws(|w, cx| w.put(1, "c-parser", cx))),
+            ("the selection gone", &|w| {
+                let there = at(w, 3.5);
+                drag(w, Some(there), &[]);
+                let_go(w, there);
+            }),
+            ("another theme", &|w| {
+                w.cx.update(|_, cx| w.models.cycle_theme(cx));
+                w.cx.run_until_parked();
+            }),
+            ("another scale", &|w| w.ws(|w, cx| w.set_ui_scale(125, cx))),
+        ];
+        let mut last = rows(&mut w);
+        for (what, change) in changes {
+            change(&mut w);
+            let kept = rows(&mut w);
+            assert_ne!(kept, last, "{what} shows");
+            pane(&mut w).update(w.cx, |p, cx| {
+                p.drawn.take();
+                cx.notify();
+            });
+            w.cx.run_until_parked();
+            assert_eq!(rows(&mut w), kept, "{what}");
+            last = kept;
+        }
+    }
+
+    /// The copy key's grant in an environment's pane is for the press
+    /// straight after a selection there. What is done elsewhere in the window
+    /// ends that, though the pane is under none of it and keeps the keyboard.
+    #[gpui::test]
+    fn a_gesture_elsewhere_in_the_window_takes_the_copy_keys_grant_back(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, ScrollDelta, ScrollEvent, point, px};
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(2, true)), up(), json!([]), |host| {
+            host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            *host.target.lock().unwrap() =
+                crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+            *host.coordinator.lock().unwrap() = Some(("a".repeat(32), 1));
+        });
+        w.cx.update(|window, _| window.activate_window());
+        w.focus("c-parser");
+        let none = Modifiers::none();
+        let cell = |w: &mut W<'_>, pane: usize, col: f32| {
+            let g = w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_in(pane, cx).unwrap().read(cx).geom());
+            point(g.origin.x + g.cell_w * col, g.origin.y + g.line_h * 1.5)
+        };
+        // Parsed on a thread of its own: a drag goes by the modes only then.
+        let output = |w: &mut W<'_>, bytes: &[u8]| {
+            assert!(w.host.output("c-parser", bytes));
+            w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_in(0, cx).unwrap().read(cx).parser().settle());
+            w.cx.run_until_parked();
+        };
+        // Whether Ctrl+C is granted a copy after `between`.
+        let granted = |w: &mut W<'_>, what: &str, between: &dyn Fn(&mut W<'_>)| {
+            let before = w.host.desktop.written.lock().unwrap().len();
+            output(w, b"\x1b[?1003h\x1b[?1006h");
+            let (from, to) = (cell(w, 0, 0.5), cell(w, 0, 4.5));
+            drag(w, Some(from), &[to]);
+            let_go(w, to);
+            // The release's own grant, used up.
+            output(w, b"\x1b]52;c;?\x07");
+            between(w);
+            let back = cell(w, 0, 6.5);
+            w.cx.simulate_mouse_move(back, None, none);
+            assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"), "{what}: the pane keeps the keyboard");
+            w.keys("ctrl-c");
+            output(w, b"\x1b]52;c;c2VsZWN0aW9u\x07");
+            w.host.desktop.written.lock().unwrap().len() - before
+        };
+        let divider = |w: &mut W<'_>| w.cx.debug_bounds("split-col").expect("a divider between two panes").center();
+        assert_eq!(granted(&mut w, "nothing between", &|_| {}), 1);
+        let over = |w: &mut W<'_>| {
+            let there = cell(w, 1, 3.5);
+            w.cx.simulate_mouse_move(there, None, none);
+        };
+        assert_eq!(granted(&mut w, "the pointer alone, over the other pane and back", &over), 1);
+        let moved = |w: &mut W<'_>| {
+            let at = divider(w);
+            let to = at + point(px(40.), px(0.));
+            drag(w, Some(at), &[to]);
+            let_go(w, to);
+        };
+        assert_eq!(granted(&mut w, "the divider dragged", &moved), 0);
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let pressed = |w: &mut W<'_>| {
+                let at = divider(w);
+                w.cx.simulate_mouse_down(at, button, none);
+                w.cx.simulate_mouse_up(at, button, none);
+                // The divider takes the left button alone: past it, any
+                // other gives the keyboard to the window.
+                if button != MouseButton::Left {
+                    w.focus("c-parser");
+                }
+            };
+            assert_eq!(granted(&mut w, &format!("{button:?} pressed on the divider"), &pressed), 0);
+        }
+        let turned = |w: &mut W<'_>| {
+            let position = cell(w, 1, 3.5);
+            w.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Lines(point(0., 1.)), ..Default::default() });
+        };
+        assert_eq!(granted(&mut w, "the wheel turned over the other pane", &turned), 0);
+        assert_eq!(granted(&mut w, "a new selection", &|_| {}), 1);
     }
 
     /// A press, one move and the release move the divider: the window's own
@@ -3398,6 +3933,162 @@ mod clicks {
         w.cx.executor().advance_clock(Duration::from_secs(1));
         w.cx.run_until_parked();
         assert!(w.cx.debug_bounds("tip").is_some(), "offered again back in");
+    }
+
+    /// Ctrl+N and Ctrl+- do what they do anywhere in the window.
+    fn window_keys_work(w: &mut W<'_>, after: &str) {
+        let dialogs = w.view.read_with(w.cx, |v, _| v.dialogs.clone());
+        let scale = w.state().ui_scale;
+        w.keys("ctrl--");
+        assert!(w.state().ui_scale < scale, "Ctrl+-: {after}");
+        w.keys("ctrl-0");
+        w.keys("ctrl-n");
+        assert_eq!(dialogs.read_with(w.cx, |d, _| d.shown()), Some("new-chat"), "Ctrl+N: {after}");
+        w.keys("escape");
+        assert!(dialogs.read_with(w.cx, |d, _| d.shown()).is_none(), "Esc closes New chat: {after}");
+    }
+
+    /// Every panel, closed by Esc, by its X and by what closes it from
+    /// outside, gives the keyboard back: to the active pane's terminal, or
+    /// with no pane open to the window.
+    #[gpui::test]
+    fn a_closed_panel_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        use crate::panels::{self, Panel};
+        for panes in [true, false] {
+            let mut state = demo::chats_state(2, true);
+            if !panes {
+                state.clear_board(0);
+                state.active = None;
+            }
+            let mut w = open_as(cx, demo::kept(&state), up(), json!([]), |host| {
+                panels::demo::answer_all(host);
+                crate::dialogs::demo::answer_all(host);
+            });
+            let home = panes.then(|| "c-parser".to_owned());
+            if panes {
+                w.focus("c-parser");
+            }
+            for (panel, close) in [
+                (Panel::Library, "library-close"),
+                (Panel::Settings, "settings-close"),
+                (Panel::Accounts, "accounts-close"),
+                (Panel::Properties, "session-properties-close"),
+            ] {
+                if panel == Panel::Properties && !panes {
+                    continue;
+                }
+                for how in ["escape", "x", "outside"] {
+                    let after = format!("{panel:?} by {how}, panes: {panes}");
+                    let layer = w.view.read_with(w.cx, |v, _| v.panels.clone());
+                    w.cx.update(|window, cx| layer.update(cx, |l, cx| l.open(panel, window, cx)));
+                    w.cx.run_until_parked();
+                    assert_eq!(layer.read_with(w.cx, |l, _| l.shown()), Some(panel));
+                    assert!(w.focused_terminal().is_none(), "the panel has the keyboard: {after}");
+                    match how {
+                        "escape" => w.keys("escape"),
+                        "x" => click(&mut w, close),
+                        _ => layer.update(w.cx, |l, cx| l.close(cx)),
+                    }
+                    w.cx.run_until_parked();
+                    assert!(layer.read_with(w.cx, |l, _| l.shown()).is_none(), "{after}");
+                    assert_eq!(w.focused_terminal(), home, "{after}");
+                    window_keys_work(&mut w, &after);
+                    assert_eq!(w.focused_terminal(), home, "New chat closed: {after}");
+                }
+            }
+        }
+    }
+
+    /// A dialog over a panel gives the keyboard back to the panel, not to a
+    /// terminal under it: Esc then closes the panel.
+    #[gpui::test]
+    fn a_dialog_over_a_panel_gives_the_keyboard_back_to_it(cx: &mut TestAppContext) {
+        use crate::panels::{self, Panel};
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(2, true)), up(), json!([]), |host| {
+            panels::demo::answer_all(host);
+            crate::dialogs::demo::answer_all(host);
+        });
+        w.focus("c-parser");
+        let (panels, dialogs) = w.view.read_with(w.cx, |v, _| (v.panels.clone(), v.dialogs.clone()));
+        w.cx.update(|window, cx| panels.update(cx, |l, cx| l.open(Panel::Settings, window, cx)));
+        w.cx.run_until_parked();
+        w.keys("ctrl-n");
+        assert_eq!(dialogs.read_with(w.cx, |d, _| d.shown()), Some("new-chat"));
+        w.keys("escape");
+        assert!(dialogs.read_with(w.cx, |d, _| d.shown()).is_none());
+        assert_eq!(panels.read_with(w.cx, |l, _| l.shown()), Some(Panel::Settings));
+        assert!(w.focused_terminal().is_none(), "the panel has it, not a terminal under it");
+        w.keys("escape");
+        assert!(panels.read_with(w.cx, |l, _| l.shown()).is_none(), "Esc is the panel's");
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"));
+        assert!(w.typed("c-parser").iter().all(|t| t != "\x1b"), "no Esc reached the CLI under them");
+    }
+
+    /// The list, the status bar and a pane's title bar take a status's color
+    /// from one place (kit/badge.rs), wide and narrow.
+    #[gpui::test]
+    fn every_status_is_drawn_from_one_place(cx: &mut TestAppContext) {
+        use crate::kit::drawn_status::take;
+        let ids = ["c-parser", "c-codex", "c-notes", "c-old"];
+        let of = [Status::Working, Status::Waiting, Status::Background, Status::Resting];
+        let w = open(cx, demo::kept(&demo::chats_state(4, true)));
+        let lives = ["running", "asking", "ended", "ended"]
+            .iter()
+            .zip(ids)
+            .map(|(phase, id)| json!({ "id": id, "life": { "phase": phase, "background": { "shells": u32::from(id == "c-notes") } } }));
+        w.mailbox.event(crate::status::event::POWER_STATE, json!({ "revision": 1, "summary": { "sessions": lives.collect::<Vec<_>>() } }));
+        w.cx.run_until_parked();
+        for (span, pane) in [(1600., "chip"), (700., "dot")] {
+            take();
+            w.cx.simulate_resize(gpui::size(gpui::px(span), gpui::px(800.)));
+            w.cx.update(|window, _| window.refresh());
+            w.cx.run_until_parked();
+            let drawn = take();
+            for status in of {
+                assert!(drawn.contains(&("count", status)), "the bar's {status:?} at {span}");
+                assert!(drawn.contains(&("row", status)), "the list's {status:?} at {span}");
+                assert!(drawn.contains(&(pane, status)), "a pane's {status:?} at {span}");
+            }
+        }
+    }
+
+    /// A pill is cut only where the bar has no room for it: on a wide pane
+    /// "Claude Code default" and "1 waiting for you" are whole, past the share
+    /// each is given when short.
+    #[gpui::test]
+    fn a_panes_pills_are_whole_where_the_bar_has_room(cx: &mut TestAppContext) {
+        let mut state = demo::chats_state(1, true);
+        let chat = state.find_mut("c-parser").unwrap();
+        (chat.model, chat.account) = (None, "an-account-with-a-long-name".into());
+        assert_eq!(chat.pane_model(), "Claude Code default");
+        let mut w = open_as(cx, demo::kept(&state), up(), demo::looks(), |host| {
+            host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, crate::dialogs::demo::helpers());
+        });
+        let resize = |w: &mut W<'_>, span| {
+            w.cx.simulate_resize(gpui::size(gpui::px(span), gpui::px(800.)));
+            w.cx.run_until_parked();
+        };
+        let words = |w: &mut W<'_>, text: &str| {
+            w.cx.update(|window, _| {
+                let font = gpui::font(crate::font::FAMILY);
+                let font = window.text_system().resolve_font(&font);
+                text.chars().map(|c| window.text_system().layout_width(font, crate::scale::text(), c)).sum::<gpui::Pixels>()
+            })
+        };
+        resize(&mut w, 1900.);
+        for (pill, text) in [
+            ("pane-1-helpers-waiting", "1 waiting for you"),
+            ("pane-1-model", "Claude Code default"),
+            ("pane-1-account", "an-account-with-a-long-name"),
+        ] {
+            let (whole, drawn) = (words(&mut w, text), width(&mut w, pill));
+            assert!(drawn >= whole + crate::scale::u(18.), "{pill}: {drawn:?} for {whole:?} of text");
+        }
+        assert!(w.cx.debug_bounds("pane-1-menu").unwrap().right() <= gpui::px(1900.));
+        // Short of room, what is over its share goes first.
+        resize(&mut w, 800.);
+        assert!(width(&mut w, "pane-1-model") <= crate::scale::u(110.));
+        assert!(width(&mut w, "pane-1-name") >= crate::scale::u(20.));
     }
 
     #[gpui::test]

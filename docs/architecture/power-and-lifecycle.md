@@ -42,17 +42,39 @@ One `activity::Life` per session ([ADR-0031](../adr/0031-one-lifecycle-record-pe
 | `turnStartedMs` | while a turn runs or asks, when it began |
 | `background` | what runs beside the turns: `shells`, `crons`, `subagents`, and `names` where Luna can tell (a task's description, a Codex command, a helper's leftover "tail.exe (pid 22104)") |
 | `turnsEnded` | turns ended, across respawns and resumes; only grows (`keep_count`, `count_at_least`) |
+| `atPrompt` | a Codex chat at its composer that has had no turn: its phase is still `unknown`, so it is active, but it is shown and told to agents as idle |
 
 `Life::active` is the one liveness test: any phase but `ended`, or anything in
 `background`. **Unknown is active.** A chat that is active holds the PC; a
 helper does only while its phase is not `ended`, or its last turn is in doubt
 (`SessionLife::of_helper`, `Entry::in_doubt`).
 Nothing is measured: no CPU, no I/O, no output, and no process is looked at for
-a chat ([ADR-0044](../adr/0044-the-cli-says-what-holds-the-pc.md)). The one screen Luna reads is Codex's approval dialog, while the
-rollout says a turn runs (below). What a CLI does not say is not seen.
+a chat ([ADR-0044](../adr/0044-the-cli-says-what-holds-the-pc.md)). Luna reads a screen for two things only: Codex's approval dialog, while the
+rollout says a turn runs, and what either CLI shows before its first turn
+(both below). What a CLI does not say is not seen.
 
 ### Where each CLI's record comes from
 
+- **Before a chat's first turn, either CLI.** Neither says a word of the
+  prompts it starts with (folder trust, a review of hooks, a sign-in, a theme):
+  Claude Code writes its registry entry only once they are answered, and Codex
+  writes no rollout and posts no hook before the first turn. So while nothing
+  else has spoken for this process (`Track::unheard`), each read looks at the
+  screen (`pty/screen.rs` `at_start_on`). No composer, words of a prompt Luna
+  knows (`start_prompts`), and Enter or
+  Esc named in the last rows (they wrap in a narrow pane) or, in Claude Code, a
+  numbered list with the cursor on it, is a prompt that waits for the person:
+  `asking`, with no turn begun and none
+  counted. What the CLI before it under the same id said goes with that CLI
+  (`take`), told by its time: a hook of the new one may come before the first
+  read of it. Codex's composer is `atPrompt`. Once the composer has
+  stood on the screen for two reads (`COMPOSER_STANDS_MS`), a later dialog is
+  one the person opened (`Track::opened`), not a start-up prompt; one read is
+  not enough, as Codex paints its composer for a moment before such a prompt
+  covers it. A screen that shows neither leaves the record `unknown`.
+  `ask_of` gives such a prompt as the list on the screen, never as a tool's
+  permission, and one that is no list Luna can read as no ask at all. No text
+  is typed into one ([agents-and-tools.md](agents-and-tools.md)).
 - **Claude Code, a chat.** Its hooks, posted to the hub through the
   `--settings` file and applied at once (`on_hook`): `UserPromptSubmit`,
   `PostToolUse` → running; `PermissionRequest`, `PreToolUse` of
@@ -144,7 +166,8 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   process's turn, or this one's under a wall clock set back.
   Missing evidence is `unknown`, never ended: no rollout found (it appears
   with the first turn, so a chat just started has none, and holds the PC
-  awake until its first turn ends: no hook of Codex's speaks before its first
+  awake until its first turn ends, though at its composer it is shown as idle:
+  no hook of Codex's speaks before its first
   prompt, `SessionStart` firing inside that turn), one
   that will not open or breaks off mid-read (`pty::lines_from`; the scan read
   before is no word on what came since), or one with no turn event read yet.
@@ -238,7 +261,7 @@ Every consumer reads the record, and none keeps a verdict of its own:
 | The rows' status (`sessions_meta`) | `Life::status` as the power board reads it: `busy`, `waiting`, `background` (turn over, work of its own beside it), `idle`; the disk's own word until a record exists; a live session with nothing on disk yet answers the record's word alone (unknown reads `busy`), not no meta |
 | `luna_session_get` diagnostics' `leftRunning` | the background's names, else its counts |
 | The person's Delete dialog (`at_stake`) | a helper's phase and background |
-| autoDelete (`reap`) | not active, with no live helper under it, no answer owed and no wait on it, for 30 min (the clock starts over when one of these stops holding) |
+| autoDelete (`reap`) | not active, with no live helper under it, no answer owed and no wait on it, for 30 min, 72 h for one stopped mid-turn (the clock starts over when one of these stops holding) |
 | The core's idle exit, `Welcome.sessions` and `left_only`, `close_if_left_only` | helpers active (`background::running_counts`); left only = active between turns, with only processes left in its job |
 
 ## Process jobs
@@ -430,7 +453,8 @@ first. Only on consent does Luna ask guests to wind down in parallel
   the window starts over from that activity. Due, it is decided behind a
   barrier (`power::barrier`): admission closes first, under the power lock
   (`State::closing`, and for whoever asks under other locks the start gate,
-  `starts.rs`, which an update closes too: [Updates](#updates)):
+  `starts.rs`, which an update closes too: [Updates](#updates), and
+  [settings never read](overview.md#settings-never-read)):
   agents' sends, spawns and answers are refused with "Luna is shutting down",
   a helper's turn does not start (`spawn_turn`; its batch is queued again,
   not ended as an error, and started once admission opens: `requeue_refused`,
@@ -589,7 +613,12 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   (its pid gone) blocks nothing; an old core still running holds `core.lock`,
   so the new one leaves at once and no core comes up for the window. A
   core of another build with no sessions is replaced at once; with sessions only
-  on a button. A core of an older version whose sessions were stopped for an
+  on a button. So is one with `Welcome.environment_work` (`coordinator::busy`):
+  work on an environment goes on, a power rule is armed, or an environment is
+  not known to be idle, as with a chat open in it. An update through the
+  updater or by Setup meets it the same way: it stops the sessions of This PC
+  and none of an environment, and the new window decides by the same `verdict`.
+  The restart on the button ends no guest. A core of an older version whose sessions were stopped for an
   update (`Welcome.stopped_for_update`: `Stop::Update` not called off) and
   are all helpers between turns counted only for what their turns
   left running (`Welcome.left_only`, read with the count under one lock,
@@ -842,6 +871,8 @@ through the `log` facade (native.rs `ToLunaLog`).
 | A forgotten `tail -F` or idle server in the background of a chat's CLI | the chat stays active, and holds the PC and a power-off, for as long as the CLI says it runs: ending it there, or closing the chat, lets go |
 | A process a chat's command detached, or a helper's turn left | holds neither the PC nor a power-off; a helper's is shown, and `luna_session_stop` between turns, or a delete, ends it |
 | A hook missed and no registry to settle it, a rollout not found after a key was typed | `unknown`: active until the CLI says otherwise |
+| A start-up prompt Luna does not know (`start_prompts`), or whose last rows name neither Enter nor Esc | what the CLI's own record says, else `unknown`, shown as working; text sent to it is held all the same, until the composer is up or the CLI is heard from |
+| A Codex pane too narrow to show "esc to interrupt" whole, hook and rollout both missing | a turn at work may read as `atPrompt`, shown idle; it still holds the PC |
 | A Codex turn on an approval dialog | reads `asking` from its `PermissionRequest` hook or from its screen: active either way |
 | A Codex chat's hook not posted (curl failed, the listener busy) | nothing ends early: the rollout alone ends a turn; a lost `PermissionRequest` is read off the screen |
 | A Codex rollout whose writes stopped after a turn, a new prompt in | running from the prompt's hook until an end after it is written |
@@ -854,6 +885,7 @@ through the `log` facade (native.rs `ToLunaLog`).
 | Suspend during the barrier's read, or a clock step across the countdown | no firing; admission opens and the window starts over |
 | A panic in the barrier's read or the firing | admission opens again, the firing over (`Reopen`) |
 | A pane's launch under way as an update's stop begins | the stop waits for it, up to 10 s, and stops it with the rest; past that the stop is refused and the update called off, the launch registering as it would have (`starts::seal`, `stopped_for_update`) |
+| Luna's settings never read by this core | the start gate stays closed until they are: helpers' turns kept from the last core wait, no pane starts, the banner says why, and nothing the last core left is given up; the first good read resumes them (`settings_read_late`) |
 | An update's stop panics, or the install fails | the update is called off and the start gate opens at once (`UpdateStopping`, `update_called_off`) |
 | An update that never comes (the window gone mid-stop, UAC declined, the PC restarted before the install) | the gate stays closed until a window of this build comes (`window_came`), however long; a core of this build started meanwhile starts closed (`restore_update_stop`) |
 | A helper turn that could not be put in its job | `background.unlisted` past its end, until a walk below its CLI finds nothing (off Windows a job is never refused) |

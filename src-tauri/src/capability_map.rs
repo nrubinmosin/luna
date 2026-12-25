@@ -6,6 +6,7 @@
 
 use crate::account_blocks::{Observation, Reason, RecordedHealth};
 use crate::settings::{Audience, Audiences, CopyOnSelect, LibraryFolder, LibrarySettings, RunPlaces, RunsOn, Settings, SettingsParents};
+use luna_window::dto::WaitingTexts;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The fields settings.json holds at `path`, by their paths: a struct adds its
@@ -71,6 +72,7 @@ macro_rules! values {
     )*};
 }
 values!(bool, u32, u64, String, Option<String>, Option<Reason>, Vec<String>, CopyOnSelect);
+members!(WaitingTexts { on, texts });
 values!(BTreeMap<String, Vec<String>>, BTreeMap<String, Audience>, BTreeMap<String, RunsOn>);
 
 impl Fields for Vec<LibraryFolder> {
@@ -94,11 +96,13 @@ members!(Settings {
     provider_account_health,
     max_helpers,
     delegate_auto_compact_tokens,
+    agent_settings,
     settings_parents,
     settings_sync_on_start,
     codex_trusted_roots,
     trust_codex_hooks,
     copy_on_select,
+    waiting_texts,
     library
 });
 members!(SettingsParents { claude, codex });

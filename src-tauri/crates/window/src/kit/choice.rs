@@ -3,7 +3,7 @@
 //! springs in when on, the label beside.
 
 use super::button::{OnClick, id_of};
-use super::paint::{Gel, H, R, Ringed, disabled_text, hover_glow, r, sunk};
+use super::paint::{Gel, H, R, Ringed, disabled_text, hover_glow, r, sunk, sunk_edged};
 use crate::glow::{Look, drawn, gel};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -13,21 +13,45 @@ use gpui::{
     ClickEvent, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
 };
 
+/// What a box shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Off,
+    On,
+    /// A dash: chosen, but not in full, or not in effect.
+    Part,
+}
+
 /// A box and its label: a tick in the gel when on.
 pub fn check(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
-    mark(id, p, label.into(), on, enabled, false, on_click)
+    mark(id, p, label.into(), if on { Tick::On } else { Tick::Off }, enabled, false, on_click)
+}
+
+/// A box that has a third state, the dash.
+pub fn check_part(id: &str, p: &Palette, label: impl Into<SharedString>, tick: Tick, enabled: bool, on_click: OnClick) -> Stateful<Div> {
+    mark(id, p, label.into(), tick, enabled, false, on_click)
 }
 
 /// A radio: round, a dot in the gel when chosen.
+#[cfg_attr(not(feature = "shots"), allow(dead_code))]
 pub fn radio(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
-    mark(id, p, label.into(), on, enabled, true, on_click)
+    mark(id, p, label.into(), if on { Tick::On } else { Tick::Off }, enabled, true, on_click)
 }
 
-fn mark(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, round: bool, on_click: OnClick) -> Stateful<Div> {
+fn mark(id: &str, p: &Palette, label: SharedString, tick: Tick, enabled: bool, round: bool, on_click: OnClick) -> Stateful<Div> {
     let side = u(14.);
     let radius = if round { side / 2. } else { u(4.) };
     let fg = if enabled { p.text } else { disabled_text(p) };
-    let look = Look::Mark { round, on, gel: Gel::mark(p), well: p.well, sunk: sunk(p), ring: hover_glow(p), mark: p.sel_fg };
+    let look = Look::Mark {
+        round,
+        on: tick == Tick::On,
+        gel: Gel::mark(p),
+        well: p.well,
+        sunk: sunk_edged(p),
+        ring: hover_glow(p),
+        mark: p.sel_fg,
+        dash: (tick == Tick::Part).then_some(fg),
+    };
     let square = div().relative().flex_none().size(side).rounded(radius).child(drawn(look, radius).enabled(enabled).hover());
     let selector = id.to_owned();
     div()
@@ -60,7 +84,7 @@ fn mark(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, rou
 /// behind it when on.
 #[cfg_attr(not(feature = "shots"), allow(dead_code))]
 pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
-    let look = Look::Switch { on, gel: Gel::mark(p), well: p.well, sunk: sunk(p), ring: hover_glow(p) };
+    let look = Look::Switch { on, gel: Gel::mark(p), well: p.well, sunk: sunk_edged(p), ring: hover_glow(p) };
     let selector = id.to_owned();
     div()
         .id(id_of(id))
@@ -79,8 +103,16 @@ pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick)
         })
 }
 
-/// A stepper: a number between a minus and a plus, in one well.
-pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, dec: Option<OnClick>, inc: Option<OnClick>) -> Stateful<Div> {
+/// A stepper: a number between a minus and a plus, in one well; `keyboard`,
+/// each a stop of it while it takes a click.
+pub fn stepper(
+    id: &str,
+    p: &Palette,
+    value: impl Into<SharedString>,
+    dec: Option<OnClick>,
+    inc: Option<OnClick>,
+    keyboard: bool,
+) -> Stateful<Div> {
     let text = if dec.is_some() || inc.is_some() { p.text } else { disabled_text(p) };
     let part = |key: &str, label: &'static str, on_click: Option<OnClick>| {
         let enabled = on_click.is_some();
@@ -99,7 +131,7 @@ pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, dec: Optio
             .child(gel(g, r()).enabled(enabled).hover())
             .child(div().relative().child(label));
         div().id(id_of(&sel)).selector(move || sel.clone()).ring_round(p, R).child(face).when_some(on_click, |d, on_click| {
-            d.on_click(move |_: &ClickEvent, window, cx| {
+            d.when(keyboard, |d| d.focusable().tab_stop(true)).on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx)
             })

@@ -4,7 +4,7 @@ use super::{
     artifact,
     driver::{
         lifecycle::{self, Action},
-        Driver,
+        Driver, ENGINE_UNAVAILABLE,
     },
     image,
     store::{Store, Target, BUSY},
@@ -492,7 +492,7 @@ impl Connection {
                 result
             }
             Operation::Lifecycle { action, request } => {
-                let notice = maintain(&crate::paths::data_dir(), &request.id, Kind::of(action), |target| {
+                let notice = change(&crate::paths::data_dir(), &request.id, action, |target| {
                     // A queued request cannot begin after its window has
                     // disconnected. Once begun, List sees the busy target.
                     if self.closed.load(Ordering::Acquire) {
@@ -504,11 +504,6 @@ impl Connection {
                     }
                     result
                 })?;
-                if matches!(action, Action::Remove | Action::Forget) {
-                    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
-                    work::forget(&request.id);
-                    STARTUP.lock().unwrap_or_else(|e| e.into_inner()).restarting.remove(&request.id);
-                }
                 Ok(json!({"cleanupNotice":notice}))
             }
             Operation::Update { request } => {
@@ -551,9 +546,11 @@ pub(crate) fn record_lifecycle<T>(
     if removal {
         save(None);
     }
-    let result = run();
+    let result = run().map_err(super::control::in_words);
     if matches!(action, Action::Stop | Action::Remove) {
-        save(result.as_ref().err().map(String::as_str));
+        // One refused as work runs changed nothing, and holds no longer than
+        // that work: the window that asked says it for as long.
+        save(result.as_ref().err().map(String::as_str).filter(|why| !luna_window::held_by_work(why)));
     }
     result
 }
@@ -608,6 +605,37 @@ fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Resul
 }
 
 fn maintain<T>(root: &std::path::Path, id: &EnvironmentId, kind: Kind, run: impl FnOnce(Target) -> Result<T, String>) -> Result<T, String> {
+    let replaced = matches!(kind, Kind::Replacement { .. });
+    let done = maintain_alone(root, id, kind, run)?;
+    if replaced {
+        #[cfg(test)]
+        tests::CLEANING.with_borrow(|clean| clean.iter().for_each(|clean| clean()));
+        // Its answers can take minutes, and the environment is usable now.
+        #[cfg(not(test))]
+        std::thread::spawn(clean_images);
+    }
+    Ok(done)
+}
+
+/// Removes the images updates have replaced: after each, and every few hours
+/// (pty/probe.rs) for one that was still needed then or whose core ended first.
+pub(crate) fn clean_images() {
+    let root = crate::paths::data_dir();
+    // Most often there is none, and Docker is not asked.
+    if Store::leftovers(&root).is_ok_and(|(images, _)| images.is_empty()) {
+        return;
+    }
+    if let Err(why) = Driver::new().and_then(|driver| driver.clean_images()) {
+        crate::log::info("environments", &format!("Cannot look at the previous environment images: {why}"));
+    }
+}
+
+fn maintain_alone<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    kind: Kind,
+    run: impl FnOnce(Target) -> Result<T, String>,
+) -> Result<T, String> {
     let _work = admit(&WORK, false)?.target(id);
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
@@ -648,6 +676,28 @@ fn maintain<T>(root: &std::path::Path, id: &EnvironmentId, kind: Kind, run: impl
     let result = run(target);
     clear.succeeded.set(result.is_ok());
     result
+}
+
+/// A lifecycle action on its target. Of one removed or forgotten nothing is
+/// kept, the making that failed under its name included; the name is the
+/// target's own, as one whose removal broke off is not among the registered.
+fn change<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    action: Action,
+    run: impl FnOnce(Target) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut name = None;
+    let done = maintain(root, id, Kind::of(action), |target| {
+        name = Some(target.entry.record.name.clone());
+        run(target)
+    })?;
+    if matches!(action, Action::Remove | Action::Forget) {
+        TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        work::forget(id, name.as_ref());
+        STARTUP.lock().unwrap_or_else(|e| e.into_inner()).restarting.remove(id);
+    }
+    Ok(done)
 }
 
 fn pending_maintenance() -> Vec<EnvironmentId> {
@@ -786,6 +836,9 @@ impl StartupGrace {
         };
         Some(if now.duration_since(*self.engine_unavailable.get_or_insert(now)) < DOCKER_STARTUP_GRACE {
             "Waiting for Docker Desktop…".into()
+        } else if error.starts_with(ENGINE_UNAVAILABLE) {
+            // What follows is the output of Docker's CLI.
+            "Docker Desktop is unavailable. Start it and retry.".into()
         } else {
             format!("Docker Desktop is unavailable. Start it and retry. {error}")
         })
@@ -843,6 +896,8 @@ fn docker_startup_grace_ends_with_the_probe_error_or_restart_guidance() {
     grace.show_row(end, &id, &mut engine, failed.as_deref());
     assert_eq!(engine["status"], "Engine unavailable");
     assert!(engine["statusDetail"].as_str().unwrap().contains("fixture row probe failed"));
+    let silent = grace.engine_status(end, Some(&format!("{ENGINE_UNAVAILABLE} docker info failed: no such pipe")), None);
+    assert_eq!(silent.as_deref(), Some("Docker Desktop is unavailable. Start it and retry."));
     assert_eq!(grace.engine_status(end, None, None), None);
     assert_eq!(grace.engine_status(end, None, Some(engine_error)), pending);
     grace.show_row(end, &id, &mut engine, pending.as_deref());
@@ -989,9 +1044,9 @@ fn list_with_offer(
         "updateError": offer.err().filter(|error| *error != BUSY),
         "environments": rows.unwrap_or_default().iter().map(|row| {
             let rec = &row.record;
-            // Old receipts cannot start even to produce a UI mismatch.
-            // Offer a same-image Refresh while the container is stopped.
-            let refresh = row.needs_seed_refresh || id == Some(&rec.id);
+            // Nobody hears a mismatch from a stopped one, and an old receipt
+            // cannot start to give it. Its core is offered all the same.
+            let refresh = row.needs_core_refresh || id == Some(&rec.id);
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             let (delivery, control_error) = super::monitor::row_status(&rec.id);
             json!({
@@ -1047,7 +1102,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         let rows = vec![maintenance::Row {
             record: record.clone(),
             supported: installed,
-            needs_seed_refresh: false,
+            needs_core_refresh: false,
             recovery: None,
             provisioning: None,
             fingerprint: String::new(),
@@ -1065,7 +1120,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     let rows = vec![maintenance::Row {
         record,
         supported: true,
-        needs_seed_refresh: true,
+        needs_core_refresh: true,
         recovery: None,
         provisioning: None,
         fingerprint: String::new(),
@@ -1078,7 +1133,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     let mut same = ImageDescriptor::update_test_offer(1);
     same.image_version = rows[0].record.image_version;
     same.digest.clone_from(&rows[0].record.image_digest);
-    assert!(offered_update(&rows[0], Some(&same), rows[0].needs_seed_refresh).is_some());
+    assert!(offered_update(&rows[0], Some(&same), rows[0].needs_core_refresh).is_some());
     let failed = list_with_offer(None, true, Ok(rows), Err("fixture channel signature failed"));
     assert_eq!(failed["updateError"], "fixture channel signature failed");
     assert!(failed["environments"][0]["offeredDigest"].is_null());
@@ -1160,6 +1215,38 @@ fn create(name: EnvironmentName, work: &work::Operation) -> Result<super::Enviro
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// What `maintain` runs in place of `clean_images`.
+        pub(super) static CLEANING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The images are looked at once an environment is replaced and free
+    /// again, and not after anything else.
+    #[test]
+    fn a_replacement_is_usable_before_the_previous_image_is_cleaned() {
+        let _alone = crate::agents::stops_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        drop(Target::insert(root.path(), entry).unwrap());
+        let cleaned = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, path, of) = (cleaned.clone(), root.path().to_owned(), id.clone());
+        CLEANING.set(Some(Box::new(move || {
+            assert!(!target_busy(&of));
+            drop(Target::open(&path, &of).expect("the target is free"));
+            drop(Store::relay_gate(&path, &of, true).expect("a relay can start"));
+            count.set(count.get() + 1);
+        })));
+        let replacement = || Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
+        maintain(root.path(), &id, replacement(), |_| Err::<(), _>("failed".into())).unwrap_err();
+        maintain(root.path(), &id, Kind::of(Action::Stop), |_| Ok(())).unwrap();
+        assert_eq!(cleaned.get(), 0);
+        maintain(root.path(), &id, replacement(), |_| Ok(())).unwrap();
+        assert_eq!(cleaned.get(), 1);
+        CLEANING.set(None);
+        super::super::monitor::returned(&id, false);
+    }
+
     #[test]
     fn a_replacement_keeps_its_progress_and_result_for_the_next_window() {
         let id = EnvironmentId::try_from("e".repeat(32)).unwrap();
@@ -1186,7 +1273,33 @@ mod tests {
         let reopened = Connection::default().run(Operation::Work).unwrap();
         let outcome = reopened.as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap();
         assert_eq!(outcome["reported"], true);
-        work::forget(&id);
+        work::forget(&id, None);
+    }
+
+    /// The making that failed had no ID: it goes by the name, of one whose
+    /// removal had broken off too.
+    #[test]
+    fn a_removal_ends_the_failed_making_of_that_name() {
+        use super::super::store::{Removal, RemovalPhase};
+        let _alone = crate::agents::stops_for_test();
+        for broke_off in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut entry = super::super::driver::test_creation_entry("made-badly");
+            if broke_off {
+                entry.volume_created = Some("then".into());
+                entry.removal = Some(Removal { nonce: "a".repeat(32), phase: RemovalPhase::RemovingVolume, extra: Default::default() });
+            }
+            let (id, name) = (entry.record.id.clone(), entry.record.name.clone());
+            drop(Target::insert(root.path(), entry).unwrap());
+            let phase = maintenance::Progress::CheckingImage;
+            work::Operation::run(None, name.clone(), phase, |_| Err::<(), _>("No room.".into())).unwrap();
+            let failed = || work::snapshot().as_array().unwrap().iter().any(|row| row["name"] == name.as_str());
+            assert!(failed());
+            assert!(change(root.path(), &id, Action::Remove, |_| Err::<(), _>("Docker refused.".into())).is_err());
+            assert!(failed(), "it is still there");
+            change(root.path(), &id, Action::Remove, Target::remove).unwrap();
+            assert!(!failed(), "gone with it, its removal broken off before: {broke_off}");
+        }
     }
 
     #[test]

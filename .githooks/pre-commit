@@ -9,9 +9,16 @@
 # place; either would reach every other checkout as a skill Claude Code does not
 # see.
 #
+# Refuses staged lines and new paths with something private in them
+# (CONTRIBUTING.md, "Nothing private"; scripts/check-private.sh).
+#
 # Enable once per clone:  git config core.hooksPath .githooks
 #
 # Plain sh and git, so it runs the same from Git for Windows' sh.
+
+# A reader that is gone (| head) must not end the hook before its verdict: git
+# for Windows takes a hook killed that way for one that passed.
+trap '' PIPE
 
 if [ "$(git symbolic-ref -q HEAD)" = refs/heads/master ]; then
     echo 'pre-commit: master changes through pull requests. Switch to a branch to commit.' >&2
@@ -37,3 +44,5 @@ if [ -n "$bad" ]; then
     echo 'git rm --cached the entry and add the link again.' >&2
     exit 1
 fi
+
+exec sh "$(git rev-parse --show-toplevel)/scripts/check-private.sh" --staged

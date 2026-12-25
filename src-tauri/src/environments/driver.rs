@@ -97,6 +97,9 @@ pub(super) enum ObserveError {
 pub(super) const OBSERVATION_CHANGED: &str = "The environment changed.";
 pub(crate) const ENGINE_UNAVAILABLE: &str = "Docker Desktop Linux engine unavailable:";
 pub(super) const INVALID_ENGINE_INFO: &str = "Docker Desktop returned invalid engine information.";
+pub(super) const EXPOSED: &str =
+    "Docker TCP port 2375 is reachable. Turn off Expose daemon on tcp://localhost:2375 in Docker Desktop before starting an environment.";
+pub(super) const PAUSED: &str = "The Docker container is paused or restarting.";
 pub(super) const UNSUPPORTED_ENGINE: &str =
     "unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory";
 
@@ -351,7 +354,7 @@ impl Driver {
         Ok(Entry {
             migration: None,
             sidecar: Some(super::store::Sidecar::new()),
-            extra: super::seed::environment_capability(&core_hash),
+            extra: super::seed::capabilities(&core_hash),
             record,
             image_id,
             core_hash,
@@ -556,7 +559,7 @@ impl Driver {
     ) -> Result<T, String> {
         let relay = self.relay_command(id, container);
         let changed = |why| match why {
-            RelayError::Changed => "The container changed. Check Settings again.".into(),
+            RelayError::Changed => "The container changed. Look at it again in Environments.".into(),
             RelayError::Unavailable(why) => why,
         };
         let entry = relay.current().map_err(changed)?;
@@ -582,7 +585,7 @@ impl Driver {
         }
         let engine = Engine::new(&self.docker)?;
         if engine.existing(entry)? != State::Running {
-            return Err("The Docker environment is stopped. Choose Start in Settings first.".into());
+            return Err("The Docker environment is stopped. Start it in Environments first.".into());
         }
         sidecar::preflight(entry.sidecar.is_some())?;
         update::verify_core_file(&engine, entry)?;
@@ -630,7 +633,7 @@ impl Driver {
         *active = true;
         let legacy = !entry.layout3();
         if !running.control && !legacy {
-            return Err(ObserveError::Control("Guest control needs Update or Refresh.".into()));
+            return Err(ObserveError::Control("Guest control needs an update.".into()));
         }
         if engine.existing(&running)? != State::Running {
             return Ok(None);
@@ -664,7 +667,7 @@ impl Driver {
             // inspector still participates in shutdown and maintenance.
             if seed_supported(&running).is_err() {
                 return if state == GuestState::Lost {
-                    Err(ObserveError::Control("Guest control needs Update or Refresh.".into()))
+                    Err(ObserveError::Control("Guest control needs an update.".into()))
                 } else {
                     Ok(None)
                 };
@@ -945,7 +948,7 @@ impl<'a> Engine<'a> {
         for receipt in std::iter::once(entry).chain(candidate.as_ref()) {
             let Some(id) = receipt.record.container_id.as_deref() else { continue };
             if self.recorded_running(id)? && running.replace(receipt.clone()).is_some() {
-                return Err("Multiple containers are running. Recover the environment.".into());
+                return Err("Multiple containers are running. Finish the update in Environments.".into());
             }
         }
         Ok(running)
@@ -1248,8 +1251,8 @@ pub(super) enum GuestState {
     Lost,
 }
 
-pub(super) const QUIT_PENDING: &str = "Quit left unconfirmed guest work. Attach to inspect it.";
-pub(super) const LOST: &str = "Unexplained loss of the guest core. Choose Attach to reconnect, let any work finish, then try again.";
+pub(super) const QUIT_PENDING: &str = "Quit left unconfirmed guest work. Connect again in Environments to inspect it.";
+pub(super) const LOST: &str = "Unexplained loss of the guest core. Connect again in Environments, let any work finish, then try again.";
 
 fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {
     let text = std::str::from_utf8(out).map_err(|_| "Invalid container state.")?.trim();
@@ -1259,6 +1262,7 @@ fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {
     match text.split_once(' ') {
         Some((found, "created" | "exited" | "dead")) if found == id => Ok(false),
         Some((found, "running")) if found == id => Ok(true),
+        Some((found, "paused" | "restarting")) if found == id => Err(PAUSED.into()),
         _ => Err("Cannot confirm the recorded container state.".into()),
     }
 }
@@ -1506,7 +1510,7 @@ fn container_state(c: &Value) -> Result<State, String> {
         return Err(RESTARTING.into());
     }
     if state["Paused"] == true {
-        return Err("The Docker container is paused or restarting.".into());
+        return Err(PAUSED.into());
     }
     match (state["Status"].as_str(), state["Running"].as_bool()) {
         (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),
@@ -1518,17 +1522,21 @@ fn container_state(c: &Value) -> Result<State, String> {
 fn record_image_reference(e: &Entry, reference: &Value) -> bool {
     let Some(reference) = reference.as_str() else { return false };
     #[cfg(luna_test)]
-    {
-        if e.record.image_version == 0 {
-            return reference == e.image_id;
-        }
-        if let Some((repo, hash)) = reference.split_once('@') {
-            if repo.strip_prefix("127.0.0.1:").and_then(|s| s.strip_suffix("/env-luna")).and_then(|s| s.parse::<u16>().ok()).is_some() {
-                return hash == e.record.image_digest;
-            }
+    if e.record.image_version == 0 {
+        return reference == e.image_id;
+    }
+    pulled_reference(&e.record.image_digest, reference)
+}
+
+/// Whether `reference` is the name Luna pulls the image of this digest by.
+fn pulled_reference(digest: &str, reference: &str) -> bool {
+    #[cfg(luna_test)]
+    if let Some((repo, hash)) = reference.split_once('@') {
+        if repo.strip_prefix("127.0.0.1:").and_then(|s| s.strip_suffix("/env-luna")).and_then(|s| s.parse::<u16>().ok()).is_some() {
+            return hash == digest;
         }
     }
-    reference == format!("{}@{}", super::REPOSITORY, e.record.image_digest)
+    reference == format!("{}@{digest}", super::REPOSITORY)
 }
 
 fn environment(list: &Value, key: &str, value: &str) -> bool {
@@ -1909,7 +1917,7 @@ mod tests {
         assert!(driver.observe_entry(&e, true).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         save(&legacy);
-        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs Update or Refresh")));
+        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs an update")));
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 

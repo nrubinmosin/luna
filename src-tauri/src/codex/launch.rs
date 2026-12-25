@@ -22,7 +22,10 @@ pub(crate) struct ChatStart<'a> {
     /// A `-c` trusting the folder for this run, and what it comes of: a
     /// trusted root or the person's choice for this chat.
     pub(crate) trust: Option<([String; 2], Item)>,
-    pub(crate) project_hooks: toml_edit::InlineTable,
+    /// Hooks approved for this process: the Library's and the project's.
+    pub(crate) hooks_state: toml_edit::InlineTable,
+    /// Some of them are the project's, planned for `folder`.
+    pub(crate) project_hooks: bool,
     /// The account's config names a `windows.sandbox` of its own
     /// (codex/config.rs `windows_sandbox_set`): Luna gives it none.
     pub(crate) own_windows_sandbox: bool,
@@ -54,7 +57,7 @@ pub(crate) struct ChatStart<'a> {
     /// (pty/start.rs `codex_hook_curl`): Luna's hooks go only with both.
     pub(crate) hooks: Option<(&'a str, &'a str)>,
     pub(crate) skill_args: &'a [String],
-    /// Settings › Chats › Copy on select (`copy_on_select_override`).
+    /// Settings → New chats → Copy text as you select it (`copy_on_select_override`).
     pub(crate) copy_on_select: CopyOnSelect,
 }
 
@@ -86,15 +89,7 @@ pub(crate) fn thread_to_resume(id: &str) -> Result<String, String> {
 
 /// The arguments and environment of a Codex chat's start, and what Luna
 /// applied in them (applied.rs); `codex login` takes none of them.
-#[cfg(test)]
 pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, String)>, Vec<Applied>) {
-    chat_args_with_guard(s, None)
-}
-
-pub(crate) fn chat_args_with_guard(
-    s: &ChatStart,
-    guard: Option<&crate::environments::guard::Launch>,
-) -> (Vec<String>, Vec<(&'static str, String)>, Vec<Applied>) {
     let mut args: Vec<String> = vec![];
     let mut envs = vec![("CODEX_HOME", s.account_path.to_string())];
     let mut applied = vec![
@@ -202,25 +197,17 @@ pub(crate) fn chat_args_with_guard(
     args.push(CODEX_TITLE.into());
     applied.push(Item::ThreadTitle.with(format!("-c {CODEX_TITLE}")));
     envs.extend(crate::pty::session_envs(s.id, None));
-    if s.resume.is_some() && !s.project_hooks.is_empty() {
+    if s.resume.is_some() && s.project_hooks {
         // The grant was planned for -C and the saved folder matched it.
         // Keep Codex from picking a different directory at startup.
         args.extend(["-c".into(), "tui.resume_cwd=\"current\"".into()]);
     }
     // Its status hooks, trusted for this run alone (codex/hooks.rs); the URL
     // in the environment, out of the command line.
-    args.extend(crate::codex::hooks::args_with_guard(
-        s.hooks.map(|(_, curl)| curl),
-        cfg!(windows),
-        s.project_hooks.clone(),
-        guard.map(|g| g.command.as_str()),
-    ));
+    args.extend(crate::codex::hooks::start_args(s.hooks.map(|(_, curl)| curl), cfg!(windows), s.hooks_state.clone()));
     if let Some((url, _)) = s.hooks {
         envs.push((crate::codex::hooks::HOOK_URL_ENV, url.to_string()));
         applied.push(Item::ActivityHooks.with(HOOKS_VALUE));
-    }
-    if let Some(guard) = guard {
-        envs.push((crate::environments::guard::URL_ENV, guard.url.clone()));
     }
     if let Some((url, token)) = s.mcp {
         args.extend(mcp_args(url, s.prompt_for_spawn));
@@ -320,7 +307,7 @@ pub(crate) fn no_memories_applied() -> Applied {
 /// says when a chat is waiting.
 pub(crate) const TUI_NOTIFICATIONS: &str = "tui.notifications=false";
 
-/// Settings › Chats › Copy on select as a Codex chat's `-c` override, never
+/// Settings → New chats → Copy text as you select it as a Codex chat's `-c` override, never
 /// written into the account: `never` for off, so the clipboard keeps what the
 /// person put there until they copy, `always` for on, and none where it is
 /// left to the account's config. 0.171.0 takes `auto`, `always` or `never`,
@@ -606,7 +593,7 @@ mod tests {
         assert_eq!(login.keys().collect::<Vec<_>>(), ["permissions", "tui"]);
     }
 
-    /// Settings › Chats › Copy on select, at every start and never into the
+    /// Settings → New chats → Copy text as you select it, at every start and never into the
     /// account: off is `never`, the argv as before the setting; on is
     /// `always`; as the account has it passes no key at all. Notifications
     /// stay off whichever it is.
@@ -619,7 +606,8 @@ mod tests {
                 account_path: "C:/acc",
                 resume: None,
                 trust: None,
-                project_hooks: Default::default(),
+                hooks_state: Default::default(),
+                project_hooks: false,
                 own_windows_sandbox: false,
                 worktree: false,
                 model: None,
@@ -663,7 +651,8 @@ mod tests {
             account_path: "C:/acc",
             resume: None,
             trust: None,
-            project_hooks: Default::default(),
+            hooks_state: Default::default(),
+            project_hooks: false,
             own_windows_sandbox: false,
             worktree: false,
             model: None,
@@ -699,7 +688,9 @@ mod tests {
         resumed.resume = Some("thread");
         resumed.worktree = true;
         assert!(!chat_args(&resumed).0.iter().any(|a| a.starts_with("tui.resume_cwd=")));
-        crate::codex::hooks::trust(&mut resumed.project_hooks, "project:session_start:0:0", "sha256:example".into());
+        crate::codex::hooks::trust(&mut resumed.hooks_state, "account:session_start:0:0", "sha256:example".into());
+        assert!(!chat_args(&resumed).0.iter().any(|a| a.starts_with("tui.resume_cwd=")), "an account's hook ties no folder");
+        resumed.project_hooks = true;
         let (args, _, _) = chat_args(&resumed);
         assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "tui.resume_cwd=\"current\""));
         assert!(!args.iter().any(|a| a == "--worktree"));
@@ -722,7 +713,8 @@ mod tests {
                 account_path: "C:/acc",
                 resume,
                 trust: None,
-                project_hooks: Default::default(),
+                hooks_state: Default::default(),
+                project_hooks: false,
                 own_windows_sandbox: false,
                 worktree: false,
                 model: None,

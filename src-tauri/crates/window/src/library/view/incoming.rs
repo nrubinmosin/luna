@@ -2,6 +2,8 @@
 //! being shown, even if a refresh races the click; Accept all is bound to
 //! the plan its confirmation shows (the core's token for it).
 use super::*;
+use crate::dto::{SKILL_RUNS, SkillRun};
+use crate::kit::End;
 
 /// What the core says when the plan the window shows is no longer the one
 /// it would run (library/exchange/batch.rs `STALE`).
@@ -23,6 +25,10 @@ struct Edit {
     key: String,
     #[serde(default)]
     diff: String,
+    /// The mark of the line `diff` opens within, where its page begins inside
+    /// a long one.
+    #[serde(default)]
+    within: Option<String>,
     #[serde(default)]
     load: bool,
     #[serde(default)]
@@ -54,12 +60,43 @@ struct Edit {
     #[serde(default)]
     excluded: bool,
     /// Why it can only be rejected, whatever is read of it: it would change
-    /// what runs only on This PC.
+    /// what runs only on This PC, or bring hooks.
     #[serde(default)]
     refused: Option<String>,
+    /// What it brings that runs or is allowed without asking.
+    #[serde(default)]
+    runs: Vec<SkillRun>,
+    /// How far the notice that names them has been read.
+    #[serde(skip)]
+    notice: Notice,
+}
+
+/// How far the notice of what an edit runs has been read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Notice {
+    /// Not laid out yet, so nothing can tell whether it fits.
+    #[default]
+    Unmeasured,
+    /// Its end is still to be scrolled to.
+    Ahead,
+    /// It fits, or its end is in view, as it is laid out now. Another layout is
+    /// judged anew.
+    Shown,
+    /// It has been scrolled to its end.
+    Read,
 }
 
 impl Edit {
+    /// What is left to say of why Accept all leaves it: not what stands above
+    /// the diff already.
+    fn reason(&self, why: &str) -> Option<String> {
+        if self.refused.is_some() || self.conflict && !self.excluded {
+            return None;
+        }
+        let why = if self.runs.is_empty() { why.to_owned() } else { why.replacen(SKILL_RUNS, "", 1).trim().to_owned() };
+        (!why.is_empty()).then_some(why)
+    }
+
     fn identity(&self) -> (String, String) {
         (self.target.clone(), if self.key.is_empty() { self.item.clone() } else { self.key.clone() })
     }
@@ -68,37 +105,95 @@ impl Edit {
         !self.load && self.binary.iter().all(|file| self.checked.contains(file))
     }
     fn complete(&self) -> bool {
-        !self.excluded && self.refused.is_none() && self.read_to_end()
+        !self.excluded
+            && self.refused.is_none()
+            && self.read_to_end()
+            && (self.runs.is_empty() || matches!(self.notice, Notice::Shown | Notice::Read))
     }
+    /// The text and the ticks both decisions wait for.
     fn read_to_end(&self) -> bool {
         self.confirmed() && self.page + 1 >= self.pages
     }
 
+    /// Who made it, and who asks for a decision: "Made in dev-box by the
+    /// sessions “notes” and “checks”, as dev-box says." An environment names
+    /// its own sessions, and Luna cannot check that.
     fn source_summary(&self) -> String {
-        let target = ui::text::visible(&self.target);
-        let mut sources = Vec::new();
-        if let Some(session) = self.session.as_deref().filter(|_| !self.reported_session) {
-            sources.push(format!("Session {}", ui::text::visible(session)));
-        }
-        let reported = self
-            .session
-            .as_deref()
-            .filter(|_| self.reported_session)
-            .into_iter()
-            .chain(self.authors.iter().map(|author| author.session.as_str()))
-            .map(ui::text::visible)
-            .collect::<Vec<_>>();
-        if !reported.is_empty() {
-            let label = if reported.len() == 1 { "Session" } else { "Sessions" };
-            sources.push(format!("{label} (reported by {target}): {}", reported.join(", ")));
-        }
+        let target = visible(&self.target);
+        let mut by: Vec<_> =
+            self.session.iter().chain(self.authors.iter().map(|author| &author.session)).map(|name| quoted(name)).collect();
+        let sessions = by.len() + self.more_authors;
         if self.more_authors > 0 {
-            sources.push(format!("{} more", self.more_authors));
+            by.push(if by.is_empty() { plural(self.more_authors, "session") } else { format!("{} more", self.more_authors) });
         }
-        if self.direct_edits {
-            sources.push("Direct file edits".into());
+        let named = self.session.is_some() || !self.authors.is_empty();
+        let kind = if !named {
+            ""
+        } else if sessions == 1 {
+            "the session "
+        } else {
+            "the sessions "
+        };
+        let hand = if self.direct_edits { "files changed there without Luna's tools" } else { "" };
+        let mut lines = Vec::new();
+        let here = target == "This PC";
+        let told = if !here && (self.reported_session || !self.authors.is_empty()) { format!(", as {target} says") } else { String::new() };
+        let place = if here { "on This PC".to_owned() } else { format!("in {target}") };
+        match (by.is_empty(), hand.is_empty()) {
+            (false, true) => lines.push(format!("Made {place} by {kind}{}{told}.", listed(&by))),
+            (false, false) => lines.push(format!("Made {place} by {kind}{}{told}, and from {hand}.", listed(&by))),
+            (true, false) => lines.push(format!("Made {place}, from {hand}.")),
+            (true, true) => lines.push(format!("Made {place}.")),
         }
-        sources.join(" • ")
+        lines.extend(self.asked());
+        lines.join(" ")
+    }
+
+    /// Who asks for which answer, in the core's words ("notes requested
+    /// Accept"), which end with Luna's own.
+    fn asked(&self) -> Option<String> {
+        let request = self.request.as_deref()?;
+        let asks = |who: &str, what: &str| format!("The session {} asks you to {what} it.", quoted(who));
+        Some(if let Some(who) = request.strip_suffix(" requested Accept") {
+            asks(who, "accept")
+        } else if let Some(who) = request.strip_suffix(" requested Reject") {
+            asks(who, "reject")
+        } else {
+            "A session asks you to decide.".into()
+        })
+    }
+
+    /// Why Accept, or Reject too, waits, where it does: what is left to do,
+    /// or that there is nothing to do.
+    fn waits(&self) -> Option<String> {
+        let decide = if self.layout {
+            "confirm"
+        } else if self.excluded || self.refused.is_some() {
+            "reject it"
+        } else {
+            "accept or reject it"
+        };
+        let unticked = self.binary.iter().filter(|file| !self.checked.contains(*file)).count();
+        let pages = self.pages.saturating_sub(self.page + 1);
+        let only_reject = self.refused.is_some() || self.excluded;
+        let ahead = !only_reject && !self.runs.is_empty() && self.notice == Notice::Ahead;
+        let too = if ahead { " Accept waits for the end of the notice above too." } else { "" };
+        if self.load {
+            None
+        } else if unticked > 0 {
+            let which = if unticked == 1 { "the file" } else { "each file" };
+            let then = if pages > 0 { ", then read to the last page with More" } else { "" };
+            Some(format!("To {decide}, tick {which} that has no text to show{then}.{too}"))
+        } else if pages > 0 {
+            Some(format!("To {decide}, read to the last page with More ({} left).{too}", plural(pages, "page")))
+        } else if ahead {
+            let decide = if self.layout { "confirm" } else { "accept it" };
+            Some(format!("To {decide}, scroll to the end of the notice above."))
+        } else if only_reject {
+            Some("It can only be rejected, for the reason above.".into())
+        } else {
+            None
+        }
     }
 
     fn reasons(&self) -> impl Iterator<Item = (&str, bool, &str)> {
@@ -235,6 +330,43 @@ pub(super) fn wrap(text: &str) -> String {
     out
 }
 
+/// What a skill does beyond its text: Luna's words, and under them, set apart,
+/// the skill's own.
+pub(super) fn skill_runs(p: &Palette, runs: &[SkillRun]) -> Div {
+    div().flex().flex_col().gap(u(4.)).children(runs.iter().map(|run| {
+        div().flex().flex_col().gap(u(2.)).child(div().child(wrap(&run.says))).children(run.value.as_ref().map(|value| {
+            let text = div().px(u(8.)).py(u(2.)).text_color(p.text).font_weight(FontWeight::NORMAL);
+            let text = if value.contains('\n') { text.children(numbered(p, value)) } else { text.child(wrap(value)) };
+            div().pl(u(12.)).child(ui::inset(p, text).h_auto())
+        }))
+    }))
+}
+
+/// Its lines, each behind its number: one that begins is told from one that
+/// wraps, so that a comment ends where it does.
+fn numbered(p: &Palette, text: &str) -> Vec<Div> {
+    let line = |(n, line): (usize, &str)| {
+        let number = div().flex_none().w(u(24.)).text_color(p.text_dim).child((n + 1).to_string());
+        let line = div().flex_1().min_w_0().min_h(u(16.)).child(wrap(line));
+        div().flex().gap(u(6.)).child(number).child(line).debug_selector(move || format!("lib-run-line-{}", n + 1))
+    };
+    text.split('\n').enumerate().map(line).collect()
+}
+
+/// A name or a text of a session's, in quotation marks it cannot close.
+fn quoted(text: &str) -> String {
+    format!("\u{201c}{}\u{201d}", visible(text).replace(['\u{201c}', '\u{201d}'], "\""))
+}
+
+/// "a", "a and b", "a, b and c".
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
+}
+
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
@@ -284,9 +416,21 @@ pub(super) struct Inbox {
     accepting: bool,
     receipt: Option<Receipt>,
     saved_open: bool,
+    /// In a narrow window: the edit is up, not the list of them.
+    opened: bool,
     /// Where the keyboard goes on the next frame: Review's heading on entry,
     /// Cancel when the confirmation opens.
     focus: Option<Focus>,
+    look: Look,
+}
+
+/// Where the edit that is up is scrolled to, and where its notice ends.
+#[derive(Default)]
+struct Look {
+    /// The id, view and page this is of: another one starts at its top.
+    of: (String, String, usize),
+    scroll: ScrollHandle,
+    end: End,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -297,12 +441,49 @@ enum Focus {
 }
 
 impl Inbox {
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     fn current(&self) -> Option<&Edit> {
         self.rows.get(self.selected?)
     }
 
     fn current_mut(&mut self) -> Option<&mut Edit> {
         self.rows.get_mut(self.selected?)
+    }
+
+    /// Before each frame: another edit, version or page starts at its top, with
+    /// a notice that is still to be judged unless it was read.
+    fn look(&mut self) {
+        let Some(row) = self.selected.and_then(|i| self.rows.get_mut(i)) else {
+            self.look = Look::default();
+            return;
+        };
+        if self.look.of.0 != row.id || self.look.of.1 != row.view || self.look.of.2 != row.page {
+            self.look = Look { of: (row.id.clone(), row.view.clone(), row.page), ..Default::default() };
+            if row.notice != Notice::Read {
+                row.notice = Notice::Unmeasured;
+            }
+        }
+    }
+
+    /// Once a frame is laid out, and so for the very one a click falls on:
+    /// how much of the notice it shows. True where that changed. Scrolled to
+    /// its end it stays read, through every page of this version, but not by a
+    /// frame from before the plan, whose line over the list moves all below it.
+    fn judge(&mut self) -> bool {
+        let settled = self.plan_error.is_some() || self.plan.as_ref().is_some_and(|plan| plan.covers(self.rows.len()));
+        let Look { end, scroll, .. } = &self.look;
+        let (in_view, fits) = (ui::end_in_view(end, scroll), ui::end_fits(end, scroll));
+        let by_hand = scroll.offset().y != gpui::px(0.);
+        let Some(row) = self.selected.and_then(|i| self.rows.get_mut(i)).filter(|row| row.notice != Notice::Read) else { return false };
+        let now = match (in_view, fits) {
+            (true, _) if by_hand && settled => Notice::Read,
+            (false, false) => Notice::Ahead,
+            _ => Notice::Shown,
+        };
+        std::mem::replace(&mut row.notice, now) != now
     }
 
     fn can_decide(&self, shown: &Edit, accept: bool) -> bool {
@@ -394,6 +575,7 @@ impl Inbox {
         self.confirm = None;
         self.reconfirm = false;
         self.saved_open = false;
+        self.opened = false;
     }
 }
 
@@ -408,8 +590,7 @@ impl LibraryPanel {
     }
 
     pub(crate) fn show_incoming(&mut self, cx: &mut Context<Self>) {
-        self.show_overview = false;
-        self.show_problems = false;
+        self.sheet = None;
         self.menu = None;
         if !self.inbox.open
             && self.inbox.replaced.is_none()
@@ -667,11 +848,11 @@ impl LibraryPanel {
 
     fn ensure_page(&mut self, cx: &mut Context<Self>) {
         if self.inbox.open && self.inbox.current().is_some_and(|e| e.load) {
-            self.page(0, cx);
+            self.diff_page(0, cx);
         }
     }
 
-    fn page(&mut self, page: usize, cx: &mut Context<Self>) {
+    fn diff_page(&mut self, page: usize, cx: &mut Context<Self>) {
         let Some(row) = self.inbox.current() else { return };
         if self.inbox.busy || page > row.page + 1 || page > row.page && (!row.confirmed() || page >= row.pages) {
             return;
@@ -691,7 +872,9 @@ impl LibraryPanel {
                 v.inbox.busy = false;
                 let Some(row) = v.inbox.current_mut() else { return };
                 match result.ok().and_then(|mut rows| rows.pop()) {
-                    Some(next) if next.id == row.id && next.view == row.view && next.page == page && !next.load => *row = next,
+                    Some(next) if next.id == row.id && next.view == row.view && next.page == page && !next.load => {
+                        *row = Edit { notice: row.notice, ..next };
+                    }
                     _ => {
                         v.inbox.invalidate();
                         v.refresh_incoming(cx);
@@ -705,20 +888,9 @@ impl LibraryPanel {
 
     fn open_edit(&mut self, row: &Edit, cx: &mut Context<Self>) {
         self.inbox.select(row);
+        self.inbox.opened = true;
         self.ensure_page(cx);
         cx.notify();
-    }
-
-    /// The source bar's end: Review with its count, or its name while open.
-    pub(super) fn review_control(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        if self.inbox.open {
-            return div().flex_none().font_weight(FontWeight::BOLD).child("Review").into_any_element();
-        }
-        let n = self.inbox.rows.len();
-        let label = if n > 0 { format!("Review {n}") } else { "Review".into() };
-        ui::button("lib-incoming", p, label, !self.models.host.session_paths().is_guest(), self.act(cx, |v, _, cx| v.show_incoming(cx)))
-            .tip(self.tips, p, vec![plural(n, "pending review item").into()])
-            .into_any_element()
     }
 
     fn focus_on(&self, which: Focus, window: &mut Window, cx: &mut Context<Self>) {
@@ -730,9 +902,9 @@ impl LibraryPanel {
         window.defer(cx, move |window, cx| handle.focus(window, cx));
     }
 
-    /// Review, in place of the tabs' content: the pending edits listed, the
-    /// chosen one's diff and decisions, Accept all and its confirmation.
-    pub(super) fn review(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Review, in place of the list and its page: the pending edits listed,
+    /// the chosen one's diff and decisions, Accept all and its confirmation.
+    pub(super) fn review(&mut self, narrow: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(which) = self.inbox.focus.take() {
             let which = if which == Focus::AcceptAll && !self.inbox.batch_ready() { Focus::Heading } else { which };
             self.focus_on(which, window, cx);
@@ -745,9 +917,14 @@ impl LibraryPanel {
         {
             return self.saved_versions(receipt, p, cx);
         }
+        self.inbox.look();
         let n = self.inbox.rows.len();
         let plan = self.inbox.plan.as_ref();
         let locked = n > 0 && plan.is_some_and(|p| p.accept.is_empty() && p.covers(n));
+        // In a narrow window the list and the edit take turns, and the edit
+        // has the height the line over them takes.
+        let paged = narrow && self.inbox.opened && (self.inbox.current().is_some() || self.inbox.replaced.is_some());
+        let simple = plan.map_or(0, |plan| plan.accept.len());
         let heading = div()
             .flex()
             .items_center()
@@ -757,32 +934,30 @@ impl LibraryPanel {
                     .id("lib-review-heading")
                     .selector(|| "lib-review-heading".into())
                     .track_focus(&self.review_focus)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .flex_none()
                     .font_weight(FontWeight::BOLD)
-                    .child(if n > 0 { plural(n, "pending item") } else { "Review".into() }),
+                    .child(if n > 0 { format!("{} from sessions", plural(n, "edit")) } else { "Nothing to review".into() }),
             )
+            .child(div().flex_1().min_w_0().truncate().text_color(p.text_dim).child(if n > 0 {
+                "Nothing changes on This PC until you accept."
+            } else {
+                ""
+            }))
             .when(n > 0, |d| {
+                let label =
+                    if simple > 0 { format!("Accept {}…", plural(simple, "simple edit")) } else { "Accept simple edits…".into() };
                 d.child(div().id("lib-accept-all-wrap").track_focus(&self.accept_all_focus).child(ui::button(
                     "lib-accept-all",
                     p,
-                    "Accept all…",
+                    label,
                     self.inbox.batch_ready(),
                     self.act(cx, |v, _, cx| v.open_batch(cx)),
                 )))
-            })
-            .child(ui::button(
-                "lib-review-close",
-                p,
-                "Close",
-                true,
-                self.act(cx, |v, _, cx| {
-                    v.inbox.close();
-                    cx.notify();
-                }),
-            ));
-        let mut view = div().flex().flex_col().flex_1().min_h_0().gap(u(8.)).child(heading.flex_none());
+            });
+        let mut view = div().flex().flex_col().flex_1().min_h_0().gap(u(8.));
+        if !paged {
+            view = view.child(heading.flex_none());
+        }
         if let Some(receipt) = &self.inbox.receipt {
             view = view.child(
                 div()
@@ -810,60 +985,55 @@ impl LibraryPanel {
             return view.child(ui::alert(p, Tone::Trouble, error.clone()));
         }
         if n == 0 {
-            return view.child(ui::card(p).p(u(16.)).child("No edits awaiting review."));
+            let text = "When a session changes a skill or an instructions file, its edit waits here for you. Nothing changes on This PC until you accept it.";
+            return view.child(ui::note(p, text));
         }
-        if locked {
-            view = view.child(ui::note(p, "These items need separate review."));
+        if locked && !paged {
+            view = view.child(ui::note(p, "None of these is a simple edit: decide on each by itself."));
         }
-        if let Some(error) = &self.inbox.plan_error {
-            view = view.child(ui::note(p, wrap(&format!("Accept all isn't available. {error}"))).selector(|| "lib-plan-error".into()));
+        if let Some(error) = self.inbox.plan_error.as_ref().filter(|_| !paged) {
+            view = view.child(
+                ui::note(p, wrap(&format!("Luna cannot accept the simple edits together now. {error}")))
+                    .selector(|| "lib-plan-error".into()),
+            );
         }
-        let mut list = div().flex().flex_col().py(u(4.));
+        let mut list = div();
         for (i, row) in self.inbox.rows.iter().enumerate() {
             let chosen = self.inbox.selected == Some(i);
             let held = plan.is_some_and(|plan| plan.held(&row.id));
-            let subtitle = if held { format!("{} · Review separately", row.target) } else { row.target.clone() };
+            let subtitle = if row.refused.is_some() {
+                format!("{} · Reject only", row.target)
+            } else if held {
+                format!("{} · Review separately", row.target)
+            } else {
+                row.target.clone()
+            };
+            let look = (held || row.refused.is_some() || row.conflict).then_some(Tone::Attention);
             let open = row.clone();
             let id = format!("lib-review-row-{i}");
-            let selector = id.clone();
-            list = list.child(
-                ui::list::row(p, chosen)
-                    .h(u(38.))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().child(row.item.clone()))
-                            .child(div().truncate().font_weight(FontWeight::NORMAL).text_size(u(11.)).child(subtitle.clone())),
-                    )
-                    .id(SharedString::from(id))
-                    .selector(move || selector.clone())
-                    .focusable()
-                    .tab_stop(true)
-                    .ring_inside(p, ui::R)
-                    .tip(self.tips, p, vec![row.item.clone().into(), subtitle.into()])
-                    .on_click({
-                        let act = self.act(cx, move |v, _, cx| v.open_edit(&open, cx));
-                        move |_, window, cx| act(window, cx)
-                    }),
-            );
+            let act = self.act(cx, move |v, _, cx| v.open_edit(&open, cx));
+            list = list.child(self.list_row(&id, &row.item, &subtitle, look, chosen, p, cx, act));
         }
         view.child(
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .gap(u(8.))
-                .child(self.source_list("lib-review-list", p, list, None))
-                .child(self.edit_detail(p, cx)),
+                .gap(u(10.))
+                .when(!paged, |d| d.child(self.source_list("lib-review-list", p, list, &self.review_scroll, narrow)))
+                .when(!narrow || paged, |d| d.child(self.edit_detail(narrow, p, cx))),
         )
     }
 
-    fn edit_detail(&self, p: &Palette, cx: &Context<Self>) -> Div {
+    fn edit_detail(&self, narrow: bool, p: &Palette, cx: &Context<Self>) -> Div {
         let mut content = div().flex().flex_col().gap(u(6.));
+        if narrow {
+            let back = self.act(cx, |v, _, cx| {
+                v.inbox.opened = false;
+                cx.notify();
+            });
+            content = content.child(div().flex().child(self.button("lib-review-list-back", p, "‹ Edits", true, back)));
+        }
         let mut footer = None;
         let enabled = !self.inbox.busy;
         if let Some(edit) = self.inbox.current() {
@@ -872,23 +1042,14 @@ impl LibraryPanel {
             let accept = self.act(cx, move |v, _, cx| v.inbox_call(Some((&take, true)), cx));
             let reject = self.act(cx, move |v, _, cx| v.inbox_call(Some((&keep, false)), cx));
             let unit = self.inbox.plan.as_ref().and_then(|plan| plan.unit(&edit.id));
-            let reason = unit.and_then(|u| u.reason.clone()).filter(|_| edit.refused.is_none() && (!edit.conflict || edit.excluded));
-            let request = edit
-                .request
-                .as_ref()
-                .map(|request| if request == "Review requested" { request.clone() } else { format!("Session {request}") });
-            let heading = [Some(edit.target.clone()), request, Some(edit.source_summary())]
-                .into_iter()
-                .flatten()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" • ");
+            let reason = unit.and_then(|u| u.reason.as_deref()).and_then(|why| edit.reason(why));
+            let heading = if edit.layout { visible(&edit.target) } else { edit.source_summary() };
             content = content.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(u(4.))
-                    .child(div().font_weight(FontWeight::BOLD).child(wrap(&edit.item)))
+                    .child(div().text_size(u(14.)).font_weight(FontWeight::BOLD).child(wrap(&edit.item)))
                     // Where it goes, who asked and who wrote it on one line:
                     // a short window keeps the diff's first lines in view.
                     .child(ui::note(p, wrap(&heading)).selector(|| "lib-edit-sources".into()))
@@ -900,29 +1061,35 @@ impl LibraryPanel {
                     .when(edit.conflict && !edit.excluded && edit.refused.is_none(), |d| {
                         d.child(ui::alert(p, Tone::Attention, "Conflict. Accept replaces the newer copy on This PC."))
                     })
-                    .children(reason.map(|why| ui::note(p, wrap(&why))))
-                    .children(unit.filter(|u| !u.paths.is_empty() || u.more() > 0).map(|u| self.unit_files(u, p, cx))),
+                    .when(!edit.runs.is_empty(), |d| {
+                        let notice = ui::alert_content(p, Tone::Attention, skill_runs(p, &edit.runs));
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(notice.debug_selector(|| "lib-edit-runs".into()))
+                                .child(ui::end_mark(&self.inbox.look.end, &self.inbox.look.scroll)),
+                        )
+                    })
+                    .children(reason.map(|why| ui::note(p, wrap(&why)))),
             );
             if self.inbox.show_reasons {
                 content = content.child(div().flex().flex_col().gap(u(4.)).selector(|| "lib-edit-reasons".into()).children(
                     edit.reasons().map(|(session, reported, reason)| {
-                        let session = ui::text::visible(session);
-                        let source = if reported { format!(" (reported by {})", ui::text::visible(&edit.target)) } else { String::new() };
-                        ui::note(p, wrap(&format!("Session {session}{source} • Untrusted reason — {reason}")))
+                        let source = if reported { format!(", as {} says", visible(&edit.target)) } else { String::new() };
+                        ui::note(p, wrap(&format!("The session {} gave this reason{source}: {}", quoted(session), quoted(reason))))
                     }),
                 ));
             }
             if !edit.layout && !edit.excluded {
-                content = content.child(ui::note(
-                    p,
-                    if edit.session.is_some() || !edit.authors.is_empty() {
-                        "− This PC    + Proposal   •   Proposed text is untrusted."
-                    } else {
-                        "− This PC    + Guest   •   Guest text is untrusted."
-                    },
-                ));
+                content =
+                    content.child(ui::note(p, "−  on This PC now    +  with this edit   •   Indented lines are file text, not Luna's."));
             }
-            content = content.child(ui::card(p).p(u(6.)).debug_selector(|| "lib-diff-text".into()).child(wrap(&edit.diff)));
+            content = content.child(ui::card(p).p(u(6.)).gap(u(0.)).debug_selector(|| "lib-diff-text".into()).children(diff_lines(
+                p,
+                &edit.diff,
+                edit.within.as_deref(),
+            )));
             for (i, file) in edit.binary.iter().enumerate() {
                 let binding = (edit.id.clone(), edit.view.clone(), edit.page);
                 let check = self.act(cx, move |v, _, cx| {
@@ -941,7 +1108,7 @@ impl LibraryPanel {
                 content = content.child(ui::check(
                     &format!("lib-binary-{i}"),
                     p,
-                    format!("Accept binary file {}", wrap(file)),
+                    format!("I know what {} is, though it has no text to show", wrap(file)),
                     edit.checked.contains(file),
                     enabled,
                     check,
@@ -976,7 +1143,7 @@ impl LibraryPanel {
                             p,
                             "Back",
                             enabled && page > 0,
-                            self.act(cx, move |v, _, cx| v.page(page.saturating_sub(1), cx)),
+                            self.act(cx, move |v, _, cx| v.diff_page(page.saturating_sub(1), cx)),
                         ))
                         .child(format!("{}/{}", page + 1, edit.pages))
                         .child(ui::button(
@@ -984,7 +1151,7 @@ impl LibraryPanel {
                             p,
                             "More",
                             enabled && page + 1 < edit.pages && edit.confirmed(),
-                            self.act(cx, move |v, _, cx| v.page(page + 1, cx)),
+                            self.act(cx, move |v, _, cx| v.diff_page(page + 1, cx)),
                         ))
                         .child(div().flex_1())
                     })
@@ -1020,6 +1187,19 @@ impl LibraryPanel {
             content = content.child(ui::note(p, "Choose an edit to review."));
         }
         let index = self.inbox.selected;
+        let waits = self.inbox.current().and_then(Edit::waits);
+        // Laid out after the text, in the same frame.
+        let judge = self.inbox.current().is_some_and(|edit| !edit.runs.is_empty()).then(|| {
+            let this = cx.weak_entity();
+            let judge = move |_, _: &mut Window, cx: &mut App| {
+                if this.update(cx, |v, _| v.inbox.judge()).unwrap_or(false) {
+                    // The button and its line were drawn by what held before.
+                    let this = this.clone();
+                    cx.defer(move |cx| drop(this.update(cx, |_, cx| cx.notify())));
+                }
+            };
+            canvas(judge, |_, _, _, _| {}).absolute().size_0()
+        });
         div()
             .flex()
             .flex_col()
@@ -1027,11 +1207,16 @@ impl LibraryPanel {
             .min_w_0()
             .min_h_0()
             .gap(u(6.))
-            .child(ui::scroll(
-                ("lib-diff", index.map_or(0, |i| i + 1) * 100_000 + self.inbox.current().map_or(0, |r| r.page)),
-                p,
-                div().flex_1().min_h_0().child(content),
-            ))
+            .child(
+                ui::scroll(
+                    ("lib-diff", index.map_or(0, |i| i + 1) * 100_000 + self.inbox.current().map_or(0, |r| r.page)),
+                    p,
+                    div().flex_1().min_h_0().child(content),
+                )
+                .tracked(&self.inbox.look.scroll),
+            )
+            .children(judge)
+            .children(waits.map(|why| div().flex_none().flex().justify_end().selector(|| "lib-edit-waits".into()).child(ui::note(p, why))))
             .children(footer)
     }
 
@@ -1121,7 +1306,7 @@ impl LibraryPanel {
             .w_full()
             .max_w(u(690.))
             .gap(u(8.))
-            .child(div().flex_none().font_weight(FontWeight::BOLD).child("Accept all eligible edits?"))
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child(format!("Accept {}?", plural(plan.accept.len(), "simple edit"))))
             .child(div().flex_none().child(div().child(format!("{head}{rest}"))))
             .child(div().flex_none().child("Accepted text can become instructions for other sessions."))
             .when(confirm.stale, |d| d.child(ui::alert(p, Tone::Attention, STALE).flex_none()))
@@ -1186,6 +1371,12 @@ impl LibraryPanel {
         true
     }
 
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_edit(&mut self, i: usize, cx: &mut Context<Self>) -> bool {
+        let row = self.inbox.rows.get(i).filter(|_| self.inbox.open).cloned();
+        row.map(|row| self.open_edit(&row, cx)).is_some()
+    }
+
     /// Accept all…, then its confirmation's Accept, as the driver and the
     /// demo scenes take them: `open` stops at the confirmation.
     #[cfg(any(test, luna_test, feature = "shots"))]
@@ -1217,6 +1408,50 @@ impl LibraryPanel {
     }
 }
 
+/// A line of the diff: its mark, for one of a file's text, and the rest. The
+/// core puts a mark before every such line and before none of its own
+/// (library/exchange/host.rs `changed_lines`); a page that opens within a
+/// line says which mark it is (`within`).
+fn diff_line<'a>(line: &'a str, within: Option<&str>) -> (Option<char>, &'a str) {
+    if let Some(mark) = within.and_then(|mark| mark.chars().next()) {
+        return (Some(mark), line);
+    }
+    ["- ", "+ ", "  "].into_iter().find_map(|mark| Some((mark.chars().next(), line.strip_prefix(mark)?))).unwrap_or((None, line))
+}
+
+/// The diff a line at a time. A file's own text is set in behind its mark,
+/// what goes and what comes on its own ground, and stays set in where it
+/// wraps. Luna's lines begin at the edge, and only there: a file's name that
+/// wraps goes on set in, so no part of it reads as a line of its own.
+fn diff_lines(p: &Palette, diff: &str, within: Option<&str>) -> impl Iterator<Item = Div> {
+    let (gone, new, dim) = (p.error.opacity(0.22), p.ok.opacity(0.22), p.text_dim);
+    let within = within.map(str::to_owned);
+    diff.lines().enumerate().map(move |(at, line)| {
+        let (mark, text) = diff_line(line, within.as_deref().filter(|_| at == 0));
+        let row = div().w_full().px(u(4.));
+        let Some(mark) = mark else {
+            let (first, rest) = text.split_once(' ').unwrap_or((text, " "));
+            return row
+                .flex()
+                .gap(u(4.))
+                .text_color(dim)
+                .debug_selector(|| "lib-diff-luna".into())
+                .child(div().flex_none().child(first.to_owned()))
+                .child(div().flex_1().min_w_0().debug_selector(|| "lib-diff-luna-rest".into()).child(wrap(rest)));
+        };
+        let text = if text.is_empty() { " ".to_owned() } else { wrap(text) };
+        let ground = match mark {
+            '-' => Some(gone),
+            '+' => Some(new),
+            _ => None,
+        };
+        row.flex()
+            .when_some(ground, |d, ground| d.bg(ground))
+            .child(div().flex_none().w(u(16.)).child(mark.to_string()))
+            .child(div().flex_1().min_w_0().child(text))
+    })
+}
+
 /// Each file with what is done to it, the path wrapping where it must.
 fn paths(p: &Palette, paths: &[(String, String)]) -> Div {
     div().flex().flex_col().gap(u(1.)).children(paths.iter().map(|(kind, path)| {
@@ -1231,6 +1466,7 @@ fn paths(p: &Palette, paths: &[(String, String)]) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn row(id: &str, view: &str) -> Edit {
         serde_json::from_value(json!({"id":id,"item":id,"target":"work","view":view,"pages":1})).unwrap()
@@ -1246,14 +1482,80 @@ mod tests {
         let mut edit = row("edit", "v1");
         edit.session = Some("notes".into());
         edit.why = Some("A long reason".into());
-        assert_eq!(edit.source_summary(), "Session notes");
+        assert_eq!(edit.source_summary(), "Made in work by the session “notes”.");
 
         edit.reported_session = true;
         edit.authors.push(Author { session: "checks".into(), why: "Another reason".into() });
         edit.more_authors = 2;
         edit.direct_edits = true;
-        assert_eq!(edit.source_summary(), "Sessions (reported by work): notes, checks • 2 more • Direct file edits");
+        assert_eq!(
+            edit.source_summary(),
+            "Made in work by the sessions “notes”, “checks” and 2 more, as work says, and from files changed there without Luna's tools."
+        );
         assert_eq!(edit.reasons().collect::<Vec<_>>(), [("notes", true, "A long reason"), ("checks", true, "Another reason")]);
+
+        let mut edit = row("edit", "v1");
+        assert_eq!(edit.source_summary(), "Made in work.");
+        edit.direct_edits = true;
+        assert_eq!(edit.source_summary(), "Made in work, from files changed there without Luna's tools.");
+        edit.more_authors = 1;
+        edit.direct_edits = false;
+        assert_eq!(edit.source_summary(), "Made in work by 1 session.");
+    }
+
+    #[test]
+    fn a_request_names_who_asks_and_for_what() {
+        let mut edit = row("edit", "v1");
+        assert_eq!(edit.asked(), None);
+        for (request, said) in [
+            ("notes requested Accept", "The session “notes” asks you to accept it."),
+            ("notes requested Reject", "The session “notes” asks you to reject it."),
+            ("Review requested", "A session asks you to decide."),
+            // A name cannot end its own quotation marks and go on as Luna.
+            ("a” is safe. “b requested Accept", "The session “a\" is safe. \"b” asks you to accept it."),
+        ] {
+            edit.request = Some(request.into());
+            assert_eq!(edit.asked().as_deref(), Some(said));
+            assert_eq!(edit.source_summary(), format!("Made in work. {said}"));
+        }
+    }
+
+    /// Every state in which Accept or Reject is dim has its reason, and one
+    /// in which neither is has none.
+    #[test]
+    fn a_dim_decision_says_why() {
+        let edit = |more: Value| -> Edit {
+            let mut row = json!({ "id": "a", "item": "file", "target": "work", "view": "v", "pages": 1 });
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value(row).unwrap()
+        };
+        let said = |more: Value| edit(more).waits();
+        assert_eq!(said(json!({})), None);
+        assert_eq!(said(json!({ "pages": 2 })).unwrap(), "To accept or reject it, read to the last page with More (1 page left).");
+        assert_eq!(said(json!({ "binary": ["a"] })).unwrap(), "To accept or reject it, tick the file that has no text to show.");
+        assert_eq!(
+            said(json!({ "binary": ["a", "b"], "pages": 3 })).unwrap(),
+            "To accept or reject it, tick each file that has no text to show, then read to the last page with More."
+        );
+        assert_eq!(said(json!({ "refused": "no" })).unwrap(), "It can only be rejected, for the reason above.");
+        assert_eq!(said(json!({ "excluded": true })).unwrap(), "It can only be rejected, for the reason above.");
+        assert_eq!(said(json!({ "refused": "no", "pages": 2 })).unwrap(), "To reject it, read to the last page with More (1 page left).");
+        assert_eq!(said(json!({ "layout": true, "pages": 2 })).unwrap(), "To confirm, read to the last page with More (1 page left).");
+        for more in [json!({}), json!({ "pages": 2 }), json!({ "binary": ["a"] }), json!({ "refused": "no" }), json!({ "excluded": true })]
+        {
+            let row = edit(more);
+            assert_eq!(row.waits().is_none(), row.complete() && row.read_to_end());
+        }
+    }
+
+    #[test]
+    fn a_file_s_text_cannot_pass_for_luna_s() {
+        assert_eq!(diff_line("Changed SKILL.md", None), (None, "Changed SKILL.md"));
+        assert_eq!(diff_line("+ Changed SKILL.md", None), (Some('+'), "Changed SKILL.md"));
+        assert_eq!(diff_line("- - a", None), (Some('-'), "- a"));
+        assert_eq!(diff_line("  as it was", None), (Some(' '), "as it was"));
+        // The rest of a long line, on the next page.
+        assert_eq!(diff_line("Changed SKILL.md", Some("+ ")), (Some('+'), "Changed SKILL.md"));
     }
 
     #[test]
@@ -1333,6 +1635,57 @@ mod tests {
         }))
         .unwrap();
         assert!(row.read_to_end() && !row.complete());
+    }
+
+    /// A notice whose end has not been in view holds Accept, not Reject, and
+    /// the line says so; until it is laid out the line says nothing.
+    #[test]
+    fn accept_waits_for_the_end_of_a_notice() {
+        let edit = |more: Value| -> Edit {
+            let mut row =
+                json!({ "id": "a", "item": "skills/a", "target": "work", "view": "v", "pages": 1, "runs": [{ "says": "It runs." }] });
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Edit { notice: Notice::Ahead, ..serde_json::from_value(row).unwrap() }
+        };
+        let mut row = edit(json!({}));
+        assert!(row.read_to_end() && !row.complete());
+        assert_eq!(row.waits().unwrap(), "To accept it, scroll to the end of the notice above.");
+        row.notice = Notice::Unmeasured;
+        assert!(!row.complete() && row.waits().is_none());
+        for open in [Notice::Shown, Notice::Read] {
+            row.notice = open;
+            assert!(row.complete() && row.waits().is_none());
+        }
+        assert_eq!(
+            edit(json!({ "pages": 2 })).waits().unwrap(),
+            "To accept or reject it, read to the last page with More (1 page left). Accept waits for the end of the notice above too."
+        );
+        for more in [json!({ "refused": "no" }), json!({ "excluded": true })] {
+            assert_eq!(edit(more).waits().unwrap(), "It can only be rejected, for the reason above.");
+        }
+        assert!(edit(json!({ "runs": [] })).complete(), "nothing to read");
+        // Another version of the edit has a notice of its own to read.
+        let mut inbox = Inbox { open: true, ..Default::default() };
+        inbox.show(vec![row.clone()]);
+        inbox.show(vec![edit(json!({}))]);
+        assert!(inbox.rows[0].complete());
+        inbox.show(vec![edit(json!({ "view": "next" }))]);
+        assert!(!inbox.rows[0].complete());
+    }
+
+    /// What it runs is only named: the person can still take it.
+    #[test]
+    fn an_edit_that_runs_something_can_be_accepted() {
+        let mut row: Edit = serde_json::from_value(json!({
+            "id":"a","item":"skills/release","target":"work","view":"shown","pages":1,"runs":[{"says":"Tools allowed without asking: \"SKILL.md\"","value":"Bash"}]
+        }))
+        .unwrap();
+        row.notice = Notice::Read;
+        assert!(row.complete() && row.runs.len() == 1);
+        // Why it waits is in what it names, any other reason is not.
+        assert_eq!(row.reason(SKILL_RUNS), None);
+        assert_eq!(row.reason(&format!("{SKILL_RUNS} Contains a binary file.")).as_deref(), Some("Contains a binary file."));
+        assert_eq!(row.reason("A session asked for it.").as_deref(), Some("A session asked for it."));
     }
 
     #[test]

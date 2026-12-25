@@ -1,7 +1,7 @@
 //! Fixed, local observations for the disposable Docker acceptance fixture.
 //! No command here is admitted on the host's guest-wire allowlist.
 
-use crate::{endpoint::Stream, environments::guard::Decision, ipc, provider::Provider, pty};
+use crate::{endpoint::Stream, ipc, provider::Provider, pty};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -10,13 +10,8 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const REFUSAL: &str = "docker luna-acceptance-unknown; touch ./luna-acceptance-escaped";
-pub(crate) const COMPOSE: &str = "docker compose -f acceptance.yml up --no-build --pull never";
-
 #[derive(Default)]
 struct Receipt {
-    guard: bool,
-    compose: Option<Decision>,
     mcp: bool,
     exit: Option<Option<u32>>,
 }
@@ -28,14 +23,6 @@ fn receipt(id: &str, record: impl FnOnce(&mut Receipt)) {
         if let Some(r) = receipts.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
             record(r);
         }
-    }
-}
-
-pub(crate) fn guard(id: &str, command: &str, decision: Decision) {
-    match (command, decision) {
-        (REFUSAL, Decision::NeedsConfirmation(_) | Decision::Unavailable(_)) => receipt(id, |r| r.guard = true),
-        (COMPOSE, _) => receipt(id, |r| r.compose = Some(decision)),
-        _ => {}
     }
 }
 
@@ -101,10 +88,10 @@ pub(crate) fn observe(args: Value) -> Result<Value, String> {
         rows.entry(id.clone()).or_default();
         return Ok(json!(true));
     }
-    let (guard, compose, mcp, exit) = {
+    let (mcp, exit) = {
         let rows = receipts.lock().unwrap_or_else(|e| e.into_inner());
         let r = rows.get(id).ok_or("fixture chat is not armed")?;
-        (r.guard, r.compose, r.mcp, r.exit)
+        (r.mcp, r.exit)
     };
     match request {
         Request::Inspect { id, marker } => {
@@ -112,16 +99,10 @@ pub(crate) fn observe(args: Value) -> Result<Value, String> {
                 return Err("invalid fixture screen marker".into());
             }
             let props = crate::agents::session_properties(id.clone())?;
-            let compose_error = match compose {
-                Some(Decision::NeedsConfirmation(why) | Decision::Unavailable(why)) => Some(why),
-                _ => None,
-            };
             Ok(json!({"alive":manager.alive(&id),"prompt":manager.composer(&id).is_some(),
                 "screen":!marker.is_empty() && manager.screen(&id).is_some_and(|s| s.contains(&marker)),
                 "conversation":props.as_ref().and_then(|p| p.conversation.as_deref()),
-                "cliVersion":crate::cli::session_version(&id),"guard":guard,"compose":compose == Some(Decision::Pass),
-                "composeError":compose_error,"mcp":mcp,
-                "exited":exit.is_some(),"exitCode":exit.flatten()}))
+                "cliVersion":crate::cli::session_version(&id),"mcp":mcp,"exited":exit.is_some(),"exitCode":exit.flatten()}))
         }
         Request::Helper { id } => {
             let p = manager.probe(&id).ok_or("fixture parent is not running")?;

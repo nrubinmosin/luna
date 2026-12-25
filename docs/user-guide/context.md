@@ -35,7 +35,7 @@ With default settings:
 | Session | Every request | Once | Per event |
 | --- | --- | --- | --- |
 | Chat without **Luna tools** | 0 | 0 | 0 |
-| Chat with **Luna tools** | ~2,890 on This PC with 21 tools, ~2,750 in a guest with 19 tools | 0 | notices of the sessions it started or wrote to; guide topics it reads |
+| Chat with **Luna tools** | ~3,180 on This PC with 23 tools, ~2,750 in a guest with 19 tools | 0 | notices of the sessions it started or wrote to; guide topics it reads |
 | Lead | ~2,910 on This PC with 19 tools, ~2,770 in a guest with 17, including instructions and its role text | the note after its task, ~42 (Codex: after every task) | the same as a chat |
 | Helper | ~210: its role text | the note after its task, ~42 (Codex: after every task) | 0 |
 
@@ -59,9 +59,9 @@ with **Luna tools** ticked (off by default), a lead (a helper spawned with
 | Text | Who | When, where | ~Tokens | Change or turn off |
 | --- | --- | --- | --- | --- |
 | Instructions: what Luna is, how a spawn and its notice go, where the guide is | chats with Luna tools, leads; Claude Code and Codex | every request: Claude Code puts a server's instructions in its system prompt; whether Codex shows them to its model was not checked | 153 | the **Luna tools** box; a spawn's `tools`. The text: not editable yet (below) |
-| Tool descriptions and their schemas. A chat gets 21 on This PC and 19 in a guest. A lead gets two fewer and its tools reach only the sessions under it. | the same | Claude Code keeps the ten tools that drive helpers loaded. Tool search loads accounts, runs, the guide, notifications, power and all Library tools on demand. Codex 0.178.0 defers MCP tools when tool search is available, using its own policy. [Codex source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2802-L2807) | 2,676 for a chat and 2,292 for a lead on This PC. In a guest, 2,538 and 2,153. The estimate includes deferred schemas. | the same |
-| `luna_guide_get` answers | whoever asks; a lead's index and sections leave out the two tools it is not offered | per call, as a tool result; nothing asks a session to read any | the index ~153 on This PC and ~139 in guests, a topic's section about 156 to 1,370 ([Measured sizes](#measured-sizes)) | read only when the model asks |
-| Tool results | the caller | per call | as large as what was asked: a message read is cut at 60,000 characters (~15,000 tokens); a wait or report gives the report and a count of the rest | the call's own arguments (`last`, `reply`, `since`) |
+| Tool descriptions and their schemas. A chat gets 23 on This PC and 19 in a guest. A lead gets 19 and 17, and its tools reach only the sessions under it. | the same | Claude Code keeps the ten tools that drive helpers loaded. Tool search loads accounts, runs, the guide, notifications, power, Luna's settings and all Library tools on demand. Codex 0.178.0 defers MCP tools when tool search is available, using its own policy. [Codex source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2802-L2807) | 3,023 for a chat and 2,352 for a lead on This PC. In a guest, 2,598 and 2,214. The estimate includes deferred schemas. | the same |
+| `luna_guide_get` answers | whoever asks; a lead's index and sections leave out the tools it is not offered | per call, as a tool result; nothing asks a session to read any | the index ~165 on This PC and ~139 in guests, a topic's section about 171 to 1,370 ([Measured sizes](#measured-sizes)) | read only when the model asks |
+| Tool results | the caller | per call | as large as what was asked: 30,000 bytes at most (~7,500 tokens), the rest by a cursor or in a file it names; a wait or report gives the report and a count of the rest | the call's own arguments (`last`, `reply`, `since`) |
 
 ## What a session is told of its role
 
@@ -168,11 +168,11 @@ included. Checked by `context_page.rs`.
 | Text | Characters | ~Tokens |
 | --- | ---: | ---: |
 | `instructions` | 613 | 153 |
-| `tools` | 10,946 | 2,737 |
+| `tools` | 12,150 | 3,038 |
 | `tools-lead` | 9,408 | 2,352 |
 | `tools-guest` | 10,392 | 2,598 |
 | `tools-guest-lead` | 8,854 | 2,214 |
-| `per-request-chat` | 11,559 | 2,890 |
+| `per-request-chat` | 12,763 | 3,191 |
 | `per-request-lead` | 11,632 | 2,908 |
 | `per-request-guest-chat` | 11,005 | 2,751 |
 | `per-request-guest-lead` | 11,078 | 2,770 |
@@ -182,14 +182,15 @@ included. Checked by `context_page.rs`.
 | `note` | 253 | 63 |
 | `constraints-heading` | 229 | 57 |
 | `notice-tag` | 37 | 9 |
-| `guide-index` | 612 | 153 |
+| `guide-index` | 658 | 165 |
 | `guide-index-guest` | 554 | 139 |
 | `guide-sessions` | 5,487 | 1,372 |
 | `guide-accounts` | 1,392 | 348 |
 | `guide-spawning` | 2,914 | 729 |
-| `guide-getting` | 1,662 | 416 |
-| `guide-answering` | 2,832 | 708 |
+| `guide-getting` | 2,435 | 609 |
+| `guide-answering` | 2,998 | 750 |
 | `guide-restart` | 1,013 | 253 |
 | `guide-working` | 2,215 | 554 |
-| `guide-library` | 625 | 156 |
+| `guide-library` | 845 | 211 |
+| `guide-settings` | 2,504 | 626 |
 | `guide-moving` | 2,280 | 570 |

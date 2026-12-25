@@ -71,41 +71,71 @@ Hand-edited account files have no Library entry.
 
 ## Creating a chat
 
-**New chat** (Ctrl+N) shows **Target** first when you have environments.
-Luna selects the focused pane's target. With no target in focus it uses
-the last one where you created a chat, or **This PC** for your first chat.
-A folder's **+** opens on that folder and its target. Luna keeps the
-opening folder or the folder you chose in the list or browser if that
-target reconnects. Choosing a different target loads its folders,
-accounts and models. Check the settings again
-and confirm any trust choices for that target.
+**New chat** (Ctrl+N) is one page. At its top a sentence says what the chat
+will be: where it works, on which account, on which model and at what
+effort, and what it may do without asking you. It never holds the chat
+tighter than the CLI will: folders and network that Codex's
+`[sandbox_workspace_write]` adds are named, so is a permission profile of your
+`config.toml`, and rules that allow something, Claude Code's
+`permissions.allow` or Codex's `rules/*.rules`, are said to let some things go
+unasked. Where a settings file did not read, it says so instead of giving
+another file's mode. In a folder Codex has yet to ask about it holds until the
+folder is trusted in the chat, which brings in the project's own settings and
+rules, and it says that. It does not cover MCP tools set to approve, hooks that
+approve by themselves, or policy from the registry or a server.
+Below it are the folders and
+the accounts side by side, then a line for each setting with its value, what
+the value means, and at the end where it comes from. The model, the effort
+and the permissions are always in view, also before you choose a folder.
+Whatever is in the way of the chat, or would surprise you in it, is said
+under the sentence, with a button for what can be done about it.
 
-Choose **Start** beside a dimmed environment to start it here. Wait for
-the connection, choose a folder and account, then click **Create**.
-Opening the dialog alone leaves a stopped environment stopped. If you
-already chose **Start** in Settings or the sidebar, the dialog follows
-that start. The sidebar shows **Starting…** whichever control you used.
-If Start fails, the dialog explains why and recovers when the connection
-returns. Canceling leaves no chat, even if the environment finishes starting.
+With environments the page starts with **Where**: This PC and each
+environment, with how one that is not running stands. Luna selects the
+place of the focused pane. With none in focus it uses the last one where you
+created a chat, or **This PC** for your first chat. A folder's **+** opens
+on that folder and its place. Luna keeps the opening folder or the folder
+you chose in the list or browser if that place reconnects. Choosing another
+place loads its folders, accounts and models. Check the settings again and
+confirm any trust choices for that place.
 
-The dialog asks for a folder and an account, plus the **Git worktree**
-and **Luna tools** checkboxes. **Luna tools** asks for Luna's MCP tools at the chat's launch
-([agents](agents-and-tools.md)), which it gets where Luna can set them up then; a chat without them can still be typed into, and have
+Choosing a stopped environment starts nothing: its page says that it is
+stopped, and **Start** there starts it. Wait for the connection, choose a
+folder and account, then click **Start chat**. If you already chose
+**Start** elsewhere, the page follows that start. The
+sidebar shows **Starting…** whichever control you used. If the start fails,
+the page says why and offers **Try again** and **Open**, which leads to its
+page in [Environments](environments.md). An environment in trouble offers
+**Open** too. New chat waits as you left it and is back when you close that
+panel, or Accounts where you opened it from here. Canceling leaves no chat, even if the environment
+finishes starting.
+
+**By the keyboard:** Tab and Shift+Tab go round the page's controls, with a
+ring on the one the keyboard is on. Up and Down go through the folders, the
+accounts or an open list. Enter is for the control with the ring; after a
+click with the mouse, and as the page opens, it starts the chat. Esc closes
+an open list or the folder browser first, then the page.
+
+A chat needs a folder and an account. **Luna tools** asks for Luna's MCP
+tools at the chat's launch ([agents](agents-and-tools.md)), which it gets where Luna
+can set them up then; a chat without them can still be typed into, and have
 its model's questions answered, by another of your chats that has them
-([Talking to sessions](agents-and-tools.md#talking-to-sessions)). They start as Settings has them
-(worktree on, tools off) or as kept for the folder: flipping one
-is for that chat only, "back to …" undoes the flips, and "keep for this folder"
-makes them the folder's own start; kept as Settings has them anyway, the folder
-goes back to following Settings. Picking another folder starts the boxes the
-way that one does, and a chat made with Ctrl+Shift+N takes that start.
-The folders are listed in alphabetical order, the selected one highlighted
-where it stands. New chat selects
-the folder you opened it on, the last folder you made a chat in on that
-target, or the only listed folder. If there is no selection, **Choose a
-folder** appears beside the disabled Create button. The **x** forgets a folder
-that holds no chats. Forgetting the selected folder clears the selection.
+([Talking to sessions](agents-and-tools.md#talking-to-sessions)). **Git worktree** and
+**Luna tools** start as Settings has them (worktree on, tools off) or as kept
+for the folder. Flipping one is for that chat only: **Back** undoes it, and
+**Keep for** the folder makes that box start so there from then on, leaving
+the other as it was. Kept as Settings has both anyway, the folder goes back
+to following Settings. Picking another folder starts the boxes the way that
+one does, and a chat made with Ctrl+Shift+N takes that start.
+The folders are listed by name in alphabetical order, each with where it is
+and how many chats it holds, the selected one highlighted where it stands.
+New chat selects the folder you opened it on, the last folder you made a
+chat in there, or the only listed folder. With none selected the page says
+**Choose a folder** beside the disabled **Start chat**. The **✕** of a
+folder that holds no chats takes it off the list; the folder itself stays.
+Taking the selected one off clears the selection.
 
-In an environment, **Browse...** opens in the selected folder, or in
+In an environment, **Browse…** opens over the page in the selected folder, or in
 `~/projects` (`/home/agent/projects`) when you have yet to choose one.
 Choose **Use this folder** to select it, or browse elsewhere. The browser
 accepts absolute Linux paths, `~`, and paths
@@ -118,18 +148,24 @@ see the full path. The pane menu's **Copy folder path** copies the full
 working directory Claude Code or Codex reports. Docker approval always
 shows the full working directory.
 
-The account decides which CLI runs, and the rest of the dialog follows. An
-account the status bar knows to be signed out is marked "signed out" in the
-list: a chat on it opens on the CLI's own sign-in. Renaming the account the
-dialog last opened on keeps it the one it opens on.
+The account decides which CLI runs, and the settings follow. Beside each
+account stands how much of its fullest limit is used, as the status bar
+knows it, and under the list when that limit starts over. On a small window
+it is only the share, and hovering over the account says of which limit. An
+account that is
+not signed in says so, and one that has used up a limit says when it can work
+again. Either can still be chosen: a chat on a signed-out account opens on
+the CLI's own sign-in, and **Sign in** leads to Accounts instead, as **Add
+account** does. Both close the page, and what you picked on it is not kept.
+Renaming the account the page last opened on keeps it the one it opens on.
 
-A folder a chat could not start in is said under the folder list, and Create
-waits until another is picked: one that no longer exists. A chat whose folder
-has gone since says so in its pane instead of starting.
+A folder a chat could not start in, such as one that no longer exists, is
+said under the sentence, and **Start chat** waits until another is picked. A
+chat whose folder has gone since says so in its pane instead of starting.
 
 **Git worktree** is offered only for a folder in a git repository: both CLIs
-make their worktree with git, so outside one the box is not there and the chat
-starts in the folder itself. Ticked, it is a flag passed to the CLI
+make their worktree with git, so outside one the line says so in place of the box
+and the chat starts in the folder itself. Ticked, it is a flag passed to the CLI
 (`claude --worktree`, `codex --worktree`) and nothing more: **Luna does not
 create or remove worktrees.** The CLI makes the worktree, and what becomes of it
 is the CLI's:
@@ -162,47 +198,55 @@ add`, open the chat in it as its folder, and remove it when you are done.
 
 **A folder without git** is a folder like any other. Nothing in Luna needs a
 repository: chats, helpers and leads run there on both CLIs, the Git worktree
-box is simply not shown, and a chat started without the dialog (Ctrl+Shift+N)
+box is not offered, and a chat started without the dialog (Ctrl+Shift+N)
 in a folder whose kept start asks for a worktree starts in the folder itself.
 
-These boxes add something to the CLI only when you ask for it:
+Under the folders the page says whether the account trusts the one chosen, and
+through which other folder where Claude Code goes by that one's trust. Where it
+does not, or Luna cannot tell, a box there gives that trust, and only when you
+tick it:
 
-- **Trust this folder for this account** saves Claude Code's
-  `hasTrustDialogAccepted` decision in the account's `.claude.json`. Leave it
-  unchecked to decide in the chat. Claude Code requires this choice before
-  it can start in a new Git worktree.
-- **Trust this project for this chat** lasts until you delete the chat.
-  Deleting the chat clears its grant. The project is the Git checkout root,
-  the main repository for a verified linked worktree, or the folder you
-  chose outside Git. The dialog shows the project folder when it differs
-  from your choice. Luna passes the grant on start and resume while the
-  approved directory still matches. If it changes, or you leave the box
+- **Trust it on** the account saves Claude Code's `hasTrustDialogAccepted`
+  decision in the account's `.claude.json`. Leave it unchecked to decide in
+  the chat. Claude Code requires this choice before it can start in a new Git
+  worktree: the page then asks to trust the folder or do without the worktree.
+- **Trust it for this chat** (Codex) lasts until you delete the chat.
+  Deleting the chat clears its grant. What is trusted is the project: the Git
+  checkout root, the main repository for a verified linked worktree, or the
+  folder you chose outside Git. The page shows the project folder when it
+  differs from your choice. Luna passes the grant on start and resume while
+  the approved directory still matches. If it changes, or you leave the box
   unchecked, Codex handles consent. Accepting Codex's own prompt can still
   save an account-wide decision. Existing entries in `config.toml` still apply.
 
 **Ctrl+Shift+N** opens the dialog instead when the folder is not trusted in the
 account, since whether to trust it is yours to say.
 
-Under each setting the dialog says where its value comes from: the file that
-sets it, or that the CLI picks. Where no file
-names a model, the dialog names the one the CLI runs on by itself, where the
-CLI says which, and lights the effort that model starts on, where Luna knows
-it. Luna passes only what you pick in
-the dialog, for this chat alone; the line then offers the way back. The rest is
-the CLI's own, as in a terminal: a new chat goes by its files, and a resumed
-one comes back in the mode the CLI saved with the conversation (Claude Code
-does not bring back `bypassPermissions` or `default`, and goes by its files
+At the end of each setting's line the page says where its value comes from: the
+account's settings, the project's, the CLI's own default. Hover it for the
+file and the key. Where no file names a model, the page names the one the CLI
+runs on by itself, where the CLI says which, and lights the effort that model
+starts on, where Luna knows it. Luna passes only what you pick on the page, for
+this chat alone; the line then reads **Just for this chat** with the way back.
+The rest is the CLI's own, as in a terminal: a new chat goes by its files, and a
+resumed one comes back in the mode the CLI saved with the conversation (Claude
+Code does not bring back `bypassPermissions` or `default`, and goes by its files
 there). Modes are named as in the CLI's settings files.
-Ticking or clearing **Trust this project for this chat** reads them again,
+Ticking or clearing **Trust it for this chat** reads them again,
 since Codex takes a project's `config.toml` only where it trusts the project.
-Create waits until the files have answered. A file Luna cannot read is named
-at the top. A setting no other file gives then reads **not known**, and the
-chat goes by that file all the same.
+**Start chat** waits until the files have answered. A file Luna cannot read is
+named under the sentence. A setting no other file gives then reads **not
+known**, and the chat goes by that file all the same.
+
+A model your files name that the CLI no longer lists is said to be **not in**
+its list: the CLI may refuse it or run another in its place, and Luna cannot
+tell which. Pick one from the list to be sure. Where Codex lists the model but means to
+replace it, the page names the model Codex may offer as the chat starts.
 
 **Claude Code:**
 
 - Model: a drop-down of the models Claude Code offers this account, as its own
-  `/model` does, older versions under **More…**. The first line passes no
+  `/model` does, older versions under **Older**. The first line passes no
   model and names the one your settings files give, or Claude Code's own
   default, such as **Default · Opus 5.6**. Claude Code says which that is when
   Luna asks it, which can take a few seconds the first time; until then, and
@@ -216,8 +260,8 @@ chat goes by that file all the same.
   signed in, it lists Claude Code's aliases.
 - Effort: `low/medium/high/xhigh/max` and `ultracode`, each with the hint
   Claude Code gives it, if any, as a tooltip. The level lit is the one the
-  settings files keep for the model, else the model's default; the line under
-  it names the file and key. With an alias, a default Claude Code has not
+  settings files keep for the model, else the model's default; hover the end of
+  the line for the file and key. With an alias, a default Claude Code has not
   named, or a model whose default level Luna does not know, none is lit:
   Claude Code picks by its own settings (what `/effort` saved for the model)
   or the model's default. For a full id the dialog offers the levels Claude
@@ -227,8 +271,9 @@ chat goes by that file all the same.
   A level you pick is passed as it is and stays when you pick another model.
   Whether the model takes it is up to Claude Code: 2.1.354 ignores a level it
   does not know and runs at the default.
-- `permissions.defaultMode`: `default` (asks before edits and commands),
-  `acceptEdits`, `plan`, `auto`, `dontAsk` (refuses what is not allowed
+- Permissions (`permissions.defaultMode`): `default` (asks before edits and
+  commands that do more than read), `acceptEdits` (changes files by itself,
+  also with commands such as `mv` and `rm`), `plan`, `auto`, `dontAsk` (refuses what is not allowed
   already) and `bypassPermissions`. In `auto` Claude Code decides
   for itself, with its own review of risky actions. Where that review cannot
   run at all, it starts in its Manual mode, which asks first; where it cannot
@@ -237,7 +282,7 @@ chat goes by that file all the same.
   Claude Code picks: 2.1.354 starts a chat in auto mode. `auto` and
   `bypassPermissions` count only in the account's settings and in managed
   ones. Claude Code ignores them in a project's own files, trusted or not,
-  and goes by the account's mode; the dialog shows that one. A value that is
+  and goes by the account's mode; the page shows that one. A value that is
   no mode is dropped too, and the mode of the file below it counts.
 
 Isolation runs `claude --worktree` (Claude Code 2.1.325's `-w, --worktree
@@ -256,11 +301,11 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Reasoning effort as that model takes it (`low … ultra`, each level's
   description as a tooltip). The level lit is the one a settings file names,
   else the model's default. With neither known, none is lit and Codex picks.
-- `approval_policy`: `on-request` or `never`.
-- `approvals_reviewer`: `user` (you answer what Codex asks) or `auto_review`
+- Asking (`approval_policy`): `on-request` or `never`.
+- Who answers (`approvals_reviewer`): `user` (you answer what Codex asks) or `auto_review`
   (a reviewer model approves or declines, and the turn goes on). It matters
   only where Codex asks.
-- `sandbox_mode`: `read-only`, `workspace-write` or `danger-full-access`. With
+- Sandbox (`sandbox_mode`): `read-only`, `workspace-write` or `danger-full-access`. With
   `read-only` picked, `network.enabled` gives its commands the network. Luna
   passes that pair as a permission profile of its own for the run, since
   Codex has no `sandbox_mode` for it.
@@ -268,7 +313,7 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   `--approve-for-me` turns on is `on-request`, `auto_review` and
   `workspace-write` together. `never` with `danger-full-access` is passed as
   `--dangerously-bypass-approvals-and-sandbox`.
-- A value of `config.toml` the dialog has no button for, such as a `granular`
+- A value of `config.toml` the page has no choice for, such as a `granular`
   policy or a profile in `default_permissions`, is shown as it is written. A
   config saying `approval_policy = "untrusted"`, which Codex 0.169 refuses to
   start on, is named in an error and the chat is not started, unless a
@@ -288,8 +333,8 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- **Settings → Agents → Trust hooks in trusted Codex folders** is on by
-  default. When you start or resume a chat or helper, Luna approves new
+- **Settings → Trusted folders → Run shared hooks and the hooks of these
+  projects without review** is on by default. When you start or resume a chat or helper, Luna approves new
   and edited hooks in the project's `.codex/hooks.json` and
   `.codex/config.toml` for that run. This applies to project layers Codex
   loads. For account trust, Codex checks the folder, then its project
@@ -299,7 +344,12 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   another turn to a helper starts a new process too.
   **A hook an agent writes in a trusted folder can run outside Codex's
   sandbox in the next session or on resume without asking you.** Luna
-  leaves user and plugin hooks to Codex.
+  leaves plugin hooks, and the account's own, to Codex.
+- The same switch covers the [shared hooks](library.md#shared-hooks) of your
+  library, in every folder: each chat and helper Luna starts on a ticked account
+  has the version you approved, without Codex's review. With the switch off
+  Codex asks about them in a chat. A helper then runs without them, and its
+  spawn result names them as `skippedLibraryHooks`, each with the reason.
 - When you start an isolated chat from a main checkout under a trusted
   root, Luna approves eligible hooks from that checkout. Codex can run
   them in the worktree it creates under the account, even outside the
@@ -319,7 +369,12 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   in a folder inside a trusted root, including when you create a worktree
   for it. For `.codex directory outside codexTrustedRoots`, check the main
   checkout's location too. Other reasons include `project layer not trusted
-  by Codex` and `hook launch state exceeds 8192 bytes`. If the list of
+  by Codex` and `hook launch state exceeds 8192 bytes`. A hook with a field
+  that Luna does not know is never approved for you. The reason names the
+  field, and you can review the hook in Codex with `/hooks`. The same goes for
+  an MCP tool hook whose `input` has a number with a fraction or an exponent,
+  one beyond 64 bits or a negative zero.
+  If the list of
   size omissions was truncated, a later skip can say `not granted at
   session start (launch state limit reached)`. A reason alone means
   Luna could not inspect a path, file or declaration. Later skips appear
@@ -451,17 +506,28 @@ See [The terminal](window.md#the-terminal) for transfer progress and limits.
 In a Docker chat, drag to select in the CLI's fullscreen view. If the CLI
 copies on selection, Luna puts up to 100,000 UTF-8 bytes on your clipboard.
 After a reported selection and before other input, you can also press
-**Ctrl+C** in Claude Code or **Ctrl+O** in Codex. Codex uses **Ctrl+O** to
-copy its latest reply. Keep the pane focused until the copy completes.
+**Ctrl+C** to copy what you selected. Moving the pointer in between is fine;
+a click or a turn of the wheel anywhere in the window is not, and the key
+then only reaches the CLI.
+In Codex, **Ctrl+O** copies its whole latest reply instead. Keep the pane
+focused until the copy completes.
 
 Guest output can substitute the text during that brief copy window. The
 pane shows the character and line counts and a clipped first line of what
 reached the clipboard. Check the strip before pasting.
 
-For a long selection or when a CLI copy does not arrive, hold **Shift** while
-dragging to select in Luna's terminal, then press **Ctrl+C** (**Cmd+C** on
-macOS). In an environment, use this selection method for text you plan to
-paste into a shell so you can see exactly what you selected.
+To copy a command, drag without **Shift**, then press **Ctrl+C**, on This PC
+and in a Docker chat alike. With [Copy on select](settings.md#sections) on,
+the drag alone copies; it is off by default. Both CLIs break a long line
+into rows to fit the pane, and only they know which breaks are theirs: their
+own copy gives the command back as one line. In a Docker chat, read the
+strip before you paste it into a shell.
+
+When a CLI copy does not arrive, or to copy exactly the rows you see, hold
+**Shift** while dragging to select in Luna's terminal, then press **Ctrl+C**
+(**Cmd+C** on macOS). Every row becomes a line of its own, so a command that
+was wrapped pastes as several: join them before you run it. Luna says so in
+the pane when it copies more than one row.
 
 When the chat runs on Linux or macOS, **Ctrl+Z** and **Ctrl+Shift+Z** use
 the CLI's composer undo shortcut when Luna can verify it. Claude Code uses
@@ -471,7 +537,7 @@ applies to Docker chats even when the Luna window runs on Windows. Windows
 chats and sign-in terminals use the CLI's native keys.
 
 In a chat on This PC, **Ctrl+G** opens the whole prompt you are writing, pasted
-parts included, in the [editor you set](settings.md#sections), or in Notepad on
+parts included, in the [editor you set](settings.md#window), or in Notepad on
 Windows if you set none. Save and close it, and the text is back in the prompt.
 Both CLIs do this themselves: Luna gives them the editor as `VISUAL`. If
 `VISUAL` or `EDITOR` is already set where Luna was started, or in the `env` of
@@ -491,8 +557,8 @@ Relative paths use the session's start folder, including a worktree known at lau
 regardless of a later `cd`.
 A token counts as a path if it contains a slash or backslash, has a file
 name extension, is a dotfile like `.env`, or is a local `file://` URI.
-Plain words and dotted version numbers are not links. Docker chats offer
-no file links yet: the viewer reads only files on This PC.
+Plain words and dotted version numbers are not links. In a Docker chat the
+paths are the environment's own, and its files open from there.
 Quotes can enclose a path with spaces. Luna recognizes
 `path:line:column` and terminal hyperlinks to local files.
 
@@ -511,12 +577,22 @@ Source wraps long lines and lets you select and copy text. **Ctrl+F**
 panel or dialog is in front. Find switches rendered Markdown to Source.
 The terminal keeps the shortcut while it has keyboard focus.
 **Open folder** opens the file's parent in the file manager.
-**Open in editor** opens the file in the [editor you set](settings.md#sections),
+**Open in editor** opens the file in the [editor you set](settings.md#window),
 including files the viewer can't preview. Windows uses Notepad for files on
 This PC when the setting is blank.
 If the editor can't start or the file fails the local-file check, the
 viewer shows a message.
 If the file changes on disk, **Reload** refreshes the displayed snapshot.
+If Luna's core restarts or the connection to an environment is interrupted,
+the text stays, and the viewer says that later changes don't show. Use
+**Reload** then too. When a reload fails, the viewer says why and keeps the
+text it has.
+
+For a file in a Docker environment there is no **Open folder** or **Open in
+editor**: programs on This PC can't reach it. **Copy path** copies its path
+in the environment. Links in its Markdown open files in the same
+environment. If the environment is stopped or doesn't answer when you open
+or reload a file, the viewer says so.
 
 The terminal keeps the keyboard when the panel opens. Click inside the
 panel to focus it, or use Escape or the close button to dismiss it.

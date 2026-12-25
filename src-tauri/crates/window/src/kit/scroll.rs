@@ -11,7 +11,7 @@ use crate::theme::{Palette, gb};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DispatchPhase, Div, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, fill, hsla, linear_color_stop,
+    MouseUpEvent, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, fill, hsla, linear_color_stop,
     linear_gradient, point, px, quad, rgb, size,
 };
 use std::cell::Cell;
@@ -37,6 +37,64 @@ pub fn scroll(id: impl Into<ElementId>, p: &Palette, area: Div) -> Scroll {
         #[cfg(feature = "shots")]
         pose: crate::glow::pose(),
     }
+}
+
+/// Whether `key` is one `scroll_key` moves by.
+pub fn is_scroll_key(key: &str) -> bool {
+    matches!(key, "down" | "up" | "pagedown" | "pageup" | "home" | "end")
+}
+
+/// Moves the area scrolled by `handle` as `key` does in one: the arrows by a
+/// step, Page Up and Page Down by most of its height, Home and End to its
+/// ends. False for any other key.
+pub fn scroll_key(handle: &ScrollHandle, key: &str) -> bool {
+    let (page, all, at) = (handle.bounds().size.height, handle.max_offset().y, -handle.offset().y);
+    let to = match key {
+        "down" => at + px(40.),
+        "up" => at - px(40.),
+        "pagedown" => at + page * 0.9,
+        "pageup" => at - page * 0.9,
+        "home" => px(0.),
+        "end" => all,
+        _ => return false,
+    };
+    handle.set_offset(point(handle.offset().x, -to.min(all).max(px(0.))));
+    true
+}
+
+/// Where what has to be read ends, from the top of what scrolls, as last laid
+/// out.
+pub type End = Rc<Cell<Option<Pixels>>>;
+
+/// Put after the last of it: notes where that is, as the area of `handle` lays
+/// it out.
+pub fn end_mark(end: &End, handle: &ScrollHandle) -> impl IntoElement {
+    let (end, handle) = (end.clone(), handle.clone());
+    // A frame more once it moved: whether it was in view is known after it.
+    let seen = move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+        let at = Some(bounds.bottom() - handle.offset().y);
+        if end.replace(at) != at {
+            window.request_animation_frame();
+        }
+    };
+    canvas(seen, |_, _, _, _| {}).h(px(0.)).w_full()
+}
+
+/// Whether the end is in view, by the last frame's layout.
+pub fn end_seen(end: &End, handle: &ScrollHandle) -> bool {
+    let seen = handle.bounds();
+    end.get().is_some_and(|end| seen.size.height > px(0.) && end + handle.offset().y <= seen.bottom() + px(4.))
+}
+
+/// Whether all down to the end shows at once while nothing is scrolled.
+pub fn end_fits(end: &End, handle: &ScrollHandle) -> bool {
+    let seen = handle.bounds();
+    end.get().is_some_and(|end| seen.size.height > px(0.) && end <= seen.bottom() + px(4.))
+}
+
+/// Whether the end itself is in view: one passed in a single jump is not.
+pub fn end_in_view(end: &End, handle: &ScrollHandle) -> bool {
+    end_seen(end, handle) && end.get().is_some_and(|end| end + handle.offset().y >= handle.bounds().top())
 }
 
 #[derive(IntoElement)]

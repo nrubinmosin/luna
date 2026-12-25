@@ -24,7 +24,7 @@ use crate::theme::gb;
 use gpui::{
     App, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Edges, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
-    Position, Style, Window, fill, hsla, point, px, quad, size,
+    Position, Style, Window, fill, hsla, point, px, quad, size, transparent_black,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -32,6 +32,8 @@ use std::time::Instant;
 
 /// How much of a face that takes no click is painted.
 pub(crate) const OFF: f32 = 0.45;
+/// How much of an empty box's line is left where it takes no click.
+const OFF_LINE: f32 = 0.7;
 
 /// What the face is.
 #[derive(Clone, Debug)]
@@ -61,7 +63,7 @@ pub enum Look {
         ring: (Hsla, Hsla),
     },
     /// A checkbox or a radio: a sunken well, or the blue gel with a drawn
-    /// mark when `on`.
+    /// mark when `on`; `dash`, a bar across the well while it is off.
     Mark {
         round: bool,
         on: bool,
@@ -70,6 +72,7 @@ pub enum Look {
         sunk: Vec<BoxShadow>,
         ring: Hsla,
         mark: Hsla,
+        dash: Option<Hsla>,
     },
     /// A toggle: a sunken track and a knob that slides, the blue gel behind
     /// it when on.
@@ -500,10 +503,15 @@ fn sunken(window: &mut Window, b: Bounds<Pixels>, radius: Pixels, well: Hsla, su
     let radii = Corners::all(radius);
     if alpha < 1. {
         // A drop shadow is painted under the whole face and would show
-        // through a faint one, so its shade inside is all that is left.
+        // through a faint one: its shade inside is left, and its line is
+        // drawn as a border, or an empty box could not be seen.
         let inside: Vec<_> = sunk.iter().filter(|s| s.inset).map(|s| BoxShadow { color: s.color.opacity(alpha), ..*s }).collect();
         window.paint_quad(fill(b, well.opacity(alpha)).corner_radii(radii));
         window.paint_inset_shadows(b, radii, &inside);
+        if let Some(line) = sunk.iter().find(|s| !s.inset && s.blur_radius == px(0.) && s.spread_radius > px(0.)) {
+            let edge = quad(b, radii, transparent_black(), line.spread_radius, line.color.opacity(OFF_LINE), Default::default());
+            window.paint_quad(edge);
+        }
         return;
     }
     drop_shadows(window, b, radius, sunk);
@@ -608,7 +616,7 @@ fn paint(
             window.paint_quad(fill(bounds, back.opacity(e.raw_lit)).corner_radii(Corners::all(radius)));
             control_glyph(window, bounds.center(), *which, *maximized, mix(*fg, *lit, e.raw_lit));
         }
-        Look::Mark { round, on, gel, well, sunk, ring, mark } => {
+        Look::Mark { round, on, gel, well, sunk, ring, mark, dash } => {
             let s = pop_scale(e.pop) * (1. - 0.12 * e.held);
             let b = transformed(bounds, s, px(0.));
             let radius = if *round { b.size.height / 2. } else { radius };
@@ -633,6 +641,10 @@ fn paint(
             let t = e.pos;
             if t > 0.01 {
                 paint_mark(window, b, *round, mark.opacity(alpha), t);
+            } else if let Some(color) = dash {
+                let (c, w, h) = (b.center(), u(8.), u(2.));
+                let bar = Bounds::new(point(c.x - w / 2., c.y - h / 2.), size(w, h));
+                window.paint_quad(fill(bar, color.opacity(alpha)));
             }
         }
         Look::Switch { gel, well, sunk, ring, .. } => {
@@ -768,7 +780,8 @@ fn gel_face(window: &mut Window, b: Bounds<Pixels>, radius: Pixels, hr: Pixels, 
     // How far its shadows have gone in.
     let sunk = if swells { 0. } else { held };
     let a = |c: Hsla| c.opacity(alpha);
-    let g = &if swells { g.lit(lerp(1. + 0.08 * lit, 0.93, held)) } else { g.lit(lerp(1. + 0.07 * lit, 0.92, held)) };
+    let (up, down) = if swells { (0.08, 0.93) } else { (0.07, 0.92) };
+    let g = &g.lit(lerp(if g.brightens { 1. + up * lit } else { 1. }, down, held));
 
     // The shadows: a tight one and one tinted with its own color at rest;
     // under the pointer a deeper one and a glow in its bright color; held, a
@@ -830,7 +843,7 @@ fn gel_face(window: &mut Window, b: Bounds<Pixels>, radius: Pixels, hr: Pixels, 
 
     // Inside it: a dark line along the top edge, the caustic along the
     // bottom (brighter under the pointer), a held face's shade.
-    let gl = lerp(g.gl, 0.8, lit.min(1.)) * (1. - sunk);
+    let gl = lerp(g.gl, g.gl_lit, lit.min(1.)) * (1. - sunk);
     let caustic =
         if g.mark { shadow(0., -4., 5., -3., white(gl * alpha), true) } else { shadow(0., -6., 8., -4., white(gl * alpha), true) };
     let inside = [caustic, shadow(0., 1., 0., 0., black(0.16 * alpha), true), shadow(0., 2., 5., 0., black(0.45 * sunk * alpha), true)];
@@ -899,7 +912,8 @@ fn pool(window: &mut Window, b: Bounds<Pixels>, radius: Pixels, one: Pixels, pea
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::Palette;
+    use crate::kit::{H, H_PILL, H_SMALL, soft_text};
+    use crate::theme::{Palette, contrast};
 
     #[test]
     fn a_badge_has_no_animation_state_under_its_row() {
@@ -917,5 +931,51 @@ mod tests {
         let chosen = gel(Gel::primary(&p), u(4.)).pops(true).hover();
         assert!(rest.id().is_some());
         assert_eq!(rest.id(), chosen.id());
+    }
+
+    /// What `gel_face` puts behind a word in the middle of a face `h` high on
+    /// `ground`, `y` from its top: the body, its caustic, the gloss, the pool.
+    fn behind(g: &Gel, ground: Hsla, h: f32, y: f32, lit: f32) -> Hsla {
+        let g = &if g.brightens { g.lit(1. + 0.07 * lit) } else { *g };
+        let t = y / h;
+        let over = |under: Hsla, a: f32| mix(under, white(1.), a.clamp(0., 1.));
+        let body = if t < 0.5 { mix(g.c1, g.c2, (t / 0.48).min(1.)) } else { mix(g.c2s, g.c3, ((t - 0.68) / 0.32).clamp(0., 1.)) };
+        let body = mix(ground, body, 0.95);
+        // The caustic is an inset shadow whose edge lies 2 above the face's,
+        // blurred by 8. A logistic curve stands for the blur's, within 1%.
+        let edge = 1. / (1. + (-1.702 * (y - (h - 2.)) / 4.).exp());
+        let body = over(body, lerp(g.gl, g.gl_lit, lit) * edge);
+        let gloss = (y - 1.) / (h * g.gh);
+        let body = if (0. ..=1.).contains(&gloss) { over(body, g.sp * lerp(1., g.gf, gloss)) } else { body };
+        let pool = (y - (h * 0.7 - 1.)) / (h * 0.3);
+        if pool > 0. { over(body, (g.gl + 0.35) * (1. - (1.25 - pool) / 0.72)) } else { body }
+    }
+
+    /// The words on the kit's gray, blue and red buttons, on the chosen one of a
+    /// row of choices and on a reading's capsule, from their capitals' tops to
+    /// their feet (on a gray one, to most of the way down a "g"), at rest and
+    /// under the pointer, where the face lifts by 1 and they do not.
+    #[test]
+    fn a_buttons_words_are_read_at_rest_and_under_the_pointer() {
+        for p in [Palette::dark(), Palette::light()] {
+            let reading = Gel { text: soft_text(&p), ..Gel::neutral(&p) };
+            let faces = [
+                ("gray", Gel::neutral(&p), H, 11, true),
+                ("chosen", Gel::segment(&p), H - 2., 6, true),
+                ("blue", Gel::primary(&p), H, 7, true),
+                ("red", Gel::danger(&p), H, 7, true),
+                ("small red", Gel::danger(&p), H_SMALL, 6, true),
+                ("reading", reading, H_PILL, 6, false),
+            ];
+            for (name, g, h, low, hovered) in faces {
+                for lit in [0., 1.].into_iter().take(if hovered { 2 } else { 1 }) {
+                    for step in -9..=low {
+                        let y = h / 2. + step as f32 / 2. + lit;
+                        let ratio = contrast(g.text, behind(&g, p.surface, h, y, lit));
+                        assert!(ratio >= 4.5, "{name} at {y} of {h}, lit={lit}, dark={}: {ratio:.2}:1", p.dark);
+                    }
+                }
+            }
+        }
     }
 }

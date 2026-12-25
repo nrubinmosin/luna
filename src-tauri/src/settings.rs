@@ -3,9 +3,16 @@
 //! the webview's localStorage because background threads (models.rs) need
 //! them before, and without, any window asking.
 
+use luna_window::dto::WaitingTexts;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+
+mod unread;
+#[cfg(test)]
+pub(crate) use unread::OwnSettings;
+pub(crate) use unread::{first_read, watch};
+pub use unread::{known, settings_unread, start_with_defaults, unread, UNREAD};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -30,6 +37,9 @@ pub struct Settings {
     /// The auto-compaction window or limit passed to delegates. 0 leaves it
     /// to the CLI.
     pub delegate_auto_compact_tokens: u32,
+    /// Whether a person's chat may read and change these settings with Luna's tools
+    /// (mcp/settings.rs).
+    pub agent_settings: bool,
 
     /// Per provider, the account whose settings file the others copy
     /// (account_settings/sync.rs), by name.
@@ -46,6 +56,9 @@ pub struct Settings {
     /// Claude Code account's `.claude.json` before each of its chats starts
     /// (claude/config.rs).
     pub copy_on_select: CopyOnSelect,
+    /// What a chat's report ends on when it asks something of its person
+    /// (agents/question.rs).
+    pub waiting_texts: WaitingTexts,
     /// The user's skills and instructions, and where they are laid out
     /// (library/).
     pub library: LibrarySettings,
@@ -539,22 +552,42 @@ pub struct SettingsParents {
     pub codex: Option<String>,
 }
 
+impl SettingsParents {
+    /// The account `name` was renamed to `to`, or deleted: none is copied
+    /// then. A new account of the name would otherwise be copied over the
+    /// others with nobody having chosen it.
+    pub(crate) fn follow(&mut self, provider: crate::provider::Provider, name: &str, to: Option<&str>) {
+        let parent = match provider {
+            crate::provider::Provider::Claude => &mut self.claude,
+            crate::provider::Provider::Codex => &mut self.codex,
+        };
+        if parent.as_deref() == Some(name) {
+            *parent = to.map(str::to_owned);
+        }
+    }
+}
+
+/// The window says of each setting what Luna starts with, from the same
+/// `starts`.
 impl Default for Settings {
     fn default() -> Self {
+        use luna_window::starts;
         Settings {
             accounts_root: None,
-            keep_awake: true,
+            keep_awake: starts::KEEP_AWAKE,
             quiet_window_s: 120,
             power_action: "shutdown".into(),
             agent_blocked_accounts: Vec::new(),
             provider_account_health: Default::default(),
             max_helpers: crate::agents::spawn::HELPERS_DEFAULT,
-            delegate_auto_compact_tokens: 0,
+            delegate_auto_compact_tokens: starts::DELEGATE_COMPACT_TOKENS,
+            agent_settings: starts::AGENT_SETTINGS,
             settings_parents: SettingsParents::default(),
             settings_sync_on_start: false,
             codex_trusted_roots: Vec::new(),
-            trust_codex_hooks: true,
-            copy_on_select: CopyOnSelect::Off,
+            trust_codex_hooks: starts::TRUST_CODEX_HOOKS,
+            copy_on_select: CopyOnSelect::default(),
+            waiting_texts: WaitingTexts::default(),
             library: LibrarySettings::default(),
         }
     }
@@ -569,13 +602,24 @@ pub fn set_trust_codex_hooks(on: bool) -> Result<bool, String> {
     Ok(on)
 }
 
-/// Settings › Chats: copy on select.
+/// Settings → New chats: copy on select.
 pub fn copy_on_select() -> CopyOnSelect {
     get().copy_on_select
 }
 
 pub fn set_copy_on_select(value: CopyOnSelect) -> Result<CopyOnSelect, String> {
     update(|s| s.copy_on_select = value)?;
+    Ok(value)
+}
+
+/// Settings → New chats: the texts a report ends on when it waits for the person.
+pub fn waiting_texts() -> Result<WaitingTexts, String> {
+    Ok(get_checked()?.waiting_texts)
+}
+
+pub fn set_waiting_texts(value: WaitingTexts) -> Result<WaitingTexts, String> {
+    let value = value.checked()?;
+    update(|s| s.waiting_texts = value.clone())?;
     Ok(value)
 }
 
@@ -595,11 +639,23 @@ fn stamp(path: &std::path::Path) -> Stamp {
     std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
-/// The file's settings; the defaults only when there is no file. One that
-/// will not read or parse is an error: taken for the defaults, it would have
-/// the library take every copy out and the next write throw it all away.
-fn read(path: &std::path::Path) -> Result<Settings, String> {
+/// The file's settings; None only when there is no file. One that will not
+/// read or parse is an error: taken for the defaults, it would have the
+/// library take every copy out and the next write throw it all away.
+fn read(path: &std::path::Path) -> Result<Option<Settings>, String> {
     read_noticing(path, legacy_notices(), write_legacy_notice)
+}
+
+/// Whether nothing is there under its name. A link to a file that is not
+/// there is something: its drive may be back in a moment.
+fn absent(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The settings in `raw`. The mark some programs put before UTF-8 text is no
+/// part of it.
+fn parse(raw: &[u8]) -> serde_json::Result<Settings> {
+    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
 }
 
 type LegacyNotices = Mutex<std::collections::BTreeSet<String>>;
@@ -628,21 +684,89 @@ fn notice_legacy_choices(
     Ok(())
 }
 
-fn read_noticing(path: &std::path::Path, seen: &LegacyNotices, log: impl FnMut(&str) -> std::io::Result<()>) -> Result<Settings, String> {
-    let settings = match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }?;
+fn read_noticing(
+    path: &std::path::Path,
+    seen: &LegacyNotices,
+    log: impl FnMut(&str) -> std::io::Result<()>,
+) -> Result<Option<Settings>, String> {
+    let settings = match std::fs::read(path) {
+        Ok(raw) => parse(&raw).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if absent(path) { Ok(None) } else { Err(format!("{} is a link to a file that is not there", path.display())) };
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     // A read still works with a full disk. A save retries the notice before
     // replacing the settings file and losing the old choices.
     let _ = notice_legacy_choices(&settings, seen, log);
-    Ok(settings)
+    Ok(Some(settings))
 }
 
-fn cache() -> &'static Mutex<(Settings, Stamp)> {
-    static S: OnceLock<Mutex<(Settings, Stamp)>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new((Settings::default(), None)))
+/// What came of this process's looks at its file.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Seen {
+    /// None yet.
+    #[default]
+    Nothing,
+    /// It was there and did not read, and never has; or an earlier process
+    /// found it so, and it is gone (`unread::marked`).
+    Broken,
+    /// It read, or it was not there at the first look: a first run. For the
+    /// rest of the process's life.
+    Read,
+}
+
+/// The settings read last, the file's stamp then, and what is known of it.
+type Cache = (Settings, Stamp, Seen);
+
+fn cache() -> &'static Mutex<Cache> {
+    // Tests have a settings file each, and none may meet another's.
+    #[cfg(test)]
+    {
+        thread_local!(static S: &'static Mutex<Cache> = Box::leak(Box::default()));
+        S.with(|s| *s)
+    }
+    #[cfg(not(test))]
+    static S: OnceLock<Mutex<Cache>> = OnceLock::new();
+    #[cfg(not(test))]
+    S.get_or_init(Mutex::default)
+}
+
+fn cached() -> std::sync::MutexGuard<'static, Cache> {
+    cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reads this process's file into what it knows. With no file: what was read
+/// before stays in force, a first look finds a first run, and one seen broken,
+/// by this process or one before it, is an error still, as what it said was
+/// never known.
+fn look(c: &mut Cache, path: &std::path::Path) -> Result<Settings, String> {
+    let now = stamp(path);
+    match read(path) {
+        Ok(Some(s)) => {
+            unread::unmark();
+            *c = (s, now, Seen::Read);
+        }
+        Ok(None) if c.2 == Seen::Broken || c.2 == Seen::Nothing && unread::marked() => {
+            c.2 = Seen::Broken;
+            return Err(unread::gone(path));
+        }
+        Ok(None) => c.2 = Seen::Read,
+        Err(e) => {
+            unread::mark();
+            if c.2 == Seen::Nothing {
+                c.2 = Seen::Broken;
+            }
+            return Err(e);
+        }
+    }
+    Ok(c.0.clone())
+}
+
+/// As in a process that has read nothing yet.
+#[cfg(test)]
+pub(crate) fn forget_for_test() {
+    *cached() = Cache::default();
 }
 
 pub(crate) fn delegate_auto_compact_tokens(tokens: u32) -> Option<u32> {
@@ -656,13 +780,11 @@ pub(crate) fn delegate_auto_compact_tokens(tokens: u32) -> Option<u32> {
 pub fn get() -> Settings {
     let path = file();
     let now = stamp(&path);
-    let Ok(mut c) = cache().lock() else { return read(&path).unwrap_or_default() };
+    let mut c = cached();
     if c.1 != now || now.is_none() {
-        // A file that will not read keeps what was read last, its stamp
-        // unchanged so the next call reads again.
-        if let Ok(s) = read(&path) {
-            *c = (s, now);
-        }
+        // A file that will not read, or is gone, keeps what was read last,
+        // its stamp unchanged so the next call reads again.
+        let _ = look(&mut c, &path);
     }
     c.0.clone()
 }
@@ -670,24 +792,50 @@ pub fn get() -> Settings {
 /// `get` for what must not act on a guess: an error while the file does not
 /// read, rather than what was read last or — in a process that has read
 /// nothing yet — the defaults. A library pass on those would take out every
-/// copy the real settings want.
+/// copy the real settings want. One gone since it was read is none: what it
+/// said last stands (`look`).
 pub fn get_checked() -> Result<Settings, String> {
-    let path = file();
-    let now = stamp(&path);
-    let s = read(&path)?;
-    if let Ok(mut c) = cache().lock() {
-        *c = (s.clone(), now);
-    }
-    Ok(s)
+    look(&mut cached(), &file())
 }
 
-/// Snapshot reads cannot follow a link or silently substitute defaults
-/// for an unreadable host or guest file. Do not copy parser errors into
-/// the control protocol, since they can quote the offending input.
-pub(crate) fn snapshot(path: &std::path::Path) -> std::io::Result<Settings> {
-    match crate::secret::read_private(path, 2 << 20)? {
-        None => Ok(Settings::default()),
-        Some(raw) => serde_json::from_slice(&raw).map_err(|_| std::io::Error::other("invalid settings")),
+/// The settings for a look at what they say: as the file has them, or as they
+/// were read last, with why the file does not read now. An error where none
+/// were read before: the defaults are nobody's choice, and shown as one they
+/// would say that nobody gets anything.
+pub fn get_to_show() -> Result<(Settings, Option<String>), String> {
+    let mut c = cached();
+    match look(&mut c, &file()) {
+        Ok(s) => Ok((s, None)),
+        Err(e) if c.2 == Seen::Read => Ok((c.0.clone(), Some(e))),
+        Err(e) => Err(e),
+    }
+}
+
+/// This process's settings, for its environments. The read cannot follow a
+/// link or silently substitute defaults for an unreadable file: with none
+/// there, they are what was read last or a first run's (`look`). Do not copy
+/// parser errors into the control protocol, since they can quote the
+/// offending input.
+pub(crate) fn snapshot() -> std::io::Result<Settings> {
+    let path = file();
+    match crate::secret::read_private(&path, 2 << 20)? {
+        None => look(&mut cached(), &path).map_err(|_| std::io::Error::other("unread settings")),
+        Some(raw) => parse(&raw).map_err(|_| std::io::Error::other("invalid settings")),
+    }
+}
+
+/// Why This PC's settings were not written here, and at which step.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct NotApplied {
+    pub step: &'static str,
+    pub error: std::io::Error,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl NotApplied {
+    pub fn at<E: Into<std::io::Error>>(step: &'static str) -> impl FnOnce(E) -> Self {
+        move |error| Self { step, error: error.into() }
     }
 }
 
@@ -696,7 +844,7 @@ pub(crate) fn apply_guest_snapshot(
     path: &std::path::Path,
     change: impl FnOnce(&mut Settings),
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> Result<(), NotApplied> {
     apply_guest_snapshot_noticing(path, change, write, legacy_notices(), write_legacy_notice)
 }
 
@@ -707,36 +855,42 @@ fn apply_guest_snapshot_noticing(
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
     notices: &LegacyNotices,
     log: impl FnMut(&str) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> Result<(), NotApplied> {
     use std::io::{Error, ErrorKind};
-    let lock = crate::secret::open_private(&path.with_extension("json.lock"))?;
-    lock.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
-        std::fs::TryLockError::Error(e) => e,
-    })?;
-    let mut local = match crate::secret::read_private(path, 2 << 20)? {
-        Some(raw) => serde_json::from_slice(&raw).map_err(|_| Error::other("invalid settings"))?,
+    let lock = crate::secret::open_private(&path.with_extension("json.lock")).map_err(NotApplied::at("opening the settings lock"))?;
+    lock.try_lock()
+        .map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(e) => e,
+        })
+        .map_err(NotApplied::at("locking the settings"))?;
+    let mut local = match crate::secret::read_private(path, 2 << 20).map_err(NotApplied::at("reading the settings"))? {
+        Some(raw) => parse(&raw).map_err(|_| Error::from(ErrorKind::InvalidData)).map_err(NotApplied::at("parsing the settings"))?,
+        // Gone since it was read: from what it said.
+        None if path == file() && cached().1.is_some() => cached().0.clone(),
         // The first settings write initializes the target-local list. An
         // existing settings document, including an empty list, owns its value.
         None => Settings { codex_trusted_roots: vec![crate::environments::PROJECTS.into()], ..Settings::default() },
     };
     // The guest refresh also serializes settings without the old field.
     // Refuse to replace that file if its choices cannot be logged first.
-    notice_legacy_choices(&local, notices, log)?;
+    notice_legacy_choices(&local, notices, log).map_err(NotApplied::at("logging the replaced folder choices"))?;
     change(&mut local);
-    let bytes = serde_json::to_vec_pretty(&local)?;
-    let invalid = || Error::other("settings verification failed");
+    let bytes = serde_json::to_vec_pretty(&local).map_err(NotApplied::at("encoding the settings"))?;
     if bytes.len() > 2 << 20 {
-        return Err(invalid());
+        return Err(NotApplied::at("encoding the settings")(Error::from(ErrorKind::FileTooLarge)));
     }
-    write(path, &bytes)?;
-    let saved = crate::secret::read_private(path, 2 << 20)?.ok_or_else(invalid)?;
+    write(path, &bytes).map_err(NotApplied::at("writing the settings"))?;
+    const VERIFY: &str = "verifying the settings";
+    let differs = || NotApplied::at(VERIFY)(Error::from(ErrorKind::InvalidData));
+    let saved = crate::secret::read_private(path, 2 << 20).map_err(NotApplied::at(VERIFY))?.ok_or_else(differs)?;
     if saved != bytes {
-        return Err(invalid());
+        return Err(differs());
     }
-    let verified: Settings = serde_json::from_slice(&saved).map_err(|_| invalid())?;
+    let verified: Settings = serde_json::from_slice(&saved).map_err(|_| differs())?;
     if path == file() {
-        *cache().lock().unwrap_or_else(|e| e.into_inner()) = (verified, stamp(path));
+        unread::unmark();
+        *cached() = (verified, stamp(path), Seen::Read);
     }
     Ok(())
 }
@@ -744,6 +898,7 @@ fn apply_guest_snapshot_noticing(
 /// Changes one or more fields and writes the file. Under a lock file, and
 /// from what is on disk at that moment rather than from memory: two
 /// processes each writing back their own stale copy would undo each other.
+/// Only a file gone since it was read is written anew from memory.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Result<(), String> {
     update_checked(|settings| {
         f(settings);
@@ -763,12 +918,11 @@ pub(crate) fn update_checked(f: impl FnOnce(&mut Settings) -> Result<(), String>
         lock
     };
 
-    let mut s = read(&path)?;
+    let mut s = look(&mut cached(), &path)?;
     f(&mut s)?;
     save(&path, &mut s, legacy_notices(), write_legacy_notice)?;
-    if let Ok(mut c) = cache().lock() {
-        *c = (s, stamp(&path));
-    }
+    unread::unmark();
+    *cached() = (s, stamp(&path), Seen::Read);
     Ok(())
 }
 
@@ -851,14 +1005,28 @@ pub(crate) fn set_accounts_root_with(
 mod tests {
     use super::*;
 
+    /// On either side of the link: in an environment as on This PC.
+    #[test]
+    fn the_account_the_others_copy_follows_a_rename_and_goes_with_a_deletion() {
+        use crate::provider::Provider;
+        let mut parents = SettingsParents { claude: Some("work".into()), codex: Some("work".into()) };
+        parents.follow(Provider::Claude, "home", None);
+        parents.follow(Provider::Claude, "work", Some("office"));
+        assert_eq!((parents.claude.as_deref(), parents.codex.as_deref()), (Some("office"), Some("work")));
+        parents.follow(Provider::Codex, "work", None);
+        parents.follow(Provider::Claude, "work", None);
+        assert_eq!((parents.claude.as_deref(), parents.codex.as_deref()), (Some("office"), None));
+    }
+
     #[test]
     fn an_update_starts_from_the_file_not_from_memory() {
         let dir = std::env::temp_dir().join(format!("luna-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"quietWindowS": 300}"#).unwrap();
-        assert_eq!(read(&path).unwrap().quiet_window_s, 300);
-        assert!(read(&path).unwrap().keep_awake, "missing fields take their defaults");
+        let read = |path| read(path).unwrap().unwrap();
+        assert_eq!(read(&path).quiet_window_s, 300);
+        assert!(read(&path).keep_awake, "missing fields take their defaults");
 
         // Another process rewrites the file: the stamp moves, so a cached
         // copy is not trusted past it.
@@ -866,7 +1034,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&path, r#"{"quietWindowS": 60, "keepAwake": false}"#).unwrap();
         assert_ne!(stamp(&path), before);
-        assert_eq!(read(&path).unwrap().quiet_window_s, 60);
+        assert_eq!(read(&path).quiet_window_s, 60);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -885,7 +1053,7 @@ mod tests {
             }}"#,
         )
         .unwrap();
-        let old = read(&path).expect("an old file reads");
+        let old = read(&path).expect("an old file reads").unwrap();
         assert_eq!(old.quiet_window_s, 300, "the rest of it as written");
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("browsers").is_none(), "nothing keeps them, so a write leaves them out");
@@ -967,6 +1135,7 @@ mod tests {
     #[test]
     fn copy_on_select_is_off_unless_named_and_read_by_its_word() {
         assert_eq!(Settings::default().copy_on_select, CopyOnSelect::Off);
+        assert_eq!(serde_json::to_value(CopyOnSelect::default()).unwrap(), luna_window::starts::COPY_ON_SELECT, "as the window says");
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().copy_on_select, CopyOnSelect::Off);
         for (word, value) in [("off", CopyOnSelect::Off), ("on", CopyOnSelect::On), ("account", CopyOnSelect::Account)] {
             let read: Settings = serde_json::from_value(serde_json::json!({ "copyOnSelect": word })).unwrap();
@@ -1090,11 +1259,11 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"library":{"instructions":{"work":["codex/home","!claude"],"backup":["codex/home","!codex"]}}}"#)
             .unwrap();
-        let mut settings = read(&path).unwrap();
+        let mut settings = read(&path).unwrap().unwrap();
         let choice = r#"{"name": "work", "scope": "codex/home", "chosen": true}"#;
         crate::library::choose_instructions(&mut settings.library, &serde_json::from_str(choice).unwrap()).unwrap();
         save(&path, &mut settings, &LegacyNotices::default(), |_| Ok(())).unwrap();
-        let saved = read(&path).unwrap();
+        let saved = read(&path).unwrap().unwrap();
         assert_eq!(saved.library.instructions["work"], ["codex/home"]);
         assert_eq!(saved.library.instructions["backup"], ["codex/home", "!codex"]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1193,7 +1362,7 @@ mod tests {
         .unwrap();
         let seen = LegacyNotices::default();
         let failed = |_: &str| Err(std::io::ErrorKind::PermissionDenied.into());
-        let mut s = read_noticing(&path, &seen, failed).unwrap();
+        let mut s = read_noticing(&path, &seen, failed).unwrap().unwrap();
         let before = std::fs::read(&path).unwrap();
         assert!(save(&path, &mut s, &seen, failed).unwrap_err().contains("Could not log"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -1204,6 +1373,7 @@ mod tests {
                 logged.push(note.to_string());
                 Ok(())
             })
+            .unwrap()
             .unwrap();
             assert_eq!(s.library.instructions["main"], ["all"]);
             assert_eq!(s.library.folders[0].skills["review"], ["all"]);

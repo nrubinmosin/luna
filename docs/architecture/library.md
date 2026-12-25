@@ -34,6 +34,7 @@ are private window files scoped to the target, separate from the source files.
 | `library/audience.rs` | which roles each entry reaches and how it is delivered; recognition of old chats-only copies at paths wanted by every-session entries |
 | `library/role.rs` | what a session is told of its role: its role's system texts, the layers composed, Codex's `developer_instructions`, the notes served |
 | `library/skills.rs` | the library's own files, read and checked fit to copy |
+| `library/skill_runs.rs` | what a skill's folder runs or allows without asking, and what one version adds to another |
 | `library/files.rs` | copies on disk, backups |
 | `library/folders.rs` | what waits for a named folder's sessions; `session_args` |
 | `library/folder_scope.rs` | the listed folders as a pass or a start compares them (`ScopeIndex`), bounded repository discovery and widening eligibility |
@@ -41,8 +42,10 @@ are private window files scoped to the target, separate from the source files.
 | `library/pass.rs` | one pass over every copy |
 | `library/overview.rs` | what the window is shown |
 | `library/commands.rs` | the window's commands |
+| `library/hooks/` | the hooks a person approved, in the accounts' own settings ([below](#hooks)) |
+| `account_settings/editor/hooks/own.rs` | the entries of those hooks in an account's files: found, written, taken out, left out of copies |
 | `library/system.rs` | the system texts (the roles' defaults and the note): each resolved, Luna's own or the override in `system/`; the override read, written, compared and sent to the backups; 0.21's overrides of `note-lead` and `note-helper` made `note`'s as a core starts (`merge_old_notes`) |
-| `src-tauri/crates/window/src/library/` | the Library panel, reach and role controls, folder overrides, system texts and editor |
+| `src-tauri/crates/window/src/library/` | the Library panel ([below](#the-window)) |
 
 ## Reaches
 
@@ -54,7 +57,7 @@ Each skill and instructions file has a **reach** in `settings.json`: `all`,
 For example, `["all", "!claude/home"]` applies to future accounts too, and
 `["all", "!claude", "claude/work"]` includes a specific Claude Code account
 alongside all Codex accounts. Named includes and exclusions follow
-renames only when the user chooses **Move rules** in Accounts. Deleting
+renames only when the user chooses **Give them to the new name** in Accounts. Deleting
 a native account drops its named reaches. Deleting a guest account leaves
 them alone. When an account falls outside an entry's reach, Luna removes
 the copy it manages for that account.
@@ -123,8 +126,8 @@ with their saved reach and their place (`runsOn` in the overview).
 - **A file missing from the library** that ran in one place still takes its
   selectors there in `at`, which reads settings only (an environment is sent
   its result). The overview lists it in `missing_instructions`; the window
-  counts it as its scope's choice, says in Session preview that it is missing,
-  and lets the file for both places be selected again.
+  counts it as its scope's choice, says in **Check a session** that it is
+  missing, and lets the file for both places take the accounts back.
 - **A change** saves the setting and runs a pass at once under the usual
   confirmation of the last copies. While that waits, `left_behind` goes
   through the skills Luna's ledger notes in the account, and a session has
@@ -132,7 +135,10 @@ with their saved reach and their place (`runsOn` in the overview).
   that name, as after a rename or a deletion. A library that will not read
   hides nothing for the second reason, nor does one where a write has set a
   skill aside (`exchange::set_aside`) and is not finished. An unreadable ledger hides every skill
-  that does not run here. An account's instructions file cannot be hidden from
+  that does not run here. `hidden_here` hides the rest the ledger notes there
+  (`laid_here`) that the session's reach, role or folder does not give it,
+  whatever holds the pass up: the confirmation, a removal that failed, a
+  library that is not there. Settings that were never read hide nothing. An account's instructions file cannot be hidden from
   its CLI, so it is read until the pass removes it. One edited by hand is left
   there (`pass.rs`).
 - **New, renamed, deleted.** A rename carries the place, a deletion clears it
@@ -148,11 +154,22 @@ with their saved reach and their place (`runsOn` in the overview).
   the exchange ([below](#environment-working-copies)).
 - **The window** takes places from This PC's overview. An environment's
   overview lacks what it is not sent, so `Overview::placed_by` adds those
-  entries from This PC's and puts This PC's place on the rest. **Session
-  preview** keeps the environment it looks at apart from **Where**, reads its
+  entries from This PC's and puts This PC's place on the rest. **Check
+  a session** keeps the environment it asks about, reads its
   folder overview again when picked and after each delivery
   (`environment://delivery`, which the monitor sends for every settings
   revision an environment applied), and stays on it when the link goes.
+- **Copies on their way.** A pass comes to an environment on a timer, at a save
+  point (`exchange::save_point`) and right after an account is made there. Until
+  it does, a look finds the new account's copies missing. `exchange/guest.rs`
+  keeps what the last pass could not write (`Left`), so
+  `library_folder_overview` can say which missing copy the next one brings
+  (`Place::due`) and which one failed, and why. A pass that fails as a whole
+  (no lock, settings that do not read, a ledger that is not saved) counts as
+  every missing copy's failure, until one comes through. When a pass ends with
+  something else to show, the environment's core sends `library://laid-out`, and
+  the window reads that overview again. The event carries nothing, and an
+  environment with an older core neither sends it nor says what is due.
 
 ## Audiences
 
@@ -318,22 +335,23 @@ worktree (a submodule, a clone) maps with the worktree around it
 that sets a skill decides, and an exclusion wins when two aliases of one
 directory both set it. Windows compares directory identity.
 
-A skill that does not run where a folder is has no reach controls there, only
-its place and a link to it.
+A folder's own choice for a skill that does not run where the folder is can
+only be given up, with the reason beside it.
 
-**Where** groups targets in the host window. Each connected guest is asked
+Each connected guest is asked
 for `library_folder_overview` through its UI attachment, and the window keeps
 that answer with that attachment. It reads again when the panel opens and
 before it seeds a folder's first explicit skill rule from inherited reach.
-A disconnected target loses its active selection. A core without the command
-shows a Refresh hint in its group. A transient read failure offers a retry
-with the reason while still attached.
+A target that is stopped, connecting, on an older core without the command or
+that did not answer is named with that reason wherever its folders matter
+(`view/places.rs` `standing`). Only what a click can bring back has a link: a
+start, or another read.
 Guest folder mutations use `library_set_folder`, `library_set_folder_skill`,
 and `library_widen_folder` on that same attachment. They change only the
 guest's own `library.folders`, which shared settings delivery preserves.
 Guest placements must resolve inside `~/projects` both when saved and when
-matched for a session. Placement marks a rule whose path now escapes as ignored.
-**Everywhere**, file editing, and shared reaches and audiences use This PC.
+matched for a session. The window says of a rule whose path now escapes that it
+is not used. File editing, accounts, audiences and places use This PC.
 A guest account's rename moves its own folder selectors in its account
 transaction. A This PC account rename leaves guest account rules alone and
 names environments whose selectors may need review. After a successful
@@ -342,7 +360,7 @@ guest for local skill names and names guests that did not confirm.
 Folder rules affect skills alone. Guest refresh and native saves log removed
 legacy instruction choices before they can replace the settings document.
 
-Placement gets repository hints from the core that owns the overview.
+The window's list of project folders gets repository hints from the core that owns the overview.
 `folder_scope` checks up to 256 direct entries and looks for a plain `.git`
 file or directory. It skips links and junctions and returns up to two
 sorted names and the count of other repositories it found. The window
@@ -470,12 +488,16 @@ listing in place, and a subsequent layout failure is returned as `layoutError`.
   Both use one `-c` held to `CODEX_HIDE_MAX` (3,072 UTF-16 units of a Windows
   command line, counted as `command_line_units` counts, beside the role layers'
   `CODEX_ROLE_MAX` of 24,576, so the executable and the other arguments keep
-  some 5,000 of the 32,767): as many selectors go in as fit, in path order, and
-  the rest stay visible in chats. The launch records them as
-  `library.hidden-trimmed` (`SessionSkills::unhidden`). The pane shows the
+  some 5,000 of the 32,767): as many selectors go in as fit, and the rest stay
+  visible in chats. Those a role or a folder's rule keeps out go first, then
+  the copies that only wait to be taken out, each in path order. The launch records what did not fit as
+  `library.hidden-trimmed` (`SessionSkills::unhidden`). A chat's change to who
+  gets a skill (`luna_setting_set`) is refused where it would leave a skill that
+  a rule keeps out without room (`no_room_to_hide`: every Codex account and
+  role, outside the listed folders and in each); the window makes it. The pane shows the
   count from the PTY's attach response, including when reopening a running chat.
-  Placement shows the closest folder that sets each skill's reach. Setting
-  a folder's own reach starts with the accounts that currently inherit it.
+  The skill's page names the closest folder that decides for each other one.
+  A folder's own reach starts with the accounts that currently inherit it.
 - Settings from before reaches (`folders_only`, a folder's ticked `skills` and
   `off`) read as reaches: a tick is `all`, or the skill's reach for one that was
   folders only (and then none as a whole); off is none.
@@ -645,6 +667,150 @@ tokenless pass for missing or outdated copies or pending removals when no
 confirmation or source problem is present. The window takes the overview
 each command returns.
 
+## Hooks
+
+A hook of the Library runs a command without asking, so nothing the Library's
+folder holds is laid out as skills are. What runs is a version that the person
+approved ([ADR-0049](../adr/0049-shared-hooks-run-only-what-the-person-approved.md)).
+A core in an environment refuses the commands (`corecmd.rs`
+`shared_account_command`) and gets its hooks from This PC
+([below](#hooks-in-environments)).
+
+| Where | What |
+| --- | --- |
+| `<library>/hooks/<name>/` | `hook.json` and the script, for reading and for a repository. Compared, never run |
+| `<data>/library-hooks/<digest>/` | an approved version: the script that runs, and a `hook.json` with Luna's flags |
+| `<data>/library-hooks/environments/<id>.json` | what that environment told last, and of which list |
+| `<data>/library-hooks/index.json` | per hook the approved digest, the interpreter's path, the ticks, those in environments by the environment's id, and the account's own hook it was shared from (`replaces`); per account what Luna wrote (`Laid`); per version when it was last in an account; the accounts folders that Luna wrote under |
+
+- **Locks:** an account's hold (`account_use::hold`), then
+  `account_settings::editing`, then the Library's. The second alone guards the
+  index. A session's start therefore runs its hooks pass after `lay_out_for`
+  has let the Library's lock go, and waits 2 s at most.
+- **One write** (`settle.rs` `write`): the index notes the entry as `next`,
+  then the file, then the index has it as `now`. After a crash whichever of the
+  two is in the file is Luna's.
+- **An entry is Luna's** if it is found once with just the values written, in a
+  group of its own, in whichever of the account's files. Anything else is
+  `Standing::Changed`, and only `library_hook_settle` goes on from there. So is
+  anything that names a path under `library-hooks` when an entry is to be added
+  (`settle.rs` `strays`), unless it is another hook's.
+- **What a yes comes to** (`commands.rs` `offer`, `settle.rs` `covers`) is
+  worked out by the code that writes, on an index that has the version as if it
+  were approved (`Desk::offered`). `library_hook_view` answers it for each
+  account, `library_hook_reach` the same for a deletion. The yes and the
+  deletion send it back, and are refused where it no longer agrees (`same`).
+  Whether a session runs on the account is told, not compared.
+- **Share's old hook** is known by `replaces`: event, matcher, timeout,
+  interpreter and the script's path as they were when shared. `settle.rs`
+  `gives_way` finds it in an account. The form may say something else by then.
+- **An account that is not there** and has a tick or a record is
+  `Standing::Away` in the listing. `Choice::Keep` on it drops both.
+- **A version is one hook's alone** (`store.rs` `free`): two would have the same
+  entry in an account. `library_hook_rename` moves the Library folder, the
+  approval and the records to the new name, and writes into no account.
+- **Out only on proof** (`Bad::Wrong`, `Machine::too_old`). What cannot be read
+  (`Bad::Unread`) or found (`Machine::missing`) now changes nothing, nor does a
+  file beside an intact script that cannot be removed. Each
+  removal is logged with its reason.
+- **An update that moves the account's other hooks** in Codex is
+  `Standing::Moves` until `Choice::Update` names those effects. The version
+  before runs on, granted by its own record (`start.rs` `runs`). `Now` says of
+  every entry that is to change or go whether it is in the file and whether it
+  runs, so the page never calls one gone that is there.
+- **Copies between accounts** (`own.rs` `without`, `with_kept`) go by the path
+  under `library-hooks` alone, so they need no index and know kept entries too.
+  The target's go back in with all their fields (`text.rs` `carry`), or the copy
+  is refused.
+- **Who writes when:** a command settles every account of the hook at once. A
+  start settles its own account, `library_sync` all of them. Those two add and
+  change entries only on an account with no other CLI on it, and take out
+  always.
+- **At a start** (`start.rs` `hooks_before_start`) the files are read again
+  after the pass. For Codex each hook that is ticked, approved, unchanged and
+  loaded gets its key and hash in the process's one `hooks.state` table, before
+  the project's (`project_hooks.rs` `launch_state`), at most 8192 bytes. Claude
+  Code needs no grant. Ticked hooks that do not run are
+  `skippedLibraryHooks` in the session's settings and a spawn's result, for
+  both CLIs, each with a fixed `reason`. Paths are only in the log and in the
+  page's listing. "What Luna applied" has them as `library.hooks`.
+- **Sweep:** each pass takes out versions by the rule in the ADR
+  (`store.rs` `sweep`). Once one's time is up, the hook files of all accounts
+  are read for it (`start.rs` `digests_in`).
+
+### Hooks in environments
+
+An environment has versions, an index and entries of its own and settles them
+with the same code (`Desk::settle`). This PC only tells it which hooks are ticked
+there and sends the scripts.
+
+- **The messages** (`wire.rs`): `Offer::List` has at most 64 hooks, each with its
+  id (`Item::id`, the same under every name and version), name, digest and
+  accounts; `Offer::Script` has one version. The answer to
+  either is a `Report`: the accounts there, the digests still missing and a
+  `Code` for each hook, by its id, and account. They go as control v6's
+  `Action::Hooks`, at most 512 KiB each, and the list alone also in the start's
+  envelope, where it has a share of its own (`HOOKS_SHARE`) that the longest
+  list fits into. Both only to a core with the capability `library_hooks_core`
+  (`seed.rs` `takes_hooks`).
+- **Time**: This PC cuts the connection 12 s after a message (`HOOKS_ANSWER`).
+  All that the environment waits for in one message, taken together, ends after
+  6 s (`guest.rs` `WAITS`): another message, the lock on the accounts' settings,
+  each account's hold. At a start it ends 10 s after the envelope was read, and
+  the start's receipt is due after 16 s (`seed.rs`). What is left by then comes
+  with the next message.
+- **This PC** (`places.rs`): `HookLink` lives as long as a control connection.
+  Its `turn` runs in the observer's poll. It sends the list when it is another
+  or 20 s old, then the missing scripts for 5 s at most, the rest on the next
+  poll. A change of the index wakes the observers (`monitor.rs`
+  `hooks_changed`).
+- **What the page may say** (`places.rs` `Had::stands`): "Runs" takes a code from
+  the newest answer, of a connection that still stands, for the digest and tick
+  that stand now. All else is `Sending`, `Unsent` (the script did not get there)
+  or `Asleep` (not connected, or the newest message was not answered), each with
+  the last code and whether it was of this digest and tick (`Last`).
+  `shared/away.rs` says of it only what still holds: a code that takes a person
+  to settle is kept as it is, and no removal is promised for it.
+  `library://hooks` tells the window of a new answer.
+- **What may be there** (`Had::open`): the accounts of a list that is another than
+  the last answered, and of each script, are noted on disk before it is sent and
+  until an answer comes. With them, and with what the last list ticked but had not
+  written yet, a hook stays on the page and in a deletion's list. A deleted hook
+  whose name another has now is told of on that one's page.
+- **In the environment** (`guest.rs`): one value, `Guest`, takes every message and
+  the start's list, and the tests drive the same one. Its index has the hooks by
+  id. `followed` puts each entry under the hook whose version it is, else the
+  one it was written for, for all at once; what is of neither comes out.
+  `found_again` first notes each entry that is Luna's to the letter and has no
+  record, as after a rename without Luna. `listed`
+  makes the rest say what the list does. A version that is not there yet leaves
+  the one before to the accounts that had it. `Desk::down_to_one` takes out each
+  copy of an entry but one. A box that was just clicked is written at once, and
+  stays noted as clicked until its account was gone through; anything else
+  waits until no CLI is on the account, as on This PC. An account that a sync
+  must leave alone (`blocks_guest_account`, as `Desk::blocked`) is left alone
+  here too: what it is owed is told as `Code::Failed`, never as something that
+  is about to happen, and is done once the block has ended. A script is kept
+  only if the list waits for its digest and the bytes have it.
+- **The interpreter** is the first found there, and its path stays while it is
+  there.
+- **Not settled from the page**: `Code::Changed`, `Code::Twin` (the account's own
+  hook with the same script) and `Code::Moves` name the file they are about. An
+  entry removed by hand is written again while ticked.
+- **Renamed or deleted**: an account renamed inside takes its record along, has
+  no tick under the new name and so loses the entry; the tick for the old name
+  reads `Code::NoAccount`. Removing an environment drops its ticks and its answer
+  (`hooks_environment_gone`).
+
+What the two CLIs get:
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| Entry | `command` and `args`, no shell | one line, for PowerShell with `&` and `; exit $LASTEXITCODE` |
+| Taken up by a running session | at its next turn | when it starts again |
+| Taking out | the group goes | the group stays, empty, where others follow |
+| Trust | none needed | per process, by Luna |
+
 ## Invariants
 
 - A pass goes only by settings as the file has them now
@@ -676,17 +842,22 @@ each command returns.
   path or its identity disagrees with that binding. Launches read role and
   note overrides through the confirmed root handle and use the bundled
   texts while waiting. The account's installed skills still get session
-  hiding rules. **Confirm replacement** accepts the new
+  hiding rules. **Replace them…** accepts the new
   path and identity with a token tied to the old binding. Choosing the source
   explicitly binds its opened directory even if an inventory fails. A
   separate confirmation for removing all copies of a kind still applies.
   A ledger without an identity accepts the root on its first layout.
 - When a kind has tracked copies in scope and no readable entry is
-  planned for layout, layout pauses until the user chooses **Confirm removal**.
+  planned for layout, layout pauses until the user chooses **Take them out…**.
   Planned copies at new destinations count, including after a rename.
   An entry that failed to read or a skill with no SKILL.md does not count. The
-  confirmation names the observed source path, its directory identity
-  and the set of old destinations. Each confirmed pass still checks the
+  confirmation's token is over the observed source path, its directory identity,
+  the set of old destinations and the message shown. The message is all the
+  window has: its first line stands alone, for the page, the log and a
+  tool's answer, and a line follows for each skill and for the instructions,
+  with the accounts whose copies would go (`overview.rs` `copies_said`, up to
+  20 skills and 6 accounts by name). A copy whose own file in the library does
+  not read stays, and is not named. Each confirmed pass still checks the
   source and the ledger again. An ordinary pass can remove entries
   already moved one by one while other entries remain.
 - On first run, a missing default root with no ledger skips layout without
@@ -785,7 +956,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 - `system/` is read only for what Luna serves (`library/system.rs`): no pass
   lays anything of it out, and a skill under `skills/` of a system text's
   name is no override of it.
-- The window's System texts section reaches only `system/<name>` for a name
+- The page of one of Luna's texts reaches only `system/<name>` for a name
   `luna_text` knows, and Luna's backups: the editor through `library_read` and
   `library_write_checked` with `{"system": name}` (Luna's own text where there is no
   override; a save over the text's cap refused, a draft that will not do saved
@@ -819,7 +990,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | --- | --- |
 | A file held open mid-save | that unit is `failed` for the pass; copies stay |
 | Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and Library shows the source path and problem |
-| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read and no copy kept at its own save stands for it | layout pauses. Library reports the problem or offers **Confirm removal** when all copies of a kind would go |
+| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read and no copy kept at its own save stands for it | layout pauses. Library reports the problem or offers **Take them out…** when all copies of a kind would go |
 | A copy of Luna's edited in place (by hand or a model) | backed up, then the library's written over it at the next acting pass, logged; the edit is in `library-backups/` for 30 days |
 | Account instructions edited in place, then no longer wanted there | kept as the person's, ownership note dropped, logged once |
 | A skill copy edited in place, then no longer wanted there | backed up, then taken out, logged |
@@ -828,11 +999,98 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | A copy saved again while the pass is at it | left for the next pass, logged; nothing of it lost |
 | `library-backups` is a link or junction | no backup written, so no changed copy written over or taken out; the sweep takes nothing |
 | Files added inside a skill's folder of Luna's | not part of the copy: never compared, backed up or removed |
-| Settings unreadable | no pass (`get_checked`) |
+| Settings unreadable | no pass, whatever is confirmed (`get_checked`), and no change. A look goes by what this core read last, with `settingsUnread` set, the reason in `sourceProblem` and no removal to confirm. A core that has read none answers an error: the defaults would say that nobody gets anything (`get_to_show`) |
 | The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | changes and layout passes are refused with `Nothing laid out: no lock on ...`. A session or a helper's turn starts without its pass and Luna logs it. The overview still reads |
 | A listed folder, or the session's own, does not answer at a start | its rules go by the path's spelling: exclusions hold, nothing is given; logged once until it answers |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |
+
+| The index of the Library's hooks cannot be read | no hook is written, changed or taken out, and the file stays as it is; accounts cannot be made, renamed or deleted, since their ticks could not follow, and the message names the file and what to do. Shared settings and Paste go on. A session starts, and says that the hooks could not be checked |
+| An approved version's files were changed | written again from the Library's folder where that still has the approved bytes; else the entries come out and the hook is listed as `broken` |
+| An approved version's files cannot be read now | the entries stay as they are, the row says why, and a Codex session that starts then gets no grant |
+
+## The window
+
+The panel (`src-tauri/crates/window/src/library/`) shows one page for each
+item. What it says and what it writes are worked out apart from what is drawn:
+
+| Path | What it does |
+| --- | --- |
+| `gets.rs` | `World`: This PC's overview, those of the environments that answered and the names of those that did not. Who gets an item, as ticks, as a sentence and for one session, always from the same functions |
+| `change.rs` | the commands behind a click on a box |
+| `hooks.rs` | the accounts' hooks read from every attached core, equal ones as one entry, the form and its questions |
+| `shared.rs`, `view/shared.rs` | the library's own hooks: their list from This PC's core, one command at a time, how each stands in words, the form, the approval |
+| `placement.rs` | which selector decides (`reach_from`, `file_from`) |
+| `view.rs`, `view/` | the list, a page, folders, **Check a session**, **New**, **Review** |
+
+- **A tick is what arrives.** `World::tick` answers on, off or dash: chosen,
+  with a reason why the account does not get it (a file of its own, another
+  file for that place, a copy that failed, an item that cannot be read). The
+  sentence, the list's line and **Check a session** use the same answer, so
+  they cannot disagree.
+- **A click changes one box.** The new choice is not written back from what the
+  screen shows. For a skill it is the saved reach with one selector turned. For
+  a main file each command is first tried on a copy of the overview
+  (`change.rs` `Trial`), and every other account that would change gets a choice
+  of its own that keeps it (`Trial::settle`): by name, or any other the core can
+  write. Two states have none: a file for both places read in only one, which a
+  missing file brings about, and a file for both beside one for each place,
+  whose dash goes. `beside` compares every account before and after, and the row
+  says it before the click (`lib-beside-note`), as **New** does. Tests click at
+  random and compare every box before and after: one that changed must have been
+  told, and no choice may have kept it.
+  **Tick all** and **Clear all** replace the whole choice.
+- **New accounts** are the CLI's own selector. Turning it names the accounts
+  there are first, so theirs stay as they were. Accounts of an environment that
+  was not read cannot be named, and the row says so (`World::new_note`).
+- **A box ticked again follows the wider choice.** Where giving up an account's
+  own choice brings the file back, `Trial::take` writes that instead of its
+  name, so the account goes along when the wider choice changes.
+- **A chosen file the library no longer has** keeps its place from another file
+  of the same scope and then gives nothing, so the next wider choice is read, as
+  in the core (`LibrarySettings::at`, `chosen`).
+- **A folder's choice is told only where it differs** from what holds without it,
+  or where an outer folder's does (`World::told_rules`).
+- **A session that does not start gets nothing.** Where Codex exits on the
+  account's `config.toml` (`Source::stopped_by`), its hooks are in no better
+  standing (`Standing::NoStart`), and **Check a session** answers no to all it
+  would have said yes to.
+- **What is not known is said.** An environment that did not answer is never
+  counted as one with no rule: it is named with the reason
+  (`World::unread_said`).
+- **Hooks** are read and changed only through `account_hooks`,
+  `account_hook_effects` and `change_account_hook` of the core the account is
+  on, each change bound to the account's identity as it was when the form or the
+  question opened, and to the file's revision. An account that went and came
+  back is read again before a form on it can be saved.
+  Entries are equal when everything a hook does is (`key_of`): what the
+  listing leaves out counts by its digest (`Hook::others`). A page follows the
+  hook it changed. A form, a question and an answer on its way hold the account
+  itself (`Owner`), never its place in the list, which changes with the
+  accounts.
+- **Shared hooks** ([Hooks](#hooks)) are `SharedHooks`. The core marks its own
+  entries in what `account_hooks` answers (`Hook.library`, `mark_entries`), and
+  the window leaves those out of the accounts' own list. An environment's mark
+  counts only where the hook's page has a line for that account
+  (`SharedHooks::told_of`): it can hide any number of the account's hooks behind
+  that line, but none of an account without one. What the page says of
+  environments is in `shared/away.rs`. Every command that changes a hook answers with the whole listing. A
+  look asked before it is dropped when it comes later (`shown`), and all
+  but what is typed goes with the core it came from (`connect`).
+- **A refusal** is kept with the place of the click (`At`) and drawn there: by
+  the account's box, by **Share…**, over a dialog's buttons, or at the head of
+  the page.
+- **The approval** (`Approval`) holds the form, digest, program and accounts
+  that `library_hook_view` answered, and sends just those. Its keyboard is the
+  one of every question whose yes gives something (`dialogs/keys.rs`,
+  [Native window](native-window.md#dialogs)): **Back** is its no. One that a
+  dialog lay over is up anew from when that is gone (`SharedHooks::cover`). The script is drawn in blocks with the line
+  numbers in a column of their own (`blocks`). **Let it run** opens after
+  the dialog has been up for half a second and the script's end has been in view.
+  All text of a script or a command goes through `kit::text::show`, which spells
+  out what would be invisible or turn the text around.
+- The world is worked out once for each change of the overviews or the hooks
+  (`Shown`), not for each frame: a key typed in the editor draws the panel too.
 
 ## Environment working copies
 
@@ -872,6 +1130,47 @@ files move and the old one dropped after, and an accepted deletion clears all
 the settings say of the item (`forget_deleted`), also where recovery finished
 the write.
 
+What a skill runs or allows without asking is found by `skill_runs.rs` from the
+folder's files alone. `Runs::of` takes one version: each `SKILL.md` at any
+depth, `.claude-plugin` at the top and, beside it, every JSON and Markdown file,
+and `agents/openai.yaml`, with names folded as a disk may fold them. `Runs::since`
+leaves what the version before had not, compared by path and digest, so an edit
+of the text around the person's own hooks brings nothing. `tools::Change::edit`
+refuses the session added hooks, plugin files and front matter that cannot be
+read (`refused_to_session`). `Queue::show` puts hooks and plugin files in
+`refused` and the rest in `runs`, `Queue::decide` checks again before the
+write, and the batch plan holds both, with any other reason beside. An edit with
+more than `NAMED` things to name is refused as well, so nothing is cut from the
+list; changed files past `FILES` are one line with their number. A file of which
+the list says less than there is (a value past `SHOWN` or with something spelled
+out, front matter that cannot be read, servers) has no lines counted instead of
+shown in the diff (`Added::says_less_than`): one the edit left alone can be part
+of what now runs. Commands are compared one by one (`commands_since`), however many the file has. `SkillInfo::runs`
+has the list for the skill's page. Each line is a `SkillRun`: Luna's words and
+the quoted path in `says`, the skill's own words in `value`, which the window
+draws in a box of its own. A value keeps its line breaks, as they and what stands
+before them (a comment, a `\`, a space after one) decide what a shell runs. The
+window numbers its lines. Where a value has something that would not show,
+`said` spells that out and doubles each `\`.
+Review's window takes no Accept until the end of that list has been in view.
+`Inbox::judge` decides that at the end of each frame's layout, so a click always
+meets the layout it falls on. A list that fits is good for as long as it does. One
+scrolled to its end by hand is read, which is kept for the id and view of the
+edit, through its pages and a refresh. One jump past the end does not count, nor
+does a frame from before the plan of Accept all, whose line over the list moves
+what is below it. The core cannot tell what was read, so the plan of Accept all has no edit with such a list at all.
+
+Front matter is parsed as YAML (`keys`, on `granit-parser`'s events) and
+compared by value: the kind of line end does not count, nor does a comment but
+one after what `ACTS` hold, and a blank line in a block of text does. Both places where a CLI may end it are read (`fronts`).
+What is no YAML is read again with its values in quotes. `Unread` is whatever
+two readers could take differently; the list is at `node`, `mapping`, `quoted`
+and `keys`. What such a front says is named beside it where it can be parsed at
+all.
+An `Unread` front, hooks, a plugin, or a tool or command that can start a file
+sets `starts`, and then a changed file of the skill is named too. A new version
+of a CLI may bring something to add here.
+
 Both sides keep `library-conflicts` in Luna data outside the source.
 `guest.json` journals bases and pending operations. Each operation has a
 random ID and binds the source, item, base hash and submitted hash.
@@ -886,7 +1185,12 @@ enforces each session's pending limit too. When full, the host defers new
 submissions and keeps existing decisions.
 The host binds a view token to the row, requester, source, old and
 new names, current hashes and exclusions. The window pages the file
-inventory and both versions of every changed text. Accept requires the
+inventory and, of every changed text, each change by itself (`changed_lines`
+over the window crate's `line_diff.rs`, which the page of a shared hook's
+script uses too). A comparison past its bound of steps shows what is left as
+one change, so more and never less, and what is shown makes the new text of the
+old one. A line of a file stands behind a mark, one of Luna's does not; a page
+that begins within a line says which it is. Accept requires the
 last page and per-file binary confirmation. Unopened rows omit proposal
 reasons. Refresh keeps the order of surviving rows and clears the
 selection when the selected operation or view changes.
@@ -907,12 +1211,13 @@ qualifies or stays with a reason. A row stays when single Accept would want
 more than a click: an exclusion on This PC (with the scan's reason), a change to
 what runs only on This PC, a second row for the same item by either name (case folded; "Two names
 differ only in case." where the names differ), a pending session request,
-a conflict (the `conflict` test of the row view), a binary file among the
-changed ones, or an unreadable submission. Unapproved environment layouts
+a conflict (the `conflict` test of the row view), something new that runs or
+is allowed without asking (`Runs::since`), a binary file among the changed
+ones, or an unreadable submission. Unapproved environment layouts
 always stay. A new name differing only in case from an item on This PC
 stays too. The plan reads each staged version once, by digest, and keeps
-what it needs of it (`Facts`: file names, digests, sizes, which are text),
-never the content. The qualifying rows are then checked together, again
+what it needs of it (`Facts`: file names, digests, sizes, which are text, what
+runs), never the content. The qualifying rows are then checked together, again
 after each hold until none is held: `in_order` puts them in an order that
 keeps the Library within the limits its scan goes by after every single
 write (those that take no room first), holds the ones with no room, and
@@ -984,8 +1289,28 @@ changed.") until the first folder is selected again and the write settled.
 `library://incoming` event carries it as `pending`.
 
 Resolving or superseding a submission archives its bytes before the
-host acknowledges it. Both sides retain archives by content hash.
-The host sweeps only temporary submissions and index rows once the
+host acknowledges it. Both sides retain archives by content hash, and the
+`Review batch` folders by the names Luna gives them, for 30 days after they are
+settled. `expire_archives`, run by the core with the sweep of session files (15
+minutes after it starts, then every 6 hours) under the Library lock, counts
+those days in `expiry.json` (`disk.rs` `Counts`), never by a file's age, which
+says when the edit was made and not when it was settled. An entry's count
+starts at the first look that finds it settled: no pending row, unanswered
+guest operation or proposal names it, and `install.json`, `batch.json` and
+`pending-bases.json` hold no unfinished work, during which nothing is counted
+or removed. So a decision cut short and finished months later leaves its
+versions the whole time. An archive written again begins again; an environment
+writes an edit's base anew as the edit is settled (guest.rs `update`), as that
+may have been kept for weeks before the edit and no look may have seen it wait.
+A look adds the time since the one before, a day at most (`LOOK`), so a clock
+put forward once, by however much, adds one day that never passed, which the
+31 counted days (`KEPT`) an entry goes at allow for. It is no protection from a
+clock that keeps swinging: each swing forward a look meets adds up to a day, and
+the 30 days come out shorter by the rest of them. A core seldom run keeps things
+longer. A damaged `expiry.json` starts every count over.
+An entry that cannot be read or removed is named in luna.log and tried again,
+and the others go on; each removal is logged as it is made.
+The host sweeps temporary submissions and index rows once the
 updated inbox is durable. Each replacement first archives both versions
 and records `install.json`. A rename records both names in the same intent
 and restores the source if the destination cannot be published.
@@ -1019,7 +1344,9 @@ argument for the target, source directory, submitting session or review
 decision. List and get use the calling core's held exchange reader. The
 version is the existing item digest. For an excluded item, the reader
 reports the diagnostic and can enumerate safe file sizes without reading
-content. Each textual response returns at most 60,000 file bytes.
+content. A text too long for one answer is in a file the answer names
+(`mcp/size.rs`). A system text the person changed comes with Luna's own beside it (`luna`), unless the two
+say the same but for line ends (`says_lunas`).
 
 Proposals apply the patch in memory against that item's current digest,
 then validate the whole result with the exchange's portable path, content

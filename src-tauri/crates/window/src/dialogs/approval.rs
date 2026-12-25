@@ -1,42 +1,57 @@
-//! A core's request to the person about a helper (core agents/operator.rs):
-//! one that would run unrestricted, or a permission of one that no session
-//! above it may allow. A guest's core asks like this PC's; the answer goes
-//! back on the link the request came on, and nowhere once that link is
-//! replaced.
+//! A core's request to the person (core agents/operator.rs): a helper that
+//! would run unrestricted, a permission of one that no session above it may
+//! allow, or changes a chat wants made to Luna's settings, which give somebody
+//! more. A guest's core asks about helpers like this PC's, and never about the
+//! settings, which are This PC's; the answer goes back on the link the request
+//! came on, and nowhere once that link is replaced.
 //!
 //! The request itself comes first, then who asks and where. What an agent wrote
 //! is told from what Luna says: all a yes covers stands in a box of its own,
 //! whole, with breaks and hidden characters spelled out, and a name a session
 //! can choose on one line, cut, on a ground of its own. Allow says how far a yes
 //! reaches, and waits until the dialog has been up for `ARM` and the request
-//! read to its end. Over a dialog with something begun in it, a banner tells of
+//! read to its end; the keyboard presses it by the same rules and a few more
+//! (keys.rs). Over a dialog with something begun in it, a banner tells of
 //! the request until the person takes it up (`waiting_banner`).
-use super::{Dialog, DialogLayer, Layer, cmd};
+use super::{
+    Dialog, DialogLayer, Layer, cmd,
+    keys::{Keys, Stop},
+};
 use crate::{
     host::Attachment,
-    kit::{self as ui, OnClick, Tone},
+    kit::{self as ui, OnClick, Tone, text::show},
     models::Models,
     scale::u,
+    selector::Selector,
     theme::Palette,
 };
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Div, IntoElement, ParentElement, Pixels, Render, ScrollHandle, Styled, WeakEntity, Window, canvas, div, px,
+    App, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Styled,
+    WeakEntity, Window, div,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 /// The desktop notification of a request. The core shows it itself while no
 /// window is up. No word of an agent's is in it.
-pub const HELPER_APPROVAL_TITLE: &str = "A helper needs your approval";
-pub const HELPER_APPROVAL_BODY: &str = "Open Luna to allow or deny it. Without an answer within two minutes it is denied.";
+pub fn approval_words(settings: bool) -> (&'static str, &'static str) {
+    if settings {
+        (
+            "A chat wants to change Luna's settings",
+            "Open Luna to allow or deny it. Without an answer within two minutes nothing is changed.",
+        )
+    } else {
+        ("A helper needs your approval", "Open Luna to allow or deny it. Without an answer within two minutes it is denied.")
+    }
+}
 
 /// How many requests of one target wait here at most: what its core has open.
-const PER_TARGET: usize = 16;
+pub(super) const PER_TARGET: usize = 16;
 
 /// Longer than any core gives, and more text than one sends: not a request.
 const LEFT_MAX_MS: u64 = 10 * 60 * 1000;
@@ -47,9 +62,16 @@ const TEXT_MAX: usize = 256 * 1024;
 /// before, allows nothing.
 pub(super) const ARM: Duration = Duration::from_millis(500);
 
-/// A run of spaces longer than this is counted instead of drawn: it could push
-/// what follows out of sight, or to where a line of the dialog's own begins.
-const SPACES: usize = 40;
+/// How long one is up that comes within `AFTER` of a list of changes that
+/// went while it was being read: it looks the same, and a click may be on its
+/// way to the one before.
+pub(super) const ARM_AFTER: Duration = Duration::from_secs(5);
+
+/// How long a dialog stays up for the answer to its yes. A core that waits for
+/// another answers within 8 s.
+pub(super) const ANSWERS: Duration = Duration::from_secs(10);
+pub(super) const UNANSWERED: &str = "The core has not answered. It may have taken this all the same.";
+const AFTER: Duration = Duration::from_secs(30);
 
 /// The most of a name that is drawn, in characters.
 const NAME: usize = 60;
@@ -66,6 +88,7 @@ struct Named {
 enum Kind {
     Spawn,
     Answer,
+    Settings,
 }
 
 /// How far a yes goes, as the core that asks says (agents/operator.rs).
@@ -76,6 +99,7 @@ enum Reach {
     Turn,
     PlanOver,
     Helper,
+    Settings,
 }
 
 impl Reach {
@@ -86,6 +110,7 @@ impl Reach {
             Reach::Turn => "Allow for this turn",
             Reach::PlanOver => "Allow leaving plan mode",
             Reach::Helper => "Start it unrestricted",
+            Reach::Settings => "Allow all changes",
         }
     }
 
@@ -101,6 +126,7 @@ impl Reach {
                 "It would run with nothing to hold it back, or with settings Luna cannot read. Allowing covers every turn it takes \
                  under the session that asks."
             }
+            Reach::Settings => "Allowing makes all of these changes, and they stay until somebody sets them anew. Denying makes none.",
         }
     }
 }
@@ -112,6 +138,42 @@ struct Detail {
     name: String,
     value: String,
 }
+
+/// One change of the settings, in Luna's words but for the names in it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Wanted {
+    setting: String,
+    item: Option<String>,
+    gives: bool,
+    was: Said,
+    value: Said,
+    adds: Vec<Entry>,
+    drops: Vec<Entry>,
+    lets: Option<String>,
+    place: String,
+}
+
+/// One of a list: Luna's words, a name, or a name with her words before it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    #[serde(default)]
+    words: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// A setting's value: Luna's words, or a list with names in it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Said {
+    Words(String),
+    Entries(Vec<Entry>),
+}
+
+/// The most changes a chat may ask for at once (core mcp/settings/set.rs).
+const CHANGES_MAX: usize = 20;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -130,6 +192,8 @@ struct Question {
     account: Option<String>,
     #[serde(default)]
     folder: Option<String>,
+    #[serde(default)]
+    changes: Vec<Wanted>,
 }
 
 #[derive(Deserialize)]
@@ -152,13 +216,17 @@ impl Event {
             && self.question.as_ref().is_none_or(|q| {
                 (q.kind == Kind::Answer) == q.helper.is_some()
                     && (q.kind == Kind::Spawn) == (q.reach == Reach::Helper)
+                    && (q.kind == Kind::Settings) == (q.reach == Reach::Settings)
+                    && (q.kind == Kind::Settings) != q.changes.is_empty()
+                    && q.changes.len() <= CHANGES_MAX
                     && serde_json::to_vec(q).is_ok_and(|text| text.len() <= TEXT_MAX)
             })
     }
 }
 
+/// Whether a guest's core may have sent it.
 pub(crate) fn valid_wire(payload: &Value) -> bool {
-    Event::deserialize(payload).is_ok_and(|e| e.valid())
+    Event::deserialize(payload).is_ok_and(|e| e.valid() && e.question.is_none_or(|q| q.kind != Kind::Settings))
 }
 
 #[derive(Clone)]
@@ -194,43 +262,55 @@ pub(crate) struct View {
     ask: Pending,
     scroll: ScrollHandle,
     /// Where the request ends, from the top of what scrolls, as last laid out.
-    end: Rc<Cell<Option<Pixels>>>,
-    /// It has been up for `ARM`.
+    end: ui::End,
+    /// It came up where another list of changes was being read.
+    after: bool,
+    /// It has been up for `ARM`, or `ARM_AFTER`.
     armed: bool,
     /// The request's end has been in view, so that all of it could be read.
     read: bool,
     sent: bool,
+    /// The yes is on its way: nothing takes the dialog down before it is known
+    /// whether that worked.
+    allowing: bool,
     error: Option<String>,
+    pub(super) keys: Entity<Keys>,
 }
 
 impl View {
-    fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Pending, cx: &mut Context<Self>) -> Self {
+    /// `home`: the layer's own focus.
+    fn new(models: Models, layer: WeakEntity<DialogLayer>, home: FocusHandle, ask: Pending, after: bool, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ARM).await;
+            cx.background_executor().timer(if after { ARM_AFTER } else { ARM }).await;
             let _ = this.update(cx, |v, cx| {
                 v.armed = true;
                 cx.notify();
             });
         })
         .detach();
-        Self { models, layer, ask, scroll: ScrollHandle::new(), end: Rc::default(), armed: false, read: false, sent: false, error: None }
+        let scroll = ScrollHandle::new();
+        let (keys, end) = (Keys::new(home, scroll.clone(), cx), ui::End::default());
+        Self { models, layer, ask, scroll, end, after, armed: false, read: false, sent: false, allowing: false, error: None, keys }
     }
 
-    #[cfg(test)]
-    pub(super) fn scroll(&self) -> &ScrollHandle {
-        &self.scroll
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(super) fn allowing(&self) -> bool {
+        self.allowing
+    }
+
+    /// Whether Allow takes a click.
+    fn open(&self) -> bool {
+        !self.sent && self.armed && self.read
     }
 
     /// The request, while it is neither answered nor over: what waits again
     /// when another dialog takes this one's place.
     pub(super) fn unanswered(&self) -> Option<Pending> {
         (!self.sent && self.ask.current()).then(|| self.ask.clone())
-    }
-
-    /// Whether the request's end is in view, by the last frame's layout.
-    fn at_end(&self) -> bool {
-        let seen = self.scroll.bounds();
-        self.end.get().is_some_and(|end| seen.size.height > px(0.) && end + self.scroll.offset().y <= seen.bottom() + px(4.))
     }
 
     fn send(&mut self, allow: bool) -> Option<crate::host::Answer> {
@@ -254,16 +334,29 @@ impl View {
     /// The dialog stays until the core has taken the yes, and says so if it
     /// did not.
     pub(super) fn allow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.read |= self.at_end();
+        self.read |= ui::end_seen(&self.end, &self.scroll);
         if !(self.armed && self.read) {
             return;
         }
         let Some(result) = self.send(true) else { return };
+        self.allowing = true;
         let layer = self.layer.clone();
         let id = cx.entity().entity_id();
         cx.notify();
+        // Its core can hang, or go with its link and never answer.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWERS).await;
+            let _ = this.update(cx, |v, cx| {
+                if std::mem::take(&mut v.allowing) {
+                    v.error = Some(UNANSWERED.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| match result.await {
             Ok(_) => {
+                let _ = this.update(cx, |v, _| v.allowing = false);
                 let _ = cx.update(|window, cx| {
                     let _ = layer.update(cx, |l, cx| {
                         if matches!(&l.open, Some(Dialog::HelperApproval(v)) if v.entity_id() == id) {
@@ -274,7 +367,7 @@ impl View {
             }
             Err(why) => {
                 let _ = this.update(cx, |v, cx| {
-                    v.error = Some(why);
+                    (v.allowing, v.error) = (false, Some(why));
                     cx.notify();
                 });
             }
@@ -289,7 +382,9 @@ impl DialogLayer {
         while let Some(ask) = self.approvals.pop_front() {
             let Some(models) = crate::target_models(ask.scope.target(), cx).filter(|_| ask.current()) else { continue };
             let layer = cx.weak_entity();
-            return Some(Dialog::HelperApproval(cx.new(|cx| View::new(models, layer, ask, cx))));
+            let after = ask.q.kind == Kind::Settings && self.list_gone.is_some_and(|at| at.elapsed() < AFTER);
+            let home = self.focus.clone();
+            return Some(Dialog::HelperApproval(cx.new(|cx| View::new(models, layer, home, ask, after, cx))));
         }
         None
     }
@@ -301,10 +396,11 @@ impl DialogLayer {
             return None;
         }
         let mut waiting = self.approvals.iter().filter(|a| a.current());
-        let left = clock(waiting.next()?.left());
+        let next = waiting.next()?;
+        let left = clock(next.left());
         let mut says = match waiting.count() {
-            0 => format!("A helper needs your approval. Denied in {left} without an answer."),
-            more => format!("{} requests of helpers need your approval. The next is denied in {left} without an answer.", more + 1),
+            0 => format!("{}. Denied in {left} without an answer.", approval_words(next.q.kind == Kind::Settings).0),
+            more => format!("{} requests need your approval. The next is denied in {left} without an answer.", more + 1),
         };
         if !may_wait {
             says.push_str(" It comes up once you have answered this.");
@@ -322,10 +418,14 @@ impl DialogLayer {
         Some(ui::alert_content(p, Tone::Attention, line).flex_none().w(u(620.)).max_w_full())
     }
 
-    /// The request up is over: its dialog goes, unless it says a yes failed.
+    /// The request up is over: its dialog goes, unless it says a yes failed or
+    /// has yet to say how one went.
     fn approval_over(&mut self, over: impl Fn(&Pending) -> bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::HelperApproval(v)) = &self.open else { return };
-        if over(&v.read(cx).ask) && v.read(cx).error.is_none() {
+        if over(&v.read(cx).ask) && v.read(cx).error.is_none() && !v.read(cx).allowing {
+            if v.read(cx).ask.q.kind == Kind::Settings && !v.read(cx).sent {
+                self.list_gone = Some(Instant::now());
+            }
             v.update(cx, |v, _| v.sent = true);
             self.close(window, cx);
         }
@@ -340,6 +440,10 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     let handle = layer.read(cx).window;
     let Event { id, left_ms, question } = event;
+    let settings = question.as_ref().is_some_and(|q| q.kind == Kind::Settings);
+    if settings && scope.target() != &crate::identity::Target::ThisPc {
+        return;
+    }
     let taken = handle.update(cx, |_, window, cx| {
         layer.update(cx, |l, cx| {
             l.approvals.retain(Pending::current);
@@ -360,7 +464,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
             }
             let until = Instant::now() + Duration::from_millis(left);
             l.approvals.push_back(Pending { scope: scope.clone(), id: id.clone(), q, until });
-            l.next_docker_ask(window, cx);
+            l.next_question(window, cx);
             l.watch_approval(id, scope.clone(), cx);
             true
         })
@@ -368,7 +472,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
     if taken.unwrap_or(false)
         && let Some(models) = crate::target_models(scope.target(), cx)
     {
-        models.workspace.update(cx, |w, cx| w.approval_notice(cx));
+        models.workspace.update(cx, |w, cx| w.approval_notice(settings, cx));
     }
 }
 
@@ -408,42 +512,6 @@ impl DialogLayer {
 /// Time left, in minutes and seconds.
 fn clock(left: Duration) -> String {
     format!("{}:{:02}", left.as_secs() / 60, left.as_secs() % 60)
-}
-
-/// `s` on one line as it is, but for line breaks and characters that show as
-/// nothing or turn the text around, which are spelled out.
-fn show(s: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || (c.is_whitespace() && c != ' ')
-            || matches!(c,
-                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-    };
-    let mut out = String::with_capacity(s.len());
-    let mut spaces = 0;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ' ' {
-            spaces += 1;
-            if chars.peek() == Some(&' ') {
-                continue;
-            }
-            match spaces {
-                n if n > SPACES => out.push_str(&format!("[{n} spaces]")),
-                n => out.extend(std::iter::repeat_n(' ', n)),
-            }
-            spaces = 0;
-        } else if matches!(c, '\n' | '\r' | '\t') {
-            out.extend(c.escape_default());
-        } else if hidden(c) {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// `show` for a text of several lines: each break is spelled out and then
@@ -489,13 +557,65 @@ fn line(p: &Palette, label: impl IntoElement, value: impl IntoElement) -> Div {
 
 const LABEL_W: f32 = 130.;
 
+/// `s` in a box as `chip` has it, but whole, over as many lines as it takes: a
+/// yes covers the skill or the account it names.
+fn whole(p: &Palette, s: &str) -> Div {
+    ui::quoted(p, div().min_w_0().child(show(s))).flex_shrink(1.).min_w_0().max_w_full().h_auto().min_h(u(18.)).whitespace_normal()
+}
+
+/// A change in words of Luna's, its names beside them in boxes of their own.
+fn change(p: &Palette, c: &Wanted) -> Div {
+    let entry = |last: bool, e: &Entry| {
+        // A box ends where it ends; words need the comma.
+        let comma = if last || e.name.is_some() { "" } else { "," };
+        div()
+            .flex()
+            .min_w_0()
+            .max_w_full()
+            .gap(u(4.))
+            .children((!e.words.is_empty()).then(|| div().min_w_0().child(format!("{}{comma}", show(&e.words)))))
+            .children(e.name.as_ref().map(|name| whole(p, name)))
+    };
+    let entries = |all: &[Entry]| {
+        let drawn = all.iter().enumerate().map(|(i, e)| entry(i + 1 == all.len(), e));
+        div().flex().flex_wrap().min_w_0().gap_x(u(6.)).gap_y(u(4.)).children(drawn)
+    };
+    let said = |said: &Said| match said {
+        Said::Words(words) => div().child(show(words)),
+        Said::Entries(all) => entries(all),
+    };
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .min_w_0()
+        .items_center()
+        .gap(u(6.))
+        .child(div().font_weight(gpui::FontWeight::BOLD).child(show(&c.setting)))
+        .children(c.item.as_ref().map(|item| whole(p, item).selector(|| "approval-item".into())));
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(u(3.))
+        .child(if c.gives { ui::marked(p, Tone::Attention, head.child("gives more")) } else { head })
+        .child(line(p, "Now", said(&c.was)))
+        .child(line(p, "Would be", said(&c.value)))
+        .children((!c.adds.is_empty()).then(|| line(p, "Given to", entries(&c.adds))))
+        .children((!c.drops.is_empty()).then(|| line(p, "Taken from", entries(&c.drops))))
+        .child(line(p, "Holds in", show(&c.place)))
+        .children(c.lets.as_ref().map(|lets| div().min_w_0().child(show(lets))))
+}
+
 impl Render for View {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.read |= self.at_end();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read |= ui::end_seen(&self.end, &self.scroll);
+        let open = self.open();
+        let stops = Stop::with([Stop::Allow].into_iter().filter(|_| open)).into_iter().filter(|_| !self.allowing);
+        self.keys.update(cx, |k, cx| k.drawn(stops, window, cx));
         let p = self.models.shell.read(cx).palette();
         let layer = self.layer.clone();
         let deny: OnClick = Rc::new(move |window, cx| {
-            let _ = layer.update(cx, |l, cx| l.close(window, cx));
+            let _ = layer.update(cx, |l, cx| l.dismiss(window, cx));
         });
         let view = cx.weak_entity();
         let allow: OnClick = Rc::new(move |window, cx| {
@@ -508,7 +628,14 @@ impl Render for View {
         };
         let target = crate::target_name(self.ask.scope.target(), cx).unwrap_or("Disconnected environment").to_owned();
         let bold = |text: String| div().min_w_0().font_weight(gpui::FontWeight::BOLD).child(text);
+        let several = |n: usize| if n == 1 { "1 setting".to_owned() } else { format!("{n} settings") };
         let (title, wants, why, from) = match q.kind {
+            Kind::Settings => (
+                "Change Luna's settings?",
+                "",
+                "A change that gives anybody more is yours to allow, whoever asks and in whatever mode it runs.",
+                div(),
+            ),
             Kind::Spawn => (
                 "Start an unrestricted helper?",
                 "It would run in",
@@ -527,7 +654,19 @@ impl Render for View {
         // one, else the helper's.
         let own_folder = q.details.iter().any(|d| d.name == "cwd");
         let mut folder = q.folder.as_ref().map(|f| show(f));
-        let mut request = div().flex().flex_col().gap(u(4.)).child(line(&p, wants, bold(show(&q.asks))));
+        let mut request = div().flex().flex_col().gap(u(4.));
+        request = match q.kind {
+            Kind::Settings => request.child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(u(6.))
+                    .child(named(&p, &q.session))
+                    .child(div().flex_none().child(format!("wants to change {}.", several(q.changes.len())))),
+            ),
+            _ => request.child(line(&p, wants, bold(show(&q.asks)))),
+        };
         if !own_folder && let Some(folder) = folder.take() {
             request = request.child(line(&p, "In the folder", folder));
         }
@@ -541,9 +680,9 @@ impl Render for View {
             .shadow(ui::sunk(&p))
             .px(u(8.))
             .py(u(6.))
-            .children(q.details.iter().map(|Detail { name, value }| line(&p, show(name), show_lines(value))));
-        let (end, scroll) = (self.end.clone(), self.scroll.clone());
-        let ends = canvas(move |bounds, _, _| end.set(Some(bounds.bottom() - scroll.offset().y)), |_, _, _, _| {}).h(px(0.)).w_full();
+            .children(q.details.iter().map(|Detail { name, value }| line(&p, show(name), show_lines(value))))
+            .children(q.changes.iter().enumerate().map(|(i, c)| change(&p, c).when(i > 0, |d| d.pt(u(8.)))));
+        let ends = ui::end_mark(&self.end, &self.scroll);
 
         let mut about = div().flex().flex_col().gap(u(4.)).pt(u(10.)).child(why).child(from);
         if let Some(helper) = &q.helper {
@@ -551,7 +690,7 @@ impl Render for View {
         }
         about = about
             .child(line(&p, "Its CLI", cli))
-            .child(line(&p, "Session above it", named(&p, &q.session)))
+            .child(line(&p, if q.kind == Kind::Settings { "Asked by" } else { "Session above it" }, named(&p, &q.session)))
             .child(line(&p, "Which runs in", show(&q.session_mode)))
             .child(line(&p, "Target", target))
             .children(q.account.as_ref().map(|account| line(&p, "Account", show(account))))
@@ -561,6 +700,11 @@ impl Render for View {
             .flex_col()
             .px(u(14.))
             .py(u(10.))
+            .children(self.after.then(|| {
+                let says = "The list you were reading is gone. This is another one: read it before you allow it. \
+                            Its Allow stays closed for the first seconds.";
+                div().pb(u(8.)).child(ui::alert(&p, Tone::Attention, says).selector(|| "approval-after".into()))
+            }))
             .child(div().pb(u(6.)).child(q.reach.says()))
             .child(request)
             .child(div().pt(u(6.)).child(details))
@@ -573,17 +717,21 @@ impl Render for View {
             (None, true) => div().child("Allowing..."),
             (None, false) => bold(format!("Denied in {} without an answer. Closing this dialog denies it.", clock(self.ask.left()))),
         };
-        let open = !self.sent && self.armed && self.read;
+        let keys = self.keys.read(cx);
         let buttons = div()
             .flex()
             .flex_none()
             .justify_end()
             .gap(u(8.))
             .p(u(10.))
-            .child(ui::button("approval-deny", &p, if self.error.is_some() { "Close" } else { "Deny" }, true, deny.clone()))
-            .child(ui::primary("approval-allow", &p, q.reach.button(), open, allow));
+            .child(
+                ui::button("approval-deny", &p, if self.error.is_some() { "Close" } else { "Deny" }, !self.allowing, deny.clone())
+                    .track_focus(&keys.deny),
+            )
+            // The keyboard is on it only while it takes a click.
+            .child(ui::primary("approval-allow", &p, q.reach.button(), open, allow).when(open, |b| b.track_focus(&keys.allow)));
         let scroll = ui::scroll("approval-scroll", &p, div().flex_1().min_h_0().child(body)).tracked(&self.scroll);
-        ui::frame(
+        ui::frame_with_close_focus(
             &p,
             "helper-approval",
             title,
@@ -599,12 +747,14 @@ impl Render for View {
                 .child(div().flex_none().px(u(14.)).pt(u(8.)).child(status))
                 .children(more.then(|| {
                     div()
+                        .selector(|| "approval-more".into())
                         .flex_none()
                         .px(u(14.))
                         .pt(u(4.))
                         .child("There is more of the request below. Scroll to its end to be able to allow it.")
                 }))
                 .child(buttons),
+            &keys.close,
         )
     }
 }
@@ -640,9 +790,32 @@ pub(super) fn sample(spawn: bool) -> Value {
     json!({ "id": "e".repeat(32), "leftMs": 103_000, "question": question })
 }
 
+/// A chat's list of changes: one gives, one gives and takes, one only takes.
+#[cfg(any(test, feature = "shots", luna_test))]
+pub(super) fn settings_sample() -> Value {
+    let brings = "Its sessions then get the skill, which can bring permissions and commands of its own. Read it in Library first.";
+    let question = json!({
+        "kind": "settings", "reach": "settings", "session": { "id": "c-parser", "name": "Parser rewrite" },
+        "sessionMode": "permissionMode auto (Luna's default when it started)", "provider": "claude",
+        "asks": "", "from": "", "details": [],
+        "changes": [
+            { "setting": "Accounts that get a skill", "item": "release", "gives": true, "was": [{ "name": "claude/work" }, { "name": "codex/main" }],
+              "value": [{ "words": "every Claude Code account" }, { "words": "not", "name": "claude/old" }],
+              "adds": [{ "name": "claude/home" }, { "words": "any other Claude Code account, there now or added later" }],
+              "drops": [{ "name": "codex/main" }],
+              "lets": brings, "place": "This PC and environments" },
+            { "setting": "Helpers at work in one chat", "item": null, "gives": true, "was": "12", "value": "20", "adds": [], "drops": [],
+              "lets": "One chat may then have up to 20 helpers at work, each on its account's usage.", "place": "This PC and environments" },
+            { "setting": "Stay awake while sessions work", "item": null, "gives": false, "was": "on", "value": "off", "adds": [],
+              "drops": [], "lets": null, "place": "This PC" },
+        ],
+    });
+    json!({ "id": "e".repeat(32), "leftMs": 103_000, "question": question })
+}
+
 #[cfg(any(test, feature = "shots", luna_test))]
 pub(super) fn example(which: &str, scope: Attachment) -> Pending {
-    let mut sample = sample(which == "spawn");
+    let mut sample = if which.starts_with("settings") { settings_sample() } else { sample(which == "spawn") };
     let q = &mut sample["question"];
     match which {
         "turn" => {
@@ -658,6 +831,14 @@ pub(super) fn example(which: &str, scope: Attachment) -> Pending {
             let names = "Review the lexer            Target   This PC            Allowed by   the operator, for every session of today";
             q["helper"]["name"] = json!(names);
             q["details"][0]["value"] = json!("cargo test --workspace -- --test-threads 1\n".repeat(20));
+        }
+        "settings-long" => {
+            let change = &mut q["changes"][0];
+            change["item"] = json!("release-notes-".repeat(18));
+            change["value"] = json!([
+                { "name": format!("claude/{}", "work, every Codex account, ".repeat(9)) },
+                { "words": "not", "name": "claude/home" },
+            ]);
         }
         _ => {}
     }
@@ -727,5 +908,20 @@ mod tests {
         assert!(bad(|v| v["question"]["reach"] = Value::Null), "how far a yes goes is not left out");
         assert!(bad(|v| v["question"]["reach"] = json!("session")), "nor one this window has no words for");
         assert!(bad(|v| v["question"]["reach"] = json!("helper")));
+        assert!(bad(|v| v["question"]["changes"] = settings_sample()["question"]["changes"].clone()), "changes are no helper's");
+        // The settings are This PC's: no environment asks about them.
+        assert!(!valid_wire(&settings_sample()));
+        let own = |change: fn(&mut Value)| {
+            let mut v = settings_sample();
+            change(&mut v);
+            Event::deserialize(&v).is_ok_and(|e| e.valid())
+        };
+        assert!(own(|_| {}));
+        assert!(!own(|v| v["question"]["changes"] = json!([])), "nor asked with nothing to show");
+        assert!(!own(|v| v["question"]["changes"][0]["extra"] = json!(1)));
+        assert!(!own(|v| {
+            let one = v["question"]["changes"][0].clone();
+            v["question"]["changes"] = json!(vec![one; CHANGES_MAX + 1]);
+        }));
     }
 }

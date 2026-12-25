@@ -161,8 +161,9 @@ results, do not tag; say which is missing.
 - `./scripts/environment-tests.ps1 -Case EndToEnd -Build` on Docker Desktop
   with the VMM backend, and again with WSL 2. It uses fake CLIs and fixtures in
   a background window. Switching the backend changes the machine, so the person
-  does that; evidence lands in `test-build/provision-*/acceptance.json`, which
-  names the backend.
+  does that. The evidence is what the run prints, its last lines naming the
+  backend: a run that passed removes its folder, so keep the output. One that
+  failed leaves its logs and `acceptance.json` in `test-build/provision-*`.
 - `./scripts/environment-tests.ps1 -Case ProviderProbe -Build`, the real
   provider check in a guest (`docs/testing.md`, "Operator probe with real
   providers"). The person runs it themselves: it opens a visible window, needs

@@ -25,7 +25,10 @@ try {
     $result = Use-BuildLock {
         $image = Build-Image luna-linuxcheck linux-check.Dockerfile
         $stamp = Get-BuildStamp
+        # The target volume is every checkout's (lib.ps1 Invoke-LinuxCargo): the
+        # crates are built anew from this one's sources.
         Invoke-LinuxCargo 'prepare environment image baseline' $stamp $image @"
+$CargoClean
 cargo run --locked --example prepare-environment-image -- env-v$version /app/$stage/descriptor.json /app/$stage/key.txt
 "@
     }

@@ -6,7 +6,8 @@ the installer contract. Older layouts remain listed for removal.
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
-engine. Settings exposes the host-owned provisioner. MCP has no such command.
+engine. The window's Environments panel exposes the host-owned provisioner.
+MCP has no such command.
 
 ## Native coordinator
 
@@ -33,7 +34,7 @@ to one, and asks for the environment to be refreshed
 (`corelink/guest.rs`). For the record, by its code a core of 0.30.3 takes an
 empty mode as it took one from its own window: the config's, else Luna's Auto.
 
-Explicit Attach reserves a generation and the recorded container ID for
+Explicit Attach (**Connect again** in the panel) reserves a generation and the recorded container ID for
 one target and one native connection. Prepare and Cancel carry the native
 core's incarnation so a reused generation after restart cannot authorize
 or revoke a new start. Prepare consumes the reservation before trying the
@@ -54,16 +55,17 @@ Preparation failure or build mismatch requires user action.
 An account read that finds no guest connection waits for the link's next
 Up event. An Up event that arrives during a read queues another read.
 
-Settings publishes a registry-only list while the coordinator inspects
+The window's `Store` (`environments/store.rs`; the panel and Settings each hold
+one while open) publishes a registry-only list while the coordinator inspects
 Docker. A status read has a 45-second response deadline and retries
-transient failures while Settings is open, starting at three seconds and
+transient failures while its panel is open, starting at three seconds and
 backing off to thirty. Retries ask only about unresolved rows. The core
 holds the per-registration inspection lock across Docker calls, including
 after a window deadline. Image offers are merged into
 matching rows separately, so a slow offer cannot replace inspected status.
 The status read verifies a pinned container with its full ID. When the
 name lookup already returns that ID, the next call inspects it directly.
-The Agents page uses the same registry to show every target. It reads and
+Settings' Agents and Updates sections use the same registry to show every target. It reads and
 writes Codex roots and the automatic hook grant switch through the selected
 core's attachment and uses that target's folder picker. Root additions and
 removals each apply under the core's settings lock. A disconnected guest's previous attachment
@@ -142,7 +144,8 @@ V2 peers advertising Library support exchange bounded offers and
 receipts. The in-band Seed verb remains reserved. A launch envelope travels
 on the starting exec before a control connection exists.
 
-A guest still needs Refresh when its UI build differs. A receipt from
+A guest still needs a Refresh (an update on the same image; the window has one
+**Update** for both) when its UI build differs. A receipt from
 before control support can use only its recorded maintenance contract's
 fixed stop verb during migration. A failed control handshake never
 selects that path. Unknown state holds the native core open
@@ -164,7 +167,11 @@ journals so a rolled-back reader can sync other items without knowing this key.
 The extended seed applies the Library override and the facts before helper
 restoration and discovery. The registry still records seed version 4, with
 the extension's capability tied to the installed core hash in an extra
-field. An older host sends the original v4 envelope and a guest keeps
+field. The waiting texts of Settings → New chats have a capability of their own
+beside it (`seed.rs` `CAPABILITIES`): both a launch envelope and a live update
+leave them out for a core that has none, which would refuse either whole. The
+Library's hooks have the third, for the list in the envelope and for control
+v6 ([library](library.md#hooks-in-environments)). An older host sends the original v4 envelope and a guest keeps
 installed environment text and cached facts. The seeded launch supplies the environment
 name as a fallback. The guest checks the ID, size, and connection order
 of each snapshot. It retains a private
@@ -208,11 +215,18 @@ The coordinator rechecks the receipt, running state and recorded executable
 under the target lock. Start and shutdown admission cover the launch. The
 window relay, control relay and shutdown inspections never start cores.
 An old receipt without the supported seed version requires Refresh.
-Settings can offer a same-image refresh for that receipt even while
+The panel can offer a same-image refresh for that receipt even while
 the container is stopped, before any UI handshake. With development
 receipts that predate seeding, an older running guest can remain
 unreachable from the window until it goes idle and the operator runs
 Refresh.
+The entry also keeps which build put the core in (`core_build`: the core's
+hash, Luna's version and the core fingerprint, `seed::has_this_builds_core`).
+Nothing in a stopped environment can tell of a mismatch, so the panel offers
+the same-image refresh by that record, before a start. No record, or one of
+another hash (an older Luna keeps the field and changes the core), means
+another build. An older Luna that finishes an update of this one leaves this
+core with no record; Update then writes the record and replaces nothing.
 Creation, Start, Prepare and discovery share the launch transaction.
 
 1. The native core projects the shared Luna settings into an envelope.
@@ -278,8 +292,9 @@ a flavor mismatch still holds automatic shutdown.
 `store::Target` holds the private per-ID maintenance lock through Docker
 operations. Each checkpoint briefly takes `registry.lock`, reloads all
 rows, checks the last committed receipt and changes only its own row.
-Insertion checks both ID and name. Competing registry commits have a
-300 ms grace period. A busy target fails immediately. Registry snapshots
+Insertion checks both ID and name. A competing registry commit waits up to
+three seconds (`LOCK_WAIT`), longer than another may hold the lock while it
+tries to write (`REPLACE_WAIT`). A busy target fails immediately. Registry snapshots
 need neither lock.
 
 On Windows x64 the driver runs Docker Desktop's CLI from Program Files,
@@ -344,7 +359,7 @@ volumes Luna streams a verified current exporter into a private
 memory filesystem and checks its hash there. The exporter checks the
 legacy source too. Without a base, differences from This PC are staged
 as first-seed returns. The export starts no guest core. Luna stages dirty items on This PC before
-removing containers or the volume. An unreadable inventory stops Remove unless the operator explicitly chooses Discard.
+removing containers or the volume. An unreadable inventory stops Remove unless the operator ticks **Remove it without saving its Library edits**.
 The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
 `LUNA_ENVIRONMENT_VOLUME` as the guest root. Luna data is
 the `.luna` directory directly inside that root. The core checks that the
@@ -376,6 +391,11 @@ The new-chat dialog selects the directory on that reply. The launched
 chat keeps the full Linux path, while the window presents it under
 `~/projects`.
 
+The file viewer reads an environment's files through its core, over the
+same Call lane ([native window](native-window.md)). A folder of This PC
+that Docker Desktop shares into the container is on a network or FUSE
+filesystem there, and the reader refuses those.
+
 The guest runs as `agent` with all capabilities dropped and
 no-new-privileges. It joins its own bridge and mounts the filtered socket
 volume read-only at `/run`. The image resolves `/var/run` there.
@@ -386,7 +406,7 @@ first. See [sidecar lifecycle and recovery](docker-proxy.md#sidecar-contract).
 
 ### Older environment layouts
 
-Older environments stay listed in Settings for explicit removal. Luna
+Older environments stay listed for explicit removal. Luna
 refuses to start, attach, update or refresh them. Luna can inspect and
 stop a verified running older guest. Coreless maintenance keeps the guest
 start and singleton locks and checks the process namespace before stopping.
@@ -395,8 +415,8 @@ pinned in the registry until the referenced incomplete replacement is
 removed. Luna never copies these environments or automatically deletes a
 volume, including one left behind without its creation receipt.
 In legacy recovery, Forget can retire the registration while leaving its
-Docker resources in place. Settings shows the recorded volume beside each
-legacy entry so a source and its replacement can be distinguished.
+Docker resources in place. The questions of Remove and Forget name the
+recorded volume, so a source and its replacement can be distinguished.
 
 ### Image selection
 
@@ -426,6 +446,10 @@ for the bootstrap and verification steps. Release builds without a signed
 production baseline fail closed. Loopback fixtures and local dry runs do
 not exercise the production key, `env-release`, or GHCR publication.
 
+`environment-cores` in the data folder holds the downloaded core of this Luna
+version alone: once it is there, those of other versions are removed
+(`artifact.rs` `drop_other_versions`).
+
 The provisioner streams the verified Linux core bytes to a fixed guest
 installer, checks the staged hash and atomically renames the executable.
 It refuses to overwrite a different executable. Interrupted operations
@@ -448,8 +472,7 @@ public. The kernel boot ID can be common to many guest processes.
 The native hello cross-checks discovery. Older builds without the field
 remain readable for replacement. UI relays require a valid incarnation
 alongside the expected guest identity. Only the inspected relay supplies
-the target. A payload cannot route a frame, and the guard environment
-must agree with that relay.
+the target. A payload cannot route a frame.
 
 The window checks the target, attachment generation, incarnation and
 connection revision again on delivery. A reconnect invalidates outstanding
@@ -466,7 +489,8 @@ in the affected pane and leaves the relay connected. Other targets continue.
 The host resolves the signed offer again at the time of the request. The
 window's expected environment, container ID, digest, and target generation
 do not grant permission to use a different offer or a different attachment.
-Update refuses any pending journal. Recover is a separate action bound to
+Update refuses any pending journal. Recover (**Finish the update** in the
+panel) is a separate action bound to
 the displayed journal nonce and candidate digest.
 The host holds the target lock through the download and swap. Ordinary attach refuses a pending update rather than starting either
 side. The journal's original record includes its container receipt, image
@@ -475,6 +499,11 @@ image, executable hash, control support, name, create receipt and phase.
 Read-only inspection and control admission leave the journal in Planned.
 The host records Stopping immediately before it requests the stop. A
 failed inspection can therefore be retried without an unconfirmed stop.
+A guest that refused the stop puts the journal back to Planned. Where that
+could not be written, Recover finds Stopping: it verifies the original and
+waits as long as a stop takes. An original that still runs then was not
+stopped, as a guest stops only sealed and idle, and nothing was made yet, so
+only the journal is dropped. One that stopped meanwhile is started again.
 
 Luna verifies the image and Linux executable before asking the guest to stop.
 The target lock excludes preparation. A separate per-target relay gate
@@ -520,13 +549,13 @@ regardless of directory size. Only success, not filenames, leaves the guest.
 
 Installer contract 1 is declared by the image label
 `io.github.nrubinmosin.luna.installer-contract=1`. Its signed descriptor
-advertises `installer_contract: 1` so Settings can check the offer before
+advertises `installer_contract: 1` so the panel can check the offer before
 pulling. Luna checks the label on the verified image ID after pulling.
 Contract 1 provides `install-core.sh <sha256> --named` to stage a hash-named
 executable without overwriting the old one. Provisioning records support
 only when the verified core's Welcome advertises maintenance version 1
 and its image has the installer label. Older pre-release environments
-must be removed and created again to use Update or Refresh.
+must be removed and created again before they can be updated.
 
 A failed probe checks the unpublished candidate's receipt before stopping
 or removing it, then revalidates and journals the original's restart. If
@@ -541,19 +570,39 @@ A missing receipt, ambiguous stop, changed daemon, or unknown process is
 reported as recovery, never permission to delete or adopt a resource.
 Update and Refresh reuse both existing volumes with their original creation stamps.
 
+The save that ends an update to another image, by Update or by Recover, also
+notes the image it replaced in the registry (`replacedImages`). Once the
+environment is free again, off the update's own time, `clean_images`
+(update_driver.rs) removes the noted images, under the `repository@digest` names
+Luna pulls by and never forced, so an image somebody tagged themselves stays. It
+keeps one while anything may need it: an environment of the registry on any
+engine (its image, its pending update), any container on this engine, stopped
+ones included, and a volume of another Luna's environment (a test build, another
+data folder) that has no container to tell its image by. The volumes of an
+environment removed or forgotten here hold nothing: the registry keeps note of
+those (`removedEnvironments`) until their volumes are gone. Volumes a Forget
+left before it kept that note cannot be told from another Luna's and do hold; the
+log names their label. A Docker call that fails or answers in a form Luna does
+not know keeps the image too. One kept stays noted and is looked at again after
+the next update and with the sweep of session files, 15 minutes after the core
+starts and every 6 hours, which also catches up with a core that ended in
+between. luna.log says each time what became of it. Removing an environment
+leaves its image, which the next one is made of.
+
 ## Start, Stop and permanent removal
 
-Settings reads an atomic registry snapshot first. Its asynchronous local
+The panel reads an atomic registry snapshot first. Its asynchronous local
 status check shares a daemon probe across rows and inspects them serially
-outside the registry lock. It stops on daemon loss. Settings publishes
+outside the registry lock. It stops on daemon loss. The panel publishes
 local actions before requesting the image offer, then merges offers only
 for the same target revision, environment ID and entry fingerprint.
-A failed Refresh check is shown on its row. A missing container receipt
+A failed Refresh check is shown on its page. A missing container receipt
 retires the reader and shows the target as stopped or unavailable.
 A mutation invalidates pending checks and triggers another read even on
 failure. Container state is independent of the relay connection.
 
-Start in the sidebar and New chat shares `settings/start.rs`. It flushes
+Start in the sidebar, Accounts, Library, Settings and New chat, where choosing
+the environment alone starts nothing, shares `environments/start.rs`. It flushes
 the selected workspace and asks This PC for fresh status and an entry
 fingerprint. Closing New chat or switching targets before submission
 cancels the request. After submission, only the native coordinator
@@ -576,10 +625,10 @@ locked record. Start refuses an unsupported recorded maintenance version
 or seed version before starting the container. It verifies the executable
 hash and uses `relay-seeded` to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
-as Update, including sealed inspection when the guest core has exited.
+(no live chat session, idle or not, and no active helper) as Update, including sealed inspection when the guest core has exited.
 
 After confirmation, the window model tracks an operation by target. Create
-has its own slot until the registry contains a target. Closing Settings
+has its own slot until the registry contains a target. Closing the panel
 releases its view while the command and workspace save continue. The core
 keeps the active phase and latest outcome for Create and for each target's
 Update, Refresh or Recover in memory. A new window reads this snapshot over
@@ -588,10 +637,36 @@ leaves the registry and its receipts to describe any interrupted work.
 The native window suppresses guest disconnection during
 an expected shutdown and publishes Stopped after a successful Stop. A
 failure publishes the current link state, sends a notice, and stays on
-the Settings row. The native command records Stop and Remove failures
+the environment's page. The native command records Stop and Remove failures
 independently in the registry metadata, including a refusal before guest
 maintenance. Stop success or a verified stopped receipt clears a Stop
 failure. A new Remove attempt or deletion clears a Remove failure.
+
+Every request carries the fingerprint of the registry entry its row was read
+from, and the core refuses one whose entry has changed
+(`ENVIRONMENT_CHANGED`). On that refusal of a Start, which deletes and closes
+nothing, the window reads the list again and asks once more
+(`environments/store.rs` `start`); every other action is the person's to
+confirm anew.
+
+Windows refuses to replace `registry.json` while anyone has it open, however
+shared: a virus scanner, or Luna itself, whose lists read it without the lock.
+The core tries for two seconds with `registry.lock` held (`store.rs`
+`persist`), and every other transaction waits longer than that. A rollback whose last write still
+fails leaves the original running, its receipt as it was and the journal in
+`RollingBack`: **Finish the update** then only drops the journal.
+
+A refusal because work runs (`BUSY`, `OUTSIDE_WORK`) is not recorded there:
+it changed nothing and holds no longer than that work. The window says it
+without the relay's mark (`control.rs` `in_words`) and lets go of it for good
+(`environments/work.rs` `weigh_refusal`) once the environment is stopped,
+Docker stops answering, something else is asked of it, or the sessions seen
+in it since the refusal have ended. A sign-in or a process outside Luna's
+sessions is on no board, so a refusal for one of those alone stays until one
+of the other three.
+While Docker does not answer, the line over the panel is the one message
+about it: no page repeats it or shows what failed because of it, and the
+output of Docker's CLI is left out.
 
 Docker's pull CLI offers no structured byte count when its output is piped.
 Luna uses a quiet pull with a one-hour deadline for Create and five minutes
@@ -611,7 +686,7 @@ command in the check has its own deadline. An unreachable engine or a
 restarting container shows progress for a 30-second startup grace. The
 next completed failing check reports the Docker error or restart guidance.
 A failure to read the registry or grants leaves the last relay state
-intact and reports the read error in Settings.
+intact and reports the read error in the panel.
 A live registry entry under provision shows the operation's phase. A fresh
 stopped receipt displays Stopped.
 When Docker returns with a running container, the relay gets the same
@@ -628,7 +703,8 @@ muted the same way, since the guest's core takes a moment to answer. While
 a replacement or a Start runs, the native window publishes no guest state
 but `up` for that target (the `Effect` of the busy entry). After it
 succeeds the target shows as starting with no error, except that one
-updated while stopped stays stopped. For 60 seconds, the new link's
+updated while stopped, which runs from then on, reads as stopped until
+its link is up. For 60 seconds, the new link's
 failed attempts (`down`) stay hidden. A core mismatch passes at once, and
 `up` ends the grace. When the grace lapses or the operation fails, the link
 publishes its current state. An unreachable engine remains a pending
@@ -639,19 +715,28 @@ since the proxy may come back after the core. It is keyed by environment ID
 because an update changes the receipt and so replaces the observation, and
 publishes `environment://delivery` itself when the period ends, so a long
 observer backoff cannot delay it. Logs, power holds and other targets are unchanged.
+`controlError` sends a person to Docker Desktop, except for the errors known
+not to be Docker's (`monitor.rs` `not_dockers`): a closed guest relay, an
+environment other work holds or changed, and what `docker exec` passes on of
+the guest. Those are told as no contact. An exposed port 2375 and a paused or
+restarting container are told as what they are. The page leaves it out at a mismatch,
+which the link explains. A start whose core turns out to be of another build
+has succeeded: its failure is dropped with the link's word. One that reached a
+core of this build that refused, or of another identity, keeps its failure
+(the window's `models.rs` `reached`).
 The window shows the operation's label through the guest's
-`expected_shutdown`, and the Settings row skips its alerts while its update
-runs. Settings watches each guest link while it holds the rows and asks for
+`expected_shutdown`, and the environment's page shows no alerts while its
+update runs. The panel's `Store` watches each guest link while it holds the rows and asks for
 offers again, once per link revision, for a row that is a mismatch without
 an offer.
 Per-target native busy entries and the coordinator's
 target lock exclude competing maintenance. Quit still uses the coordinator's
 existing shutdown admission and recovery journals.
 
-Settings loads the registry first and requests each Docker status
+The panel loads the registry first and requests each Docker status
 independently. The native core shares an overlapping request for the same
 ID until its read finishes. Reading status does not take the guest's
-inspection lock. Settings applies its timeout and retry backoff per row.
+inspection lock. The `Store` applies its timeout and retry backoff per row.
 Attach gets its name and position from the registry and verifies its
 own container during preparation.
 
@@ -720,7 +805,9 @@ that a container pins a volume, Remove reports the retained resources.
 The window freezes and flushes the guest workspace writer before sending
 either action. It retires the writer only on success or confirmed absence.
 After the checks and any Docker removals, the native core
-deletes `window/environment-<id>` through a held directory before removing
+deletes `window/environment-<id>` and the environment's two draft files
+(`library-draft-<hash>.json`, `account-settings-draft-<hash>.json`, by the
+hash of its ID) through a held directory before removing
 the row. Window exit cannot interrupt this step. A cleanup error retains
 the row for retry. A crash before publishing the registry can leave a row
 whose local chat list is already gone.
@@ -787,7 +874,7 @@ explains the retry options, and the window offers its existing retry.
 The legacy socket grants the guest real authority over Docker Desktop, including
 other engine resources, configured Windows shares on Docker VMM, and all
 Windows drives on WSL 2. Either backend can reach host services exposed at
-`host.docker.internal`. Layout 2 installs no Docker pre-tool hook.
+`host.docker.internal`. Luna installs no Docker pre-tool hook.
 Direct clients and shell commands both use the [proxy](docker-proxy.md),
 which explains refusals in Docker error messages. Container user,
 capability and mount checks constrain the management container's

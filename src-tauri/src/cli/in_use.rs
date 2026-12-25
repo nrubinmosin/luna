@@ -42,7 +42,7 @@ impl InUse {
 /// through one would be outside Luna's tree.
 fn lock_path(root: &Path, dir: &str) -> Option<PathBuf> {
     let locks = root.join(DIR);
-    let _ = fs::create_dir_all(&locks);
+    let _ = super::make_in(root, DIR);
     let meta = fs::symlink_metadata(&locks).ok()?;
     (meta.is_dir() && !super::is_link(&meta)).then(|| locks.join(dir))
 }
@@ -110,6 +110,11 @@ pub(super) fn note_session(session: &str, provider: Provider, version: &str) {
     sessions().lock().unwrap_or_else(|e| e.into_inner()).insert(session.to_string(), (provider, version.to_string()));
 }
 
+/// `session` was deleted: nothing asks for its version again.
+pub(crate) fn forget_session(session: &str) {
+    sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+}
+
 /// The CLI version a session's process last started from, if Luna started
 /// one from a managed copy.
 pub fn session_version(session: &str) -> Option<String> {
@@ -153,6 +158,16 @@ mod tests {
         came.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(waiter.join().unwrap());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_sessions_version_goes_with_it() {
+        note_session("in-use-gone", Provider::Codex, "1.2.3");
+        note_session("in-use-stays", Provider::Claude, "2.0.0");
+        crate::agents::forget("in-use-gone");
+        assert!(!sessions().lock().unwrap().contains_key("in-use-gone"));
+        assert_eq!(session_version("in-use-stays").as_deref(), Some("2.0.0"));
+        forget_session("in-use-stays");
     }
 
     /// A start that opened the lock file while the sweep held it, and so

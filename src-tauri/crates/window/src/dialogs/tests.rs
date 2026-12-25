@@ -11,9 +11,9 @@ use crate::root::LunaWindow;
 use crate::state::WindowState;
 use crate::status::cmd::ORPHAN_SESSIONS;
 use crate::term::paste::Provider;
-#[cfg(debug_assertions)]
-use gpui::Modifiers;
 use gpui::{Entity, TestAppContext, VisualTestContext};
+#[cfg(debug_assertions)]
+use gpui::{Modifiers, MouseButton};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,7 +48,14 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> D<'_> {
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
     let window_models = models.clone();
-    let (view, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(window_models, window, cx));
+    let mut view = None;
+    // Under the component root, as in the app: it has keys of its own (Tab).
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let luna = gpui::AppContext::new(cx, |cx| LunaWindow::new(window_models, window, cx));
+        view = Some(luna.clone());
+        gpui_component::Root::new(luna, window, cx)
+    });
+    let view = view.unwrap();
     cx.run_until_parked();
     D { host, mailbox, models, view, cx }
 }
@@ -84,8 +91,80 @@ impl D<'_> {
     /// Clicks the row `path` stands on.
     #[cfg(debug_assertions)]
     fn click_folder(&mut self, v: &Entity<super::NewChat>, path: &str) {
-        let row = v.read_with(self.cx, |v, cx| v.folder_rows(cx).iter().position(|(_, p)| p == path)).expect("a row of its own");
+        let row = v.read_with(self.cx, |v, cx| v.folder_rows(cx).iter().position(|row| row.path == path)).expect("a row of its own");
         self.click(Box::leak(format!("newchat-folder-{row}").into_boxed_str()));
+    }
+
+    /// Opens the list of the setting `field` and clicks its line `value`.
+    #[cfg(debug_assertions)]
+    fn choose(&mut self, field: &str, value: &str) {
+        self.click(Box::leak(format!("newchat-{field}").into_boxed_str()));
+        self.click(Box::leak(format!("newchat-{field}-{value}").into_boxed_str()));
+    }
+
+    /// A key pressed and let go of.
+    fn press(&mut self, key: &'static str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        self.cx.simulate_keystrokes(key);
+        self.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        self.settle();
+    }
+
+    #[cfg(debug_assertions)]
+    fn key_down(&mut self, key: &'static str, is_held: bool) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        self.cx.simulate_event(gpui::KeyDownEvent { keystroke, is_held, prefer_character_input: false });
+        self.settle();
+    }
+
+    #[cfg(debug_assertions)]
+    fn key_up(&mut self, key: &'static str) {
+        self.cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).unwrap() });
+        self.settle();
+    }
+
+    /// The keyboard of the request that is up.
+    #[cfg(debug_assertions)]
+    fn request_keys(&mut self) -> Entity<super::keys::Keys> {
+        match self.dialog() {
+            Some(Dialog::HelperApproval(v)) => v.read_with(self.cx, |v, _| v.keys.clone()),
+            Some(Dialog::Held(v)) => v.read_with(self.cx, |v, _| v.keys.clone()),
+            _ => panic!("no request is up"),
+        }
+    }
+
+    /// The button of a request that the keyboard is on.
+    #[cfg(debug_assertions)]
+    fn on_button(&mut self) -> Option<super::keys::Stop> {
+        let keys = self.request_keys();
+        self.cx.update(|window, cx| keys.read(cx).on(window))
+    }
+
+    /// How far down the request is scrolled.
+    #[cfg(debug_assertions)]
+    fn scrolled(&mut self) -> gpui::Pixels {
+        let keys = self.request_keys();
+        keys.read_with(self.cx, |k, _| -k.scroll.offset().y)
+    }
+
+    /// So long goes by.
+    #[cfg(debug_assertions)]
+    fn wait(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        self.settle();
+    }
+
+    /// The request is up and nothing was answered.
+    #[cfg(debug_assertions)]
+    fn unanswered(&mut self, why: &str) {
+        assert!(matches!(self.name(), Some("helper-approval" | "docker-held")), "{why}");
+        assert!(self.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty() && self.calls(cmd::HELD_ANSWER).is_empty(), "{why}");
+    }
+
+    #[cfg(debug_assertions)]
+    fn ringed(&mut self) -> bool {
+        let keys = self.request_keys();
+        self.cx.update(|window, cx| keys.read(cx).ringed(window))
     }
 
     /// A helper's request has been up long enough to take a yes.
@@ -227,7 +306,7 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
         host.answer(cmd::ENVIRONMENT_START, rows("Checking"));
         host.answer(cmd::ENVIRONMENT_STOP, rows("Checking"));
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
@@ -257,7 +336,7 @@ fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
         host.answer(cmd::ENVIRONMENT_LIST, Value::Null);
         host.defer(cmd::ENVIRONMENT_LIST);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     let rows = |status| {
         json!({"revision":3,"available":true,"canCreate":true,"environments":[
@@ -300,15 +379,15 @@ fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
 
 #[gpui::test]
 #[cfg(debug_assertions)]
-fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &mut TestAppContext) {
+fn lifecycle_removal_keeps_its_progress_and_failure_after_the_panel_reopens(cx: &mut TestAppContext) {
     use crate::panels::{self, cmd};
     let mut d = removable_environment(cx);
     d.host.defer(cmd::ENVIRONMENT_REMOVE);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
     d.settle();
     d.click("environment-confirm");
-    d.click("settings-close");
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.click("environments-close");
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
     d.settle();
@@ -316,14 +395,17 @@ fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &
     assert_eq!(d.calls(cmd::ENVIRONMENT_REMOVE).len(), 1);
     d.cx.update(|_, cx| {
         let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
-        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Pending("Removing..."))));
+        assert!(matches!(
+            models.core.read(cx).environment_work.get("env"),
+            Some(crate::environments::EnvironmentWork::Pending(crate::environments::Doing::Removing))
+        ));
     });
     assert!(d.host.resolve(cmd::ENVIRONMENT_REMOVE, Err("Docker refused removal.".into())));
     d.settle();
     assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Docker refused removal."));
     d.cx.update(|_, cx| {
         let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
-        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, lifecycle: Some(true) }) if reason == "Docker refused removal."));
+        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::environments::EnvironmentWork::Failed { reason, command: cmd::ENVIRONMENT_REMOVE, .. }) if reason == "Docker refused removal."));
     });
 }
 
@@ -336,9 +418,9 @@ fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut Test
     d.host.defer(cmd::ENVIRONMENT_START);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
     d.settle();
-    d.click("settings-close");
-    d.cx.update(|_, cx| assert!(!panels::settings_open(cx)));
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.click("environments-close");
+    d.cx.update(|_, cx| assert!(!panels::environments_open(cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     for action in ["create second", "start work", "start work"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
@@ -346,15 +428,64 @@ fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut Test
     }
     assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"fresh"})]);
     assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
-    d.click("settings-close");
+    d.click("environments-close");
     assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("Image download failed.".into())));
     d.settle();
     assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Image download failed."));
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d.cx.update(|_, cx| {
-        assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::settings::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
+        assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::environments::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
     });
+}
+
+/// The menu of a dialog's text field, which only Linux has drawn by the
+/// component library, over the window: Esc is the menu's, and then the dialog's.
+#[gpui::test]
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn esc_closes_a_text_fields_menu_before_its_dialog(cx: &mut TestAppContext) {
+    let mut d = removable_environment(cx);
+    d.click("environments-new");
+    let at = d.cx.debug_bounds("environment-new-name").unwrap().center();
+    d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    d.settle();
+    let menu = |d: &mut D<'_>| d.cx.update(|window, _| window.context_stack().iter().any(|c| c.contains("PopupMenu")));
+    assert!(menu(&mut d));
+    d.press("escape");
+    assert_eq!((menu(&mut d), d.name()), (false, Some("environment-new")));
+    d.press("escape");
+    assert_eq!(d.name(), None);
+}
+
+/// A name the core would refuse is refused before it is asked.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_new_environment_needs_a_name_docker_takes(cx: &mut TestAppContext) {
+    use crate::panels::cmd;
+    let mut d = removable_environment(cx);
+    d.host.defer(cmd::ENVIRONMENT_CREATE);
+    d.click("environments-new");
+    assert_eq!(d.name(), Some("environment-new"));
+    // Nothing, then a name with a capital, then one that is taken.
+    for typed in ["", "Work", "work"] {
+        for _ in 0..4 {
+            d.press("backspace");
+        }
+        d.cx.simulate_input(typed);
+        d.settle();
+        d.click("environment-create");
+        assert!(d.drawn("environment-new-problem"), "{typed:?}");
+    }
+    assert!(d.calls(cmd::ENVIRONMENT_CREATE).is_empty());
+    d.cx.simulate_input("-2");
+    d.settle();
+    assert!(!d.drawn("environment-new-problem"), "typing on clears what was said");
+    d.press("enter");
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"work-2"})]);
+    assert!(d.drawn("environment-steps"), "its page shows how far it is");
 }
 
 #[gpui::test]
@@ -372,7 +503,7 @@ fn a_reopened_window_reads_create_and_update_work_from_the_core(cx: &mut TestApp
         );
         host.answer(cmd::ENVIRONMENT_WORK, json!([create, update]));
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     for action in ["create second", "start work"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
@@ -400,7 +531,7 @@ fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_CREATE);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
     d.settle();
@@ -410,7 +541,7 @@ fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &
     d.settle();
     d.click("environment-cancel-create");
     assert_eq!(d.calls(cmd::ENVIRONMENT_CANCEL_CREATE), [json!({"serial":19,"expectedRevision":73})]);
-    d.click("settings-close");
+    d.click("environments-close");
     let mut canceled = rows;
     canceled["canceledDownload"] = true.into();
     pull["result"] = json!({"Err":"The environment image download was canceled."});
@@ -420,9 +551,9 @@ fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &
     d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
     d.settle();
     assert!(d.host.desktop.notices.lock().unwrap().is_empty());
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
-    assert!(!d.drawn("environment-create-result"));
+    assert!(!d.drawn("environment-say"), "nothing of it is left");
     assert!(d.drawn("environment-create"));
 }
 
@@ -438,7 +569,7 @@ fn a_late_cancel_hides_the_button_and_a_create_settlement_clears_cancel_errors(c
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_CANCEL_CREATE);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     let mut pull = json!({"serial":19,"id":null,"name":"fresh","phase":"pullingImage","result":null});
     d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
@@ -483,12 +614,12 @@ fn a_completed_snapshot_and_the_original_create_reply_share_one_notice(cx: &mut 
         let work = json!({"serial":serial,"id":null,"name":"fresh","phase":"starting","result":{"Ok":null}});
         let mut reply = rows.clone();
         reply["work"] = work.clone();
-        d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+        d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
         d.settle();
         d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
         d.settle();
         assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE).len(), serial - 6);
-        d.click("settings-close");
+        d.click("environments-close");
         if !snapshot_first {
             assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(reply.clone())));
             d.settle();
@@ -560,7 +691,7 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_LIST);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows.clone())));
     d.settle();
@@ -568,10 +699,10 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
     d.cx.executor().advance_clock(std::time::Duration::from_secs(46));
     d.settle();
     assert!(!d.drawn("environment-status-retry"));
-    assert!(!d.drawn("environment-alert"));
+    assert!(!d.drawn("environment-why-0"));
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Err("fixture registry read failed".into())));
     d.settle();
-    assert!(d.drawn("environment-status-read-error"));
+    assert!(d.drawn("environment-why-0"));
     d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
     d.settle();
     rows["environments"][0]["status"] = "Stopped".into();
@@ -580,7 +711,7 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
     assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkStatus"], true);
     assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows)));
     d.settle();
-    assert!(!d.drawn("environment-status-read-error"));
+    assert!(!d.drawn("environment-why-0"));
     d.host.defer(cmd::ENVIRONMENT_START);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
     d.settle();
@@ -588,7 +719,7 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn settings_submits_work_for_two_registered_environments_at_once(cx: &mut TestAppContext) {
+fn the_panel_submits_work_for_two_registered_environments_at_once(cx: &mut TestAppContext) {
     use crate::panels::{self, cmd};
     let rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[
         {"id":"a","name":"work","volume":"work-luna","status":"Stopped","fingerprint":"work"},
@@ -599,7 +730,7 @@ fn settings_submits_work_for_two_registered_environments_at_once(cx: &mut TestAp
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_START);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     for action in ["start work", "start staging", "start staging"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
@@ -647,12 +778,12 @@ fn trusted_folder_browser_writes_only_to_the_chosen_guest(cx: &mut TestAppContex
     guest.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
     d.mailbox.attachment(1, "work".into(), guest.clone());
     d.settle();
-    for (verb, value) in [("panel", "settings"), ("page", "agents"), ("environment", "trust-folder offline")] {
+    for (verb, value) in [("panel", "settings"), ("page", "trust"), ("trust-folder", "offline")] {
         d.cx.update(|window, cx| assert!(panels::drive(verb, value, window, cx)));
         d.settle();
     }
     assert!(!d.drawn("guest-folder-go"));
-    d.cx.update(|window, cx| assert!(panels::drive("environment", "trust-folder work", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("trust-folder", "work", window, cx)));
     d.settle();
     assert!(d.drawn("guest-folder-new"));
     assert_eq!(guest.calls_of(cmd::TRUST_CODEX_HOOKS), [json!({})]);
@@ -675,7 +806,7 @@ fn removable_environment(cx: &mut TestAppContext) -> D<'_> {
         );
         host.answer(cmd::ENVIRONMENT_REMOVE, json!({"revision":3,"available":true,"canCreate":true,"environments":[]}));
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d
 }
@@ -688,7 +819,10 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
     for cancel in ["escape", "cancel", "confirm"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
         d.settle();
-        assert_eq!(d.name(), Some("environment-remove"));
+        assert_eq!(d.name(), Some("environment-ask"));
+        let Some(Dialog::Environment(question)) = d.dialog() else { panic!("no question") };
+        let says = question.read_with(d.cx, |view, _| view.says());
+        assert!(says[0].contains("all it holds, and its list of chats on This PC"), "{says:?}");
         d.cx.dispatch_action(super::Confirm);
         d.settle();
         assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
@@ -726,123 +860,176 @@ fn lifecycle_discard_requires_an_explicit_choice_in_remove(cx: &mut TestAppConte
     );
 }
 
-#[gpui::test]
-fn probe_denies_the_displayed_session_once(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+/// Environments over `rows`, with what `first` tells the host besides.
+#[cfg(debug_assertions)]
+fn environments_over<'a>(cx: &'a mut TestAppContext, rows: &Value, first: impl FnOnce(&FakeHost)) -> D<'a> {
+    use crate::panels::{self, cmd};
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        first(host);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
-    d.drive("guard-deny", "another-session");
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-    d.drive("guard-deny", "c-parser");
-    d.drive("guard-deny", "c-parser");
-    let calls = d.calls(cmd::DOCKER_GUARD_ANSWER);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["session"], "c-parser");
-    assert_eq!(calls[0]["command"], "docker stop shared-db");
-    assert_eq!(calls[0]["allow"], false);
+    d
+}
+
+#[cfg(debug_assertions)]
+fn listing(environments: Value) -> Value {
+    json!({"revision":3,"available":true,"canCreate":true,"environments":environments})
 }
 
 #[gpui::test]
 #[cfg(debug_assertions)]
-fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
-    d.settle();
-    assert_eq!(d.name(), Some("docker-guard"));
-    d.cx.dispatch_action(super::Confirm);
-    d.settle();
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-    d.click("docker-guard-allow");
-    let called = d.calls(cmd::DOCKER_GUARD_ANSWER);
-    assert_eq!(called.len(), 1);
-    assert_eq!(called[0]["command"], "docker stop shared-db");
-    assert_eq!(called[0]["session"], "c-parser");
-    assert_eq!(called[0]["allow"], true);
-}
+fn the_buttons_of_an_environments_page_send_what_they_say(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = listing(json!([
+        {"id":"a","name":"behind","volume":"behind-luna","status":"Stopped","fingerprint":"fa","containerId":"c","digest":"old","offeredDigest":"new"},
+        {"id":"b","name":"elsewhere","volume":"elsewhere-luna","status":"Different Docker engine","fingerprint":"fb",
+         "forgetResources":["volume elsewhere-luna"]},
+        {"id":"c","name":"refusing","volume":"refusing-luna","status":"Stopped","fingerprint":"fc"},
+        {"id":"d","name":"halfway","volume":"halfway-luna","status":"Needs recovery","fingerprint":"fd",
+         "recovery":{"nonce":"n","candidateDigest":"new"}},
+        {"id":"e","name":"silent","volume":"silent-luna","status":"Running","fingerprint":"fe","containerId":"c"}
+    ]));
+    let mut d = environments_over(cx, &rows, |host| {
+        host.defer(cmd::ENVIRONMENT_ATTACH);
+        for command in [cmd::ENVIRONMENT_UPDATE, cmd::ENVIRONMENT_FORGET, cmd::ENVIRONMENT_START, cmd::ENVIRONMENT_RECOVER] {
+            host.defer(command);
+        }
+    });
+    let show = |d: &mut D<'_>, name: &str| {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", &format!("show {name}"), window, cx)));
+        d.settle();
+    };
 
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn guard_answers_with_colliding_ids_use_the_named_origin_even_after_focus_changes(cx: &mut TestAppContext) {
-    use crate::Host;
-    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
-    let guest = FakeHost::new();
-    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
-    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
-    guest.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null);
-    d.mailbox.attachment(1, "work".into(), guest.clone());
-    d.settle();
-    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
-    d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
-    d.settle();
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
-    d.settle();
-    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing guest question") };
-    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "work");
-    d.click("docker-guard-allow");
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-    d.click("docker-guard-dismiss");
-    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
-    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
-    d.settle();
-    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing native question") };
-    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "This PC");
-    d.click("docker-guard-deny");
-    let calls = guest.calls_of(cmd::DOCKER_GUARD_ANSWER);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["allow"], true);
-    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER).len(), 1);
-    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER)[0]["allow"], false);
-}
+    show(&mut d, "behind");
+    d.click("environment-update");
+    assert_eq!(d.name(), Some("environment-ask"));
+    assert!(d.calls(cmd::ENVIRONMENT_UPDATE).is_empty(), "it asks first");
+    d.click("environment-confirm");
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_UPDATE),
+        [json!({"id":"a","expectedContainerId":"c","expectedDigest":"old","offeredDigest":"new","expectedRevision":3})]
+    );
 
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn a_queued_guard_question_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.reconnect(1));
-    d.new_chat();
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
+    show(&mut d, "elsewhere");
+    d.click("environment-forget");
+    assert!(d.calls(cmd::ENVIRONMENT_FORGET).is_empty(), "it asks first");
+    d.click("environment-confirm");
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_FORGET),
+        [json!({"id":"b","expectedRevision":3,"fingerprint":"fb","confirmedVolume":"elsewhere-luna"})]
+    );
+
+    show(&mut d, "refusing");
+    d.click("environment-start");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_START, Err("No room.".into())));
     d.settle();
-    d.host.reconnect(2);
-    d.escape();
+    assert!(d.drawn("environment-why-0"));
+    d.click("environment-start");
+    let start = json!({"id":"c","expectedRevision":3,"fingerprint":"fc"});
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START), [start.clone(), start]);
+
+    show(&mut d, "halfway");
+    d.click("environment-finish-update");
     assert_eq!(d.name(), None);
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+    assert_eq!(d.calls(cmd::ENVIRONMENT_RECOVER), [json!({"id":"d","nonce":"n","candidateDigest":"new","expectedRevision":3})]);
+
+    show(&mut d, "silent");
+    d.click("environment-connect");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_ATTACH), [json!({"id":"e","expectedRevision":3})]);
 }
 
 #[gpui::test]
 #[cfg(debug_assertions)]
-fn changing_boards_keeps_open_dialogs_and_reserves_questions_per_target(cx: &mut TestAppContext) {
-    use crate::Host;
-    let mut d = open(cx);
-    d.new_chat();
-    let guest = FakeHost::new();
-    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
-    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
-    d.mailbox.attachment(1, "guest".into(), guest.clone());
+fn a_failed_environment_is_said_to_have_left_nothing_only_once_the_list_says_so(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    use std::time::Duration;
+    let mut d = environments_over(cx, &listing(json!([])), |host| host.defer(cmd::ENVIRONMENT_CREATE));
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
     d.settle();
-    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
-    for _ in 0..33 {
-        d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
+    d.host.fail(cmd::ENVIRONMENT_LIST, Some("The list is busy."));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("No room.".into())));
+    d.settle();
+    assert!(d.drawn("environment-why-0"), "why it was not made shows at once");
+    assert!(!d.drawn("environment-make") && !d.drawn("environment-drop"), "nobody knows yet what is left of it");
+    d.host.fail(cmd::ENVIRONMENT_LIST, None);
+    d.cx.executor().advance_clock(Duration::from_secs(3));
+    d.settle();
+    d.click("environment-make");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"fresh"}), json!({"name":"fresh"})]);
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("Still no room.".into())));
+    d.settle();
+    let asked = d.host.calls().len();
+    d.click("environment-drop");
+    assert_eq!(d.host.calls().len(), asked, "nothing of it is anywhere but in this window");
+    assert!(!d.drawn("environment-say") && d.drawn("environment-create"));
+}
+
+/// One that was half made and then removed or forgotten was there: it is
+/// gone from the list, not "not made".
+#[cfg(debug_assertions)]
+fn a_failed_making_ends_with_its_environment(cx: &mut TestAppContext, button: &'static str, command: &str, more: Value) {
+    use crate::panels::cmd;
+    let mut row =
+        json!({"id":"a","name":"work","volume":"work-luna","status":"Needs recovery","fingerprint":"fa","provisioning":"retryCreation"});
+    row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let failed = json!([{"serial":5,"id":null,"name":"work","phase":"creating","result":{"Err":"No room."},"reported":true}]);
+    let mut d = environments_over(cx, &listing(json!([row])), |host| {
+        host.answer(cmd::ENVIRONMENT_WORK, failed);
+        host.answer(command, listing(json!([])));
+    });
+    assert!(d.drawn("environment-why-0"), "the page has the reason");
+    if button == "environment-remove" {
+        d.click("environment-more");
     }
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
+    d.click(button);
+    d.host.answer(cmd::ENVIRONMENT_LIST, listing(json!([])));
+    d.click("environment-confirm");
+    assert_eq!(d.calls(command).len(), 1);
+    assert!(!d.drawn("environment-say") && d.drawn("environment-create"), "there is none left");
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(4));
     d.settle();
-    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
-    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
-    d.settle();
-    assert_eq!(d.name(), Some("new-chat"));
-    assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).docker_asks.len()), 33);
-    d.escape();
-    assert_eq!(d.name(), Some("docker-guard"));
+    assert!(!d.drawn("environment-say"), "nor does the core's record bring it back");
 }
 
 #[gpui::test]
 #[cfg(debug_assertions)]
-fn a_guard_answer_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.reconnect(1));
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
-    d.settle();
-    assert_eq!(d.name(), Some("docker-guard"));
-    d.host.reconnect(2);
-    d.click("docker-guard-allow");
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
+fn removing_a_half_made_environment_ends_its_failed_making(cx: &mut TestAppContext) {
+    let command = crate::panels::cmd::ENVIRONMENT_REMOVE;
+    a_failed_making_ends_with_its_environment(cx, "environment-remove", command, json!({"removable":true}));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn forgetting_a_half_made_environment_ends_its_failed_making(cx: &mut TestAppContext) {
+    let command = crate::panels::cmd::ENVIRONMENT_FORGET;
+    let more = json!({"status":"Cleanup blocked by a receipt or resource mismatch","forgetResources":["volume work-luna"]});
+    a_failed_making_ends_with_its_environment(cx, "environment-forget", command, more);
+}
+
+/// A right is taken back whatever became of the environment; none is given
+/// to one that is in no state to use it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn what_an_environment_may_use_is_taken_back_however_it_stands(cx: &mut TestAppContext) {
+    use crate::panels::cmd;
+    let network = "d".repeat(64);
+    let rows = listing(json!([{
+        "id":"a","name":"work","volume":"work-luna","fingerprint":"fa","removing":true,"statusRetry":true,
+        "status":"Docker guest state could not be verified as stopped. Retry.",
+        "hostRead":[r"D:\fixtures"],"networkJoins":[{"id":network,"name":"dev"}]
+    }]));
+    let mut d = environments_over(cx, &rows, |host| {
+        host.answer(cmd::ENVIRONMENT_HOST_READ, rows.clone());
+        host.answer(cmd::ENVIRONMENT_REVOKE_NETWORK, rows.clone());
+    });
+    assert!(!d.drawn("environment-folder-add"));
+    d.click("environment-folder-remove-0");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_HOST_READ), [json!({"id":"a","path":r"D:\fixtures","add":false})]);
+    d.click("environment-network-back-0");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_REVOKE_NETWORK), [json!({"id":"a","network":network})]);
 }
 
 /// What the dialog's control for `field` shows.
@@ -978,7 +1165,7 @@ fn a_folder_the_start_would_refuse_keeps_create_shut(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn trust_is_asked_and_written_only_when_ticked(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let v = d.new_chat();
     assert!(d.drawn("newchat-trust"));
     assert!(v.read_with(d.cx, |v, _| v.can_create()));
@@ -993,10 +1180,42 @@ fn trust_is_asked_and_written_only_when_ticked(cx: &mut TestAppContext) {
     assert_eq!(d.name(), None);
 }
 
+/// The page says what the core found of Claude Code's own rule: a folder
+/// trusted through another needs no tick, and where Luna cannot tell it does
+/// not say that Claude Code would ask.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn new_chat_says_what_a_folder_is_trusted_through(cx: &mut TestAppContext) {
+    // (answer, "through" is said, the box is there, a worktree can be made)
+    let cases = [
+        (json!("own"), false, false, true),
+        (json!({ "through": "C:/work" }), true, false, true),
+        (json!("asks"), false, true, false),
+        (json!("unknown"), false, true, false),
+        // A core from before the rule was known: no mark of its own.
+        (json!(false), false, true, false),
+        (json!(true), false, false, true),
+    ];
+    let mut d = open(cx);
+    for (answer, through, asked, worktree) in cases {
+        d.host.answer(cmd::CLAUDE_FOLDER_TRUSTED, answer.clone());
+        let v = d.new_chat();
+        assert_eq!(d.drawn("newchat-trust-through"), through, "{answer}");
+        assert_eq!(d.drawn("newchat-trust"), asked, "{answer}");
+        assert!(v.read_with(d.cx, |v, _| v.can_create()), "{answer}");
+        if !v.read_with(d.cx, |v, _| v.worktree) {
+            d.click("newchat-worktree");
+        }
+        assert_eq!(v.read_with(d.cx, |v, _| v.can_create()), worktree, "{answer}");
+        d.click("newchat-worktree");
+        d.escape();
+    }
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_ticked_trust_is_written_before_the_chat_exists(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     d.new_chat();
     d.click("newchat-trust");
     // Ticked, the worktree is fine.
@@ -1016,7 +1235,7 @@ fn a_ticked_trust_is_written_before_the_chat_exists(cx: &mut TestAppContext) {
 fn create_does_not_write_trust_to_a_replacement_relay(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
         host.reconnect(1);
-        host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
+        host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks"));
     });
     let before = chat_ids(&d.state());
     d.new_chat();
@@ -1024,7 +1243,7 @@ fn create_does_not_write_trust_to_a_replacement_relay(cx: &mut TestAppContext) {
     d.host.defer(cmd::CLAUDE_FOLDER_TRUSTED);
     d.drive("newchat", "create");
     d.host.reconnect(2);
-    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))), "Create is waiting on its own check");
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!("asks"))), "Create is waiting on its own check");
     d.settle();
     assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
     assert_eq!(chat_ids(&d.state()), before);
@@ -1072,10 +1291,10 @@ fn an_effort_nobody_chose_is_left_to_the_cli(cx: &mut TestAppContext) {
 }
 
 /// The first line passes no model, and reads as the files have it; the
-/// older models are listed only under "More…", after the main ones.
+/// older models are listed only under "Older", after the main ones.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn older_models_are_under_more_and_the_files_model_is_first(cx: &mut TestAppContext) {
+fn older_models_are_under_a_heading_and_the_files_model_is_first(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
     let entries = v.read_with(d.cx, |v, _| v.model_entries());
@@ -1237,7 +1456,7 @@ fn each_codex_setting_is_picked_and_passed_by_itself(cx: &mut TestAppContext) {
     assert_eq!(fields.map(|f| shown(&mut d, &v, f)), [Some("gpt-6".into()), Some("medium".into()), Some("on-request".into()), None, None]);
     assert_eq!(d.calls(cmd::CODEX_DEFAULTS).len(), 1);
     // The reviewer brings no approval or sandbox with it.
-    d.click("newchat-reviewer-auto_review");
+    d.choose("reviewer", "auto_review");
     assert!(d.drawn("newchat-back-reviewer") && !d.drawn("newchat-back-approval") && !d.drawn("newchat-back-sandbox"));
     d.click("newchat-create");
     let chat = codex_chat(&mut d);
@@ -1264,14 +1483,18 @@ fn the_network_goes_with_the_read_only_sandbox(cx: &mut TestAppContext) {
     assert!(!d.drawn("newchat-network"));
     v.update(d.cx, |v, cx| v.pick_network(true, cx));
     assert!(!v.read_with(d.cx, |v, _| v.codex.picked.network));
-    d.click("newchat-sandbox-read-only");
+    d.choose("sandbox", "read-only");
     d.click("newchat-network");
     assert!(v.read_with(d.cx, |v, _| v.codex.picked.network));
-    for other in ["newchat-sandbox-workspace-write", "newchat-back-sandbox"] {
-        d.click(other);
+    for back in [false, true] {
+        if back {
+            d.click("newchat-back-sandbox");
+        } else {
+            d.choose("sandbox", "workspace-write");
+        }
         assert!(!d.drawn("newchat-network"));
-        d.click("newchat-sandbox-read-only");
-        assert!(!v.read_with(d.cx, |v, _| v.codex.picked.network), "after {other}");
+        d.choose("sandbox", "read-only");
+        assert!(!v.read_with(d.cx, |v, _| v.codex.picked.network), "back: {back}");
         d.click("newchat-network");
     }
     d.click("newchat-create");
@@ -1408,18 +1631,18 @@ fn the_chosen_folder_is_in_view_and_a_click_scrolls_nothing(cx: &mut TestAppCont
     assert!(in_view(&mut d, "newchat-folder-0") && !in_view(&mut d, "newchat-folder-30"), "browsed to");
 }
 
-/// The folders stand in the order of what their rows read, whichever is
-/// chosen, so a click moves none of them.
+/// The folders stand by name, and those of one name by where they are,
+/// whichever is chosen, so a click moves none of them.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn choosing_a_folder_moves_no_row(cx: &mut TestAppContext) {
-    let paths = ["/work/zeta", "/work/Beta", "/home/omega", "/work/alpha"];
+    let paths = ["/work/zeta", "/work/Beta", "/home/agent/omega", "/work/alpha", "/home/agent/zeta"];
     let mut d = open_as(cx, |host| {
         host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&paths, Some("/work/zeta"))));
     });
     let v = d.new_chat();
-    let order = ["/home/omega", "/work/alpha", "/work/Beta", "/work/zeta"];
-    let rows = |d: &mut D<'_>| v.read_with(d.cx, |v, cx| v.folder_rows(cx).into_iter().map(|(_, path)| path).collect::<Vec<_>>());
+    let order = ["/work/alpha", "/work/Beta", "/home/agent/omega", "/home/agent/zeta", "/work/zeta"];
+    let rows = |d: &mut D<'_>| v.read_with(d.cx, |v, cx| v.folder_rows(cx).into_iter().map(|row| row.path).collect::<Vec<_>>());
     assert_eq!(rows(&mut d), order);
     for (row, path) in ["newchat-folder-0", "newchat-folder-1", "newchat-folder-2"].into_iter().zip(order) {
         d.click(row);
@@ -1437,7 +1660,7 @@ fn a_last_folder_not_in_the_list_keeps_its_row(cx: &mut TestAppContext) {
     });
     let v = d.new_chat();
     d.click_folder(&v, "/work/z");
-    let rows = v.read_with(d.cx, |v, cx| v.folder_rows(cx).into_iter().map(|(_, path)| path).collect::<Vec<_>>());
+    let rows = v.read_with(d.cx, |v, cx| v.folder_rows(cx).into_iter().map(|row| row.path).collect::<Vec<_>>());
     assert_eq!(rows, ["/work/a", "/work/last", "/work/z"]);
 }
 
@@ -1453,7 +1676,7 @@ fn a_mode_no_file_sets_is_shown_as_not_chosen(cx: &mut TestAppContext) {
     v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
     d.settle();
     assert_eq!(shown(&mut d, &v, "perm").as_deref(), Some("acceptEdits"));
-    d.click("newchat-perm-acceptEdits");
+    d.choose("perm", "acceptEdits");
     assert!(d.drawn("newchat-back-perm"));
     let before = chat_ids(&d.state());
     d.click("newchat-create");
@@ -1486,6 +1709,195 @@ fn a_config_luna_cannot_read_is_said_and_nothing_passed_for_it(cx: &mut TestAppC
     assert_eq!((chat.approval, chat.sandbox), (None, None));
 }
 
+/// While the core cannot read Luna's own settings it tells no accounts and
+/// starts nothing: the page says what the banner does, reads nothing, and is
+/// there as the file reads, also where the accounts had come before.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn luna_settings_that_do_not_read_are_said_in_place_of_the_page(cx: &mut TestAppContext) {
+    use crate::host::{cmd as host_cmd, event};
+    let refused = Some("Luna cannot read its settings");
+    let mut d = open_as(cx, |host| demo::new_chat(host, "dialog-new-chat-settings-unread"));
+    let v = d.new_chat();
+    let gone = |d: &mut D<'_>| {
+        assert!(d.drawn("newchat-settings-unread"));
+        for id in ["newchat-say", "newchat-folder-0", "newchat-model", "newchat-wants"] {
+            assert!(!d.drawn(id), "{id}");
+        }
+        let banner = d.view.read_with(d.cx, |w, cx| w.banner.read(cx).unread_text(cx));
+        assert_eq!(v.read_with(d.cx, |v, _| (v.settings_unread.clone(), v.can_create())), (banner, false));
+    };
+    gone(&mut d);
+    assert!(d.host.calls_of(cmd::CLAUDE_MODELS).is_empty(), "nothing is asked for");
+
+    let reads = |d: &mut D<'_>| {
+        d.host.fail(host_cmd::LIST_ACCOUNTS, None);
+        d.host.answer(host_cmd::SETTINGS_UNREAD, json!(null));
+        assert!(d.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+        d.settle();
+        assert!(!d.drawn("newchat-settings-unread") && d.drawn("newchat-say"));
+        assert!(v.read_with(d.cx, |v, _| v.can_create()));
+    };
+    reads(&mut d);
+    let asked = d.host.calls_of(cmd::CLAUDE_MODELS).len();
+    d.host.fail(host_cmd::LIST_ACCOUNTS, refused);
+    assert!(d.mailbox.event(event::SETTINGS_UNREAD, crate::demo::settings_gone()));
+    d.settle();
+    gone(&mut d);
+    reads(&mut d);
+    assert_eq!(d.host.calls_of(cmd::CLAUDE_MODELS).len(), asked + 1, "the models, refused meanwhile, are asked for again");
+}
+
+/// What the page says the chat will be.
+fn said(d: &mut D<'_>, v: &Entity<super::NewChat>) -> String {
+    v.read_with(d.cx, |v, cx| v.said(cx)).expect("an account is chosen").0
+}
+
+/// The sentence follows what is picked on the page and what the page found
+/// out of the folder.
+#[gpui::test]
+fn the_sentence_says_what_the_page_has(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    let says = said(&mut d, &v);
+    assert!(says.ends_with("changes files by itself and asks before commands that do more.") && !says.contains("worktree"), "{says}");
+    d.drive("newchat", "worktree on");
+    assert!(said(&mut d, &v).contains(", in a git worktree of its own."));
+    d.host.answer(cmd::CHAT_FOLDER_CHECK, json!({ "refusal": null, "inGit": false }));
+    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
+    d.settle();
+    d.drive("newchat", "worktree on");
+    assert!(!said(&mut d, &v).contains("worktree"), "none can be made there");
+    // Codex: the sandbox, its network, and who is asked.
+    d.drive("newchat", "account 2");
+    d.drive("newchat", "sandbox read-only");
+    assert!(said(&mut d, &v).ends_with("only reads files, and asks for more."), "{}", said(&mut d, &v));
+    d.drive("newchat", "network on");
+    d.drive("newchat", "reviewer user");
+    assert!(said(&mut d, &v).ends_with("only reads files but reaches the network, and asks you for more."));
+    d.drive("newchat", "sandbox workspace-write");
+    d.drive("newchat", "approval never");
+    assert!(said(&mut d, &v).ends_with("writes inside its folder and temp, and never asks."), "{}", said(&mut d, &v));
+}
+
+/// What the files add to a mode is said with it, and a mode under another key
+/// is said as what it is, though no control shows it.
+#[gpui::test]
+fn the_sentence_says_what_the_files_let_the_chat_do(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        let mut claude = demo::claude_defaults();
+        claude["allowRules"] = json!(true);
+        host.answer(cmd::CLAUDE_DEFAULTS, claude);
+    });
+    let v = d.new_chat();
+    assert!(said(&mut d, &v).ends_with("asks before commands that do more, except what its rules allow."));
+    let mut codex = demo::codex_defaults();
+    codex["workspaceWrite"] = json!({ "folders": 2, "network": true });
+    let set = |value: &str| json!({ "value": value, "source": "account", "key": "default_permissions" });
+    for (sandbox, says) in [
+        (set(":danger-full-access"), "has no sandbox."),
+        (set("web-build"), "goes by Codex's profile web-build, and asks for more."),
+        (
+            json!({ "value": "workspace-write", "source": "account" }),
+            "writes inside its folder and temp and in 2 more folders and reaches the network, and asks for more.",
+        ),
+    ] {
+        codex["sandbox"] = sandbox;
+        d.host.answer(cmd::CODEX_DEFAULTS, codex.clone());
+        d.drive("newchat", "account 1");
+        d.drive("newchat", "account 2");
+        assert!(said(&mut d, &v).ends_with(says), "{} for {says}", said(&mut d, &v));
+    }
+    // A core from before this was told does not say that nothing is added.
+    codex.as_object_mut().unwrap().remove("workspaceWrite");
+    d.host.answer(cmd::CODEX_DEFAULTS, codex);
+    d.drive("newchat", "account 1");
+    d.drive("newchat", "account 2");
+    assert!(said(&mut d, &v).ends_with("and temp and whatever its settings add, and asks for more."));
+    // Command rules, on picks too, which they go over.
+    let mut rules = demo::codex_defaults();
+    rules["trustOpen"] = json!(true);
+    for allow in [json!(true), json!(null)] {
+        rules["allowRules"] = allow;
+        d.host.answer(cmd::CODEX_DEFAULTS, rules.clone());
+        d.drive("newchat", "account 1");
+        d.drive("newchat", "account 2");
+        d.drive("newchat", "sandbox read-only");
+        let says = said(&mut d, &v);
+        assert!(says.contains(" only reads files, and asks for more, except what its rules allow. This holds until "), "{says}");
+    }
+}
+
+/// A model is only asked for where the CLI's own list is without it.
+#[gpui::test]
+fn the_sentence_asks_for_a_model_only_past_the_clis_own_list(cx: &mut TestAppContext) {
+    let model = |id: &str| {
+        let mut defaults = demo::claude_defaults();
+        defaults["model"] = json!({ "value": id, "source": "account" });
+        defaults
+    };
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_DEFAULTS, model("claude-opus-4-1")));
+    let v = d.new_chat();
+    assert!(said(&mut d, &v).contains("It asks for claude-opus-4-1 "));
+    assert!(v.read_with(d.cx, |v, _| v.unlisted()));
+    d.host.answer(cmd::CLAUDE_DEFAULTS, model("claude-haiku-4-5-20251001"));
+    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
+    d.settle();
+    assert!(said(&mut d, &v).contains("It runs Haiku 4.5 "), "{}", said(&mut d, &v));
+    d.escape();
+    // The core's stand-in where the CLI gave no list.
+    let aliases = json!([{ "slug": "opus", "modelId": null, "displayName": "Opus", "efforts": ["low"], "more": false }]);
+    d.host.answer(cmd::CLAUDE_MODELS, aliases);
+    d.host.answer(cmd::CLAUDE_DEFAULTS, model("claude-opus-5-6"));
+    let v = d.new_chat();
+    assert!(said(&mut d, &v).contains("It runs claude-opus-5-6 "), "{}", said(&mut d, &v));
+    assert!(!v.read_with(d.cx, |v, _| v.unlisted()));
+}
+
+/// Where a file did not read, what the others set may not be what goes: only
+/// what is picked on the page is told as the chat's.
+#[gpui::test]
+fn the_sentence_leaves_open_what_an_unread_file_may_set(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        let mut claude = demo::claude_defaults();
+        claude["unread"] = json!("C:\\work\\parser\\.claude\\settings.json");
+        host.answer(cmd::CLAUDE_DEFAULTS, claude);
+        let mut codex = demo::codex_defaults();
+        codex["unread"] = json!("C:\\work\\parser\\.codex\\config.toml");
+        codex["sandbox"] = json!({ "value": "read-only", "source": "account" });
+        host.answer(cmd::CODEX_DEFAULTS, codex);
+    });
+    let v = d.new_chat();
+    let says = said(&mut d, &v);
+    assert!(says.ends_with("It runs the model Claude Code picks and goes by permissions Luna could not read."), "{says}");
+    d.drive("newchat", "perm default");
+    assert!(said(&mut d, &v).ends_with("asks before edits and commands that do more than read, except what its rules allow."));
+    d.drive("newchat", "account 2");
+    assert!(said(&mut d, &v).ends_with("goes by sandbox settings Luna could not read."), "{}", said(&mut d, &v));
+    d.drive("newchat", "sandbox workspace-write");
+    assert!(said(&mut d, &v).ends_with(" temp and whatever its settings add except what its rules allow."));
+}
+
+/// A box ticked before there is a folder is the person's word for this chat;
+/// from one folder to another the boxes start afresh.
+#[gpui::test]
+fn a_box_changed_before_the_folder_is_chosen_stays(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&["/work/a", "/work/b"], None)));
+    });
+    let v = d.new_chat();
+    let (folder, before) = v.read_with(d.cx, |v, _| (v.folder.clone(), v.tools));
+    assert_eq!(folder, "");
+    d.drive("newchat", if before { "tools off" } else { "tools on" });
+    let tools = |d: &mut D<'_>, path: &str| {
+        v.update(d.cx, |v, cx| v.choose_folder(path, cx));
+        d.settle();
+        v.read_with(d.cx, |v, _| v.tools)
+    };
+    assert_eq!(tools(&mut d, "/work/a"), !before);
+    assert_eq!(tools(&mut d, "/work/b"), before);
+}
+
 /// A chat's picks, its trust choice and its session survive a reload, and a
 /// setting left to the CLI stays so.
 #[cfg(debug_assertions)]
@@ -1500,7 +1912,7 @@ fn a_chats_settings_are_the_same_after_a_reload(cx: &mut TestAppContext) {
         d.drive("newchat", "account 2");
         assert!(d.drawn("newchat-trust"));
         d.click("newchat-trust");
-        d.click("newchat-sandbox-read-only");
+        d.choose("sandbox", "read-only");
         d.click("newchat-create");
         let chat = codex_chat(&mut d);
         assert_eq!(serde_json::to_value(&chat.codex_trust).unwrap(), project);
@@ -1684,6 +2096,7 @@ fn a_guest_without_a_codex_sandbox_opens_the_dialog_before_quick_chat_creates_an
         assert!(v.worktree, "keep the saved worktree option");
         assert!(v.tools, "keep the saved tools option");
         assert!(!v.can_create(), "Codex's own is known to be sandboxed");
+        assert!(v.said(cx).unwrap().0.ends_with("has a sandbox that Docker blocks."));
         v.pick("sandbox", Some("read-only"), cx);
         assert_eq!(v.codex.picked.sandbox, None);
         v.pick("sandbox", Some("danger-full-access"), cx);
@@ -1717,14 +2130,14 @@ fn an_unknown_guest_probe_keeps_the_codex_sandbox_choices_enabled(cx: &mut TestA
     });
 }
 
-/// "back to …" under a control changed here puts back what the files said.
+/// "Back to …" beside a control changed here puts back what the files said.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_changed_control_offers_the_way_back(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
     assert!(!d.drawn("newchat-back-perm"));
-    d.click("newchat-perm-plan");
+    d.choose("perm", "plan");
     assert!(d.drawn("newchat-back-perm"));
     d.click("newchat-back-perm");
     assert_eq!(v.read_with(d.cx, |v, _| v.claude.picked.perm.clone()), None);
@@ -1732,36 +2145,38 @@ fn a_changed_control_offers_the_way_back(cx: &mut TestAppContext) {
     assert!(!d.drawn("newchat-back-perm"));
     // Codex's go back each by itself.
     d.drive("newchat", "account 2");
-    d.click("newchat-approval-never");
-    d.click("newchat-sandbox-workspace-write");
+    d.choose("approval", "never");
+    d.choose("sandbox", "workspace-write");
     d.click("newchat-back-approval");
     let s = v.read_with(d.cx, |v, _| v.codex.picked.clone());
     assert_eq!((s.approval, s.sandbox.as_deref()), (None, Some("workspace-write")));
 }
 
-/// The boxes flipped: "back to …" undoes it, "keep for this folder" makes it
-/// the folder's start, and a start that is Settings' anyway goes back to
-/// following Settings.
+/// A box flipped: "Back" undoes it, "Keep for …" makes it how that box starts
+/// in the folder and leaves the other's start alone, and a start that is
+/// Settings' anyway goes back to following Settings.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn the_boxes_go_back_or_are_kept_for_the_folder(cx: &mut TestAppContext) {
+fn each_box_goes_back_or_is_kept_for_the_folder_by_itself(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
     let start = |d: &mut D<'_>| {
         d.state().folders.iter().find(|f| f.path == r"C:\work\parser").and_then(|f| f.start.clone()).map(|s| (s.worktree, s.tools))
     };
     assert_eq!(start(&mut d), Some((false, true)), "the fixture's own start");
-    assert!(!d.drawn("newchat-boxes-keep"));
+    assert!(!d.drawn("newchat-keep-worktree") && !d.drawn("newchat-keep-tools"));
     d.click("newchat-worktree");
-    d.click("newchat-boxes-back");
+    assert!(!d.drawn("newchat-keep-tools"), "that box is as it starts");
+    d.click("newchat-back-worktree");
     assert!(!v.read_with(d.cx, |v, _| v.worktree), "back to the folder's start");
-    d.click("newchat-worktree");
-    d.click("newchat-boxes-keep");
-    assert_eq!(start(&mut d), Some((true, true)));
-    assert!(!d.drawn("newchat-boxes-keep"), "nothing flipped any more");
-    // Settings' own start (worktree on, tools off) kept: the folder follows Settings.
     d.click("newchat-tools");
-    d.click("newchat-boxes-keep");
+    d.click("newchat-worktree");
+    d.click("newchat-keep-worktree");
+    assert_eq!(start(&mut d), Some((true, true)), "the flip of the other box is this chat's alone");
+    assert!(!d.drawn("newchat-keep-worktree") && d.drawn("newchat-keep-tools"));
+    assert!(!v.read_with(d.cx, |v, _| v.tools), "and stays");
+    // Settings' own start (worktree on, tools off) kept: the folder follows Settings.
+    d.click("newchat-keep-tools");
     assert_eq!(start(&mut d), None);
 }
 
@@ -1859,7 +2274,7 @@ fn new_and_quick_chat_require_a_folder_choice_on_both_targets(cx: &mut TestAppCo
             } else {
                 assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
                 assert!(d.drawn("newchat-choose-folder"));
-                assert!(!d.drawn("newchat-trust") && !d.drawn("newchat-worktree") && !d.drawn("newchat-tools"));
+                assert!(!d.drawn("newchat-trust") && !d.drawn("newchat-worktree"), "both are the folder's");
                 d.drive("newchat", "create");
                 assert_eq!(d.name(), Some("new-chat"));
                 d.escape();
@@ -1997,7 +2412,7 @@ fn quick_fallback_keeps_the_catalog_that_checked_trust(cx: &mut TestAppContext) 
     d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
     d.settle();
     assert_eq!(d.state().focus_target(), Some(guest.binding().target));
-    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))));
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!("asks"))));
     d.settle();
     let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("no fallback") };
     assert!(dialog.read_with(d.cx, |v, cx| !v.accounts(cx).is_empty()));
@@ -2097,7 +2512,7 @@ fn saved_guest_focus_without_models_blocks_both_new_chat_commands(cx: &mut TestA
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn the_quick_chat_leaves_trust_to_the_dialog(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let before = chat_ids(&d.state());
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -2119,9 +2534,11 @@ fn a_quick_chat_that_fails_falls_back_to_the_dialog_with_the_reason(cx: &mut Tes
     assert!(d.drawn("newchat-refusal"));
 }
 
-/// A signed-out account is marked in the picker; one not yet asked about is not.
+/// A signed-out account is said to be so, with the way to sign it in; one
+/// signed in is not.
+#[cfg(debug_assertions)]
 #[gpui::test]
-fn the_picker_marks_signed_out_accounts(cx: &mut TestAppContext) {
+fn an_account_that_is_not_signed_in_is_said_to_be_so(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
         host.answer(
             crate::status::cmd::ACCOUNT_LIMITS,
@@ -2132,13 +2549,19 @@ fn the_picker_marks_signed_out_accounts(cx: &mut TestAppContext) {
     d.cx.executor().advance_clock(std::time::Duration::from_secs(5));
     d.settle();
     let v = d.new_chat();
-    let accounts = d.models.workspace.read_with(d.cx, |w, _| w.accounts().unwrap().to_vec());
-    let labels: Vec<String> = v.read_with(d.cx, |v, cx| accounts.iter().map(|a| v.account_label(a, cx)).collect());
-    assert_eq!(labels, ["Claude Code · work", "Codex · personal · signed out"]);
+    v.read_with(d.cx, |v, _| assert_eq!(v.account.as_ref().unwrap().provider, Provider::Claude));
+    assert!(!d.drawn("newchat-signed-out"));
+    d.click("newchat-account-1");
+    assert!(d.drawn("newchat-signed-out"));
+    let accounts = d.calls(crate::cmd::LIST_ACCOUNTS).len();
+    d.click("newchat-signin");
+    assert_eq!(d.name(), None);
+    assert!(d.calls(crate::cmd::LIST_ACCOUNTS).len() > accounts, "Accounts is up and reads its list");
 }
 
 /// An account whose every limits ask failed is not said to be signed out:
 /// nothing said so.
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn a_failed_limits_ask_is_no_sign_out(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
@@ -2147,10 +2570,11 @@ fn a_failed_limits_ask_is_no_sign_out(cx: &mut TestAppContext) {
     });
     d.cx.executor().advance_clock(std::time::Duration::from_secs(5));
     d.settle();
-    let v = d.new_chat();
-    let accounts = d.models.workspace.read_with(d.cx, |w, _| w.accounts().unwrap().to_vec());
-    let labels: Vec<String> = v.read_with(d.cx, |v, cx| accounts.iter().map(|a| v.account_label(a, cx)).collect());
-    assert_eq!(labels, ["Claude Code · work", "Codex · personal"]);
+    d.new_chat();
+    for account in ["newchat-account-0", "newchat-account-1"] {
+        d.click(account);
+        assert!(!d.drawn("newchat-signed-out"), "{account}");
+    }
 }
 
 /// A dialog opened before the accounts are listed takes the last account
@@ -2331,6 +2755,14 @@ fn a_peeks_delete_asks_and_cancel_gives_the_peek_back_its_keyboard(cx: &mut Test
     assert!(d.state().find("c-notes").is_some());
     assert!(d.calls(cmd::DELETE_SESSION).is_empty());
     assert!(peek_has_it(&mut d), "back in the peek's frame");
+    // Also after clicks on the title bar, which give the window's frame the focus.
+    d.click("peek-menu");
+    d.click("menu-delete");
+    d.click("title-menu");
+    d.click("title-menu");
+    d.click("delete-cancel");
+    assert_eq!(d.name(), None);
+    assert!(peek_has_it(&mut d), "back in the peek's frame, not the window's");
     d.cx.simulate_keystrokes("escape");
     d.settle();
     assert_eq!(d.state().peek, None, "Esc closed the peek");
@@ -2351,6 +2783,7 @@ fn closing_before_a_fresh_receipt_cancels_the_start(cx: &mut TestAppContext) {
     d.host.defer(ENVIRONMENT_LIST);
     d.new_chat();
     d.drive("newchat", "target work");
+    d.drive("newchat", "start");
     assert!(guest.workspace.read_with(d.cx, |w, _| w.frozen()));
     assert_eq!(d.calls(ENVIRONMENT_LIST).last(), Some(&json!({"checkStatus":true,"id":"b".repeat(32)})));
     d.escape();
@@ -2424,9 +2857,9 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |h| h.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |h| h.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let (guest, models) = chat_target(&mut d, false);
-    guest.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
+    guest.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks"));
     let first = d.new_chat();
     d.drive("newchat", "trust");
     d.drive("newchat", "model claude-haiku-4-5");
@@ -2564,7 +2997,7 @@ fn new_chat_shares_the_sidebar_start_and_recovers_after_a_failed_reply(cx: &mut 
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn sidebar_shows_start_from_settings_even_when_the_panel_closes(cx: &mut TestAppContext) {
+fn sidebar_shows_start_from_environments_even_when_the_panel_closes(cx: &mut TestAppContext) {
     use crate::{
         Host,
         panels::{cmd::ENVIRONMENT_START, drive},
@@ -2575,7 +3008,7 @@ fn sidebar_shows_start_from_settings_even_when_the_panel_closes(cx: &mut TestApp
     d.cx.update(|window, cx| crate::focus_target(models, Some("c-parser"), window, cx));
     d.settle();
     let pending = "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-starting";
-    for (verb, rest) in [("panel", "settings"), ("environment", "start work"), ("panel", "close")] {
+    for (verb, rest) in [("panel", "environments"), ("environment", "start work"), ("panel", "close")] {
         d.cx.update(|window, cx| assert!(drive(verb, rest, window, cx)));
         d.settle();
     }
@@ -2599,7 +3032,7 @@ fn start_from_new_chat_waits_for_both_coordinator_and_attachment(cx: &mut TestAp
     let dialog = d.new_chat();
     assert!(!dialog.read_with(d.cx, |v, _| v.can_create()));
     assert!(d.calls(ENVIRONMENT_START).is_empty());
-    d.drive("newchat", "target work");
+    d.drive("newchat", "start");
     #[cfg(debug_assertions)]
     assert!(d.drawn("env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-starting"));
     assert_eq!(d.calls(ENVIRONMENT_START), [json!({"id":"b".repeat(32),"expectedRevision":7,"fingerprint":"fp"})]);
@@ -2625,11 +3058,13 @@ fn failed_and_canceled_start_never_create_or_reopen_a_chat(cx: &mut TestAppConte
     let original = models.workspace.read_with(d.cx, |w, _| chat_ids(&w.state));
     d.new_chat();
     d.drive("newchat", "target work");
+    d.drive("newchat", "start");
     assert!(d.host.resolve(ENVIRONMENT_START, Err("no engine".into())));
     d.settle();
     let Some(Dialog::NewChat(v)) = d.dialog() else { panic!() };
     assert!(v.read_with(d.cx, |v, cx| !v.can_create() && v.target_description(cx).contains("no engine")));
-    d.drive("newchat", "target work");
+    d.drive("newchat", "start");
+    assert_eq!(d.calls(ENVIRONMENT_START).len(), 2, "tried again");
     d.escape();
     assert!(d.host.resolve(ENVIRONMENT_START, Ok(rows)));
     d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
@@ -2637,6 +3072,366 @@ fn failed_and_canceled_start_never_create_or_reopen_a_chat(cx: &mut TestAppConte
     assert_eq!(d.name(), None);
     assert!(models.workspace.read_with(d.cx, |w, _| !w.frozen() && chat_ids(&w.state) == original));
     assert!(d.state().new_chat.last_environment.is_none());
+}
+
+/// It changed between the look and the Start (stopped in Docker, say): it is
+/// asked once more by what the list says now, as its page does, and no more.
+#[gpui::test]
+fn a_start_of_an_environment_that_changed_is_asked_once_more(cx: &mut TestAppContext) {
+    use crate::panels::cmd::{ENVIRONMENT_LIST, ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (guest, _, mut rows) = stopped_target(&mut d);
+    d.new_chat();
+    d.drive("newchat", "target work");
+    d.drive("newchat", "start");
+    rows["revision"] = 8.into();
+    rows["environments"][0]["fingerprint"] = "newer".into();
+    d.host.answer(ENVIRONMENT_LIST, rows);
+    for _ in 0..2 {
+        assert!(d.host.resolve(ENVIRONMENT_START, Err(crate::ENVIRONMENT_CHANGED.into())));
+        d.settle();
+    }
+    let asked = |revision: u64, fingerprint: &str| json!({"id":"b".repeat(32),"expectedRevision":revision,"fingerprint":fingerprint});
+    assert_eq!(d.calls(ENVIRONMENT_START), [asked(7, "fp"), asked(8, "newer")]);
+    assert!(guest.calls_of(ENVIRONMENT_START).is_empty());
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!() };
+    assert!(v.read_with(d.cx, |v, cx| v.target_description(cx).contains("changed")));
+}
+
+/// A stopped environment is only looked at by choosing it: its Start starts
+/// it, and once it runs the page is its folders and accounts.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn choosing_a_stopped_environment_starts_nothing_and_its_start_does(cx: &mut TestAppContext) {
+    use crate::{
+        Host,
+        panels::cmd::{ENVIRONMENT_LIST, ENVIRONMENT_START},
+    };
+    let mut d = open(cx);
+    let (guest, _, rows) = stopped_target(&mut d);
+    d.new_chat();
+    let asked = d.calls(ENVIRONMENT_LIST).len();
+    d.click("newchat-target-1");
+    assert!(d.drawn("newchat-stopped") && d.drawn("newchat-start"));
+    assert_eq!(d.calls(ENVIRONMENT_LIST).len(), asked, "nothing was asked of it");
+    assert!(d.calls(ENVIRONMENT_START).is_empty());
+    // Back on This PC there is nothing to undo.
+    d.click("newchat-target-0");
+    assert!(d.drawn("newchat-folder-0") && !d.drawn("newchat-start"));
+    d.click("newchat-target-1");
+    d.click("newchat-start");
+    assert_eq!(d.calls(ENVIRONMENT_START).len(), 1);
+    assert!(d.drawn("newchat-starting") && !d.drawn("newchat-start"));
+    assert!(d.host.resolve(ENVIRONMENT_START, Ok(rows)));
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    assert!(d.drawn("newchat-folder-0"));
+}
+
+/// A place chosen by the keyboard keeps it on the fresh page, where Enter is
+/// that place's and starts no chat.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_keyboard_stays_on_the_place_it_chose(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    chat_target(&mut d, false);
+    d.new_chat();
+    let on = |d: &mut D<'_>| {
+        let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("the page is gone") };
+        d.cx.update(|window, cx| v.read(cx).focused(window, cx))
+    };
+    let mut steps = 0;
+    while on(&mut d).as_deref() != Some("newchat-target-1") {
+        d.press("tab");
+        steps += 1;
+        assert!(steps < 60, "no way to the second place");
+    }
+    d.press("enter");
+    assert_eq!(on(&mut d).as_deref(), Some("newchat-target-1"));
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!() };
+    assert!(v.read_with(d.cx, |v, _| v.can_create()), "Enter could start a chat here");
+    d.press("enter");
+    assert_eq!(d.name(), Some("new-chat"), "and did not");
+}
+
+/// An environment that did not start says why, tries again, and leads to
+/// its page in Environments; New chat is back, as it was left, as that goes.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_environment_in_trouble_leads_to_where_it_is_handled(cx: &mut TestAppContext) {
+    use crate::{Host, panels::cmd::ENVIRONMENT_START};
+    let mut d = open(cx);
+    d.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(960.)));
+    let (guest, _, _) = stopped_target(&mut d);
+    d.new_chat();
+    d.click("newchat-target-1");
+    d.click("newchat-start");
+    assert!(d.host.resolve(ENVIRONMENT_START, Err("no engine".into())));
+    d.settle();
+    assert!(d.drawn("newchat-start-failed") && d.drawn("newchat-open-place"));
+    d.click("newchat-start");
+    assert_eq!(d.calls(ENVIRONMENT_START).len(), 2, "Try again");
+    assert!(d.host.resolve(ENVIRONMENT_START, Err("no engine".into())));
+    d.settle();
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2}));
+    d.settle();
+    assert!(!d.drawn("newchat-start"), "one that is down is not started from here");
+    d.click("newchat-open-place");
+    assert_eq!(d.name(), None);
+    assert!(d.cx.update(|_, cx| crate::panels::environments_open(cx)));
+    assert!(d.drawn("environment-say"));
+    d.click("environments-close");
+    assert_eq!(d.name(), Some("new-chat"));
+    assert!(d.drawn("newchat-open-place"));
+}
+
+/// Tab goes round the dialog's controls, every one of them, and never out of
+/// it into the window below; Shift+Tab goes back the same way.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn tab_goes_round_every_control_and_stays_in_the_dialog(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    d.drive("newchat", "account 2");
+    d.drive("newchat", "sandbox read-only");
+    let on = |d: &mut D<'_>| d.cx.update(|window, cx| v.read(cx).focused(window, cx));
+    assert_eq!(on(&mut d), None, "nothing is ringed as it opens");
+    let mut round = Vec::new();
+    for _ in 0..60 {
+        d.press("tab");
+        round.push(on(&mut d).expect("the keyboard is on something of the dialog's"));
+    }
+    let len = round.iter().skip(1).position(|at| *at == round[0]).expect("it comes round") + 1;
+    let first = &round[..len];
+    assert_eq!(&round[len..2 * len], first, "and round again the same way");
+    for control in [
+        "newchat-close",
+        "newchat-browse",
+        "newchat-folder-1",
+        "newchat-add-account",
+        "newchat-account-1",
+        "newchat-model",
+        "newchat-at-effort",
+        "newchat-sandbox",
+        "newchat-back-sandbox",
+        "newchat-network",
+        "newchat-approval",
+        "newchat-reviewer",
+        "newchat-worktree",
+        "newchat-tools",
+        "newchat-cancel",
+        "newchat-create",
+    ] {
+        assert!(first.iter().any(|at| at == control), "{control} is out of the keyboard's reach: {first:?}");
+    }
+    // In the order the page is drawn in.
+    let place = |control: &str| first.iter().position(|at| at == control).unwrap();
+    let down = [
+        "newchat-folder-1",
+        "newchat-account-1",
+        "newchat-model",
+        "newchat-at-effort",
+        "newchat-sandbox",
+        "newchat-back-sandbox",
+        "newchat-tools",
+        "newchat-create",
+    ];
+    assert!(down.windows(2).all(|two| place(two[0]) < place(two[1])), "{first:?}");
+    let last = on(&mut d).unwrap();
+    d.press("tab");
+    d.press("shift-tab");
+    assert_eq!(on(&mut d).unwrap(), last);
+}
+
+/// Backwards from the page as it opens too, several keys within one frame
+/// included, as a held key sends them.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn shift_tab_from_the_fresh_page_stays_in_it(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    d.drive("newchat", "perm plan");
+    d.drive("keys", "shift-tab shift-tab shift-tab");
+    let on = |d: &mut D<'_>| d.cx.update(|window, cx| v.read(cx).focused(window, cx));
+    assert_eq!(on(&mut d).as_deref(), Some("newchat-tools"), "Start chat, Cancel, then the last of the page");
+    for _ in 0..40 {
+        d.press("shift-tab");
+        assert!(on(&mut d).is_some());
+    }
+}
+
+/// Enter is the control's that the keyboard is on; after a click with the
+/// mouse it starts the chat, whatever was clicked.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn enter_is_the_control_s_by_the_keyboard_and_starts_the_chat_after_a_click(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    let before = chat_ids(&d.state());
+    let to = |d: &mut D<'_>, control: &str| {
+        for _ in 0..80 {
+            d.press("tab");
+            if d.cx.update(|window, cx| v.read(cx).focused(window, cx)).as_deref() == Some(control) {
+                return;
+            }
+        }
+        panic!("no way to {control}");
+    };
+    to(&mut d, "newchat-tools");
+    let tools = v.read_with(d.cx, |v, _| v.tools);
+    d.press("enter");
+    assert_ne!(v.read_with(d.cx, |v, _| v.tools), tools, "the box was ticked");
+    assert_eq!((d.name(), chat_ids(&d.state())), (Some("new-chat"), before.clone()), "and no chat made");
+    // A list: opened, gone through and picked from by the keyboard, which is then back on its face.
+    to(&mut d, "newchat-perm");
+    d.press("enter");
+    assert_eq!(v.read_with(d.cx, |v, _| v.menu), Some("perm"));
+    d.press("down");
+    d.press("down");
+    d.press("up");
+    d.press("enter");
+    assert_eq!(v.read_with(d.cx, |v, _| (v.menu, v.claude.picked.perm.clone())), (None, Some("acceptEdits".into())));
+    assert_eq!(d.cx.update(|window, cx| v.read(cx).focused(window, cx)).as_deref(), Some("newchat-perm"));
+    // The way back goes as it is used, and the keyboard does not go with it.
+    to(&mut d, "newchat-back-perm");
+    d.press("enter");
+    assert_eq!(d.cx.update(|window, cx| v.read(cx).focused(window, cx)).as_deref(), Some("newchat-perm"));
+    // The arrows go through the folders, and Enter takes the one they are on.
+    to(&mut d, "newchat-folder-1");
+    d.press("up");
+    let first = v.read_with(d.cx, |v, cx| v.folder_rows(cx)[0].path.clone());
+    d.press("enter");
+    assert_eq!(v.read_with(d.cx, |v, _| v.folder.clone()), first);
+    assert_eq!(chat_ids(&d.state()), before);
+    d.click("newchat-tools");
+    d.press("enter");
+    assert_eq!(d.name(), None);
+    assert_eq!(chat_ids(&d.state()).len(), before.len() + 1);
+}
+
+/// Esc closes the open list, then the dialog, also once the control the
+/// mouse was on has gone from the page.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn esc_closes_the_list_first_and_reaches_the_dialog_after_a_link_goes(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    d.choose("perm", "plan");
+    d.click("newchat-back-perm");
+    d.click("newchat-model");
+    d.press("escape");
+    assert_eq!((v.read_with(d.cx, |v, _| v.menu), d.name()), (None, Some("new-chat")));
+    d.click("newchat-worktree");
+    d.click("newchat-back-worktree");
+    d.press("escape");
+    assert_eq!(d.name(), None);
+}
+
+/// A press on an open list's face closes it, and one elsewhere does too.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_press_on_the_face_or_elsewhere_closes_the_list(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    for off in ["newchat-model", "newchat-say"] {
+        d.click("newchat-model");
+        assert!(d.drawn("newchat-model-list"));
+        d.click(off);
+        assert_eq!(v.read_with(d.cx, |v, _| v.menu), None, "{off}");
+    }
+}
+
+/// A model in the settings that its CLI no longer lists is said to be one:
+/// the CLI may put another in its place. One it lists is not.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_model_the_cli_no_longer_lists_is_said_to_be_one(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        let mut codex = demo::codex_defaults();
+        codex["model"] = json!({ "value": "gpt-5.4", "source": "account" });
+        host.answer(cmd::CODEX_DEFAULTS, codex);
+        host.defer(cmd::CODEX_MODELS);
+        let mut claude = demo::claude_defaults();
+        claude["model"] = json!({ "value": "claude-opus-4-1", "source": "account" });
+        host.answer(cmd::CLAUDE_DEFAULTS, claude);
+    });
+    let v = d.new_chat();
+    assert!(d.drawn("newchat-model-unlisted"), "Claude Code's list does not have it");
+    assert!(v.read_with(d.cx, |v, _| v.can_create()), "it is the CLI's to run or refuse");
+    v.update(d.cx, |v, cx| v.pick("model", Some("claude-opus-4-7"), cx));
+    d.settle();
+    assert!(!d.drawn("newchat-model-unlisted"));
+    d.drive("newchat", "account 2");
+    assert!(!d.drawn("newchat-model-unlisted"), "not before the list has come");
+    let list = json!([
+        { "slug": "gpt-6", "displayName": "GPT-6", "efforts": ["low"] },
+        { "slug": "gpt-5.5", "displayName": "GPT-5.5", "efforts": ["low"], "upgrade": "gpt-6" },
+    ]);
+    assert!(d.host.resolve(cmd::CODEX_MODELS, Ok(list)));
+    d.settle();
+    assert!(d.drawn("newchat-model-unlisted") && !d.drawn("newchat-model-note"));
+    // One it lists and means to replace: Codex asks as the chat starts.
+    v.update(d.cx, |v, cx| v.pick("model", Some("gpt-5.5"), cx));
+    d.settle();
+    assert!(!d.drawn("newchat-model-unlisted") && d.drawn("newchat-model-note"));
+}
+
+/// The model, the effort and the permissions are in view before a folder is
+/// chosen: what the account's own files say.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_accounts_settings_show_before_a_folder_is_chosen(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&["/work/one", "/work/two"], None)));
+    });
+    let v = d.new_chat();
+    assert!(v.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+    assert_eq!(shown(&mut d, &v, "perm").as_deref(), Some("acceptEdits"));
+    assert!(d.drawn("newchat-model") && d.drawn("newchat-effort-0") && d.drawn("newchat-perm") && d.drawn("newchat-tools"));
+    assert_eq!(d.calls(cmd::CLAUDE_DEFAULTS).last().unwrap()["folder"], "");
+    assert!(d.calls(cmd::CHAT_FOLDER_CHECK).is_empty() && d.calls(cmd::CLAUDE_DEFAULT_MODEL).is_empty());
+}
+
+/// Add account leads to Accounts; the page is back as it was left, with what
+/// was picked in it, as Accounts closes, and not where another was opened.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn add_account_leads_to_accounts_and_back(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    d.drive("newchat", "model claude-haiku-4-5");
+    let accounts = d.calls(crate::cmd::LIST_ACCOUNTS).len();
+    d.click("newchat-add-account");
+    assert_eq!(d.name(), None);
+    assert!(d.calls(crate::cmd::LIST_ACCOUNTS).len() > accounts, "Accounts is up and reads its list");
+    d.click("accounts-close");
+    let Some(Dialog::NewChat(back)) = d.dialog() else { panic!() };
+    assert!(back == v && v.read_with(d.cx, |v, _| v.claude.picked.model.is_some()));
+
+    d.click("newchat-add-account");
+    d.cx.update(|window, cx| super::new_chat_for(d.models.clone(), Some("C:\\work\\site".into()), window, cx));
+    d.settle();
+    let Some(Dialog::NewChat(other)) = d.dialog() else { panic!() };
+    assert_ne!(other, v);
+    d.escape();
+    assert_eq!(d.name(), None, "the one left before does not come up behind it");
+}
+
+/// The lines about a worktree that needs trust settle it either way.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_worktree_that_needs_trust_is_settled_from_its_line(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
+    let v = d.new_chat();
+    for (way, worktree) in [("newchat-no-worktree", false), ("newchat-trust-it", true)] {
+        if !v.read_with(d.cx, |v, _| v.worktree) {
+            d.click("newchat-worktree");
+        }
+        assert!(d.drawn("newchat-needs-trust") && !v.read_with(d.cx, |v, _| v.can_create()));
+        d.click(way);
+        assert!(!d.drawn("newchat-needs-trust"));
+        assert!(v.read_with(d.cx, |v, _| v.can_create() && v.worktree == worktree), "{way}");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -3878,6 +4673,7 @@ fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
     d.cx.dispatch_action(super::Confirm);
     d.settle();
     assert!(d.calls(cmd::HELD_ANSWER).is_empty());
+    d.arm_approval();
     d.click("held-allow");
     assert_eq!(d.name(), None);
     let answers = d.calls(cmd::HELD_ANSWER);
@@ -4066,8 +4862,9 @@ fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) 
     d.arm_approval();
     d.click("approval-allow");
     assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    assert!(d.drawn("approval-more"), "it says why Allow is closed");
     let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
-    let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+    let scroll = view.read_with(d.cx, |v, cx| v.keys.read(cx).scroll.clone());
     assert!(f32::from(scroll.max_offset().y) > 100., "it does not fit");
     view.update(d.cx, |_, cx| {
         scroll.scroll_to_bottom();
@@ -4076,8 +4873,724 @@ fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) 
     d.settle();
     view.update(d.cx, |_, cx| cx.notify());
     d.settle();
+    assert!(!d.drawn("approval-more"));
     d.click("approval-allow");
     assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+}
+
+/// Every kind of request is answered without the mouse: Tab goes round its
+/// buttons and never out of the dialog, Enter and Space press the one it is on.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let mut settings = super::approval::settings_sample();
+    settings["question"]["changes"].as_array_mut().unwrap().truncate(1);
+    for (ask, key) in [(super::approval::sample(false), "enter"), (super::approval::sample(true), "space"), (settings, "enter")] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, ask);
+        d.settle();
+        assert_eq!(d.on_button(), None, "it starts on no button");
+        d.arm_approval();
+        assert_eq!(d.on_button(), None, "nor does it go to Allow as that opens");
+        for stop in [Stop::Deny, Stop::Allow, Stop::Close, Stop::Deny, Stop::Allow] {
+            d.press("tab");
+            assert_eq!(d.on_button(), Some(stop));
+        }
+        d.press("shift-tab");
+        assert_eq!(d.on_button(), Some(Stop::Deny));
+        d.press("tab");
+        d.wait(500);
+        d.press(key);
+        assert_eq!(d.name(), None);
+    }
+    let answers = d.calls(cmd::HELPER_APPROVAL_ANSWER);
+    assert_eq!(answers.len(), 3);
+    assert!(answers.iter().all(|a| a["allow"] == json!(true)), "{answers:?}");
+    // Deny and the close box, both a no.
+    for (tabs, key) in [(1, "space"), (3, "enter")] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+        d.settle();
+        d.arm_approval();
+        for _ in 0..tabs {
+            d.press("tab");
+        }
+        d.press(key);
+        assert_eq!(d.name(), None);
+        assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).last().unwrap()["allow"], json!(false));
+    }
+}
+
+/// The keys scroll a long request, and its end seen that way opens Allow; until
+/// then Tab passes that by.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_long_request_is_read_and_allowed_from_the_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let long = |id: &str| {
+        let mut long = super::approval::sample(false);
+        long["id"] = json!(id.repeat(32));
+        long["question"]["details"][0]["value"] = json!("echo one\n".repeat(100));
+        long
+    };
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long("a"));
+    d.settle();
+    d.arm_approval();
+    d.press("tab");
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Close), "Allow is closed");
+    let at = |d: &mut D<'_>| d.scrolled();
+    d.press("down");
+    let line = at(&mut d);
+    assert!(line > gpui::px(0.));
+    d.press("pagedown");
+    let page = at(&mut d);
+    assert!(page > line * 2.);
+    d.press("up");
+    assert!(at(&mut d) < page);
+    d.press("home");
+    assert_eq!(at(&mut d), gpui::px(0.));
+    assert!(d.drawn("approval-more"));
+    let pages = (0..100).take_while(|_| {
+        d.press("pagedown");
+        d.drawn("approval-more")
+    });
+    assert!((1..99).contains(&pages.count()), "page by page to its end");
+    assert_eq!(d.on_button(), Some(Stop::Close), "scrolling leaves the keyboard where it was");
+    d.press("shift-tab");
+    assert_eq!(d.on_button(), Some(Stop::Allow));
+    d.wait(500);
+    d.press("enter");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "a".repeat(32), "allow": true })]);
+
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long("b"));
+    d.settle();
+    d.arm_approval();
+    d.press("end");
+    assert!(!d.drawn("approval-more"));
+    assert_eq!(d.on_button(), None);
+}
+
+/// A Docker request comes up under the same hands: the same keys, for its two
+/// yeses, and a click counts for either only once the request could be read.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_docker_request_goes_by_the_keys_of_every_request(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
+    let ask = |d: &mut D<'_>, id: &str, long: bool| {
+        let mut ask = super::held::sample();
+        ask["id"] = json!(id.repeat(32));
+        ask["question"]["id"] = ask["id"].clone();
+        if long {
+            ask["question"]["fields"] = json!(vec!["Windows path E:\\fixtures mounted at /data (read-only)"; 60]);
+        }
+        d.mailbox.event(crate::event::DOCKER_HELD, ask);
+        d.settle();
+        assert_eq!(d.name(), Some("docker-held"));
+    };
+    // A chat's mode switched, or a list walked, and the draft sent.
+    ask(&mut d, "1", false);
+    for (after, key) in
+        [(300, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter"), (80, "tab"), (450, "tab"), (80, "enter")]
+    {
+        d.wait(after);
+        d.press(key);
+        d.unanswered(key);
+        assert_eq!(d.on_button(), None, "asleep all along: {key}");
+    }
+    // Awake, round its buttons, and straight after a Tab neither yes counts.
+    d.wait(500);
+    for stop in [Stop::Deny, Stop::Allow, Stop::Remember] {
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(stop));
+        if stop != Stop::Deny {
+            d.press("enter");
+            d.unanswered("straight after Tab");
+        }
+    }
+    d.wait(500);
+    d.press("enter");
+    let answer = |id: &str, allow: bool| json!({ "environment": "a".repeat(32), "id": id.repeat(32), "allow": allow });
+    let mut remembered = answer("1", true);
+    remembered["remember"] = json!(true);
+    let mut answers = vec![remembered];
+    assert_eq!(d.calls(cmd::HELD_ANSWER), answers);
+    for (id, tabs, allow) in [("2", 2, true), ("3", 1, false), ("4", 4, false)] {
+        ask(&mut d, id, false);
+        d.wait(500);
+        for _ in 0..tabs {
+            d.press("tab");
+        }
+        d.wait(500);
+        d.press("space");
+        answers.push(answer(id, allow));
+        assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER)), (None, answers.clone()));
+    }
+    // A long one: End and Home, or a held key, typed for a chat read nothing.
+    ask(&mut d, "5", true);
+    for (after, key) in [(100, "end"), (100, "home"), (450, "end"), (450, "home")] {
+        d.wait(after);
+        d.press(key);
+    }
+    for _ in 0..60 {
+        d.key_down("down", true);
+        d.wait(30);
+    }
+    d.key_up("down");
+    assert_eq!(d.scrolled(), gpui::px(0.));
+    d.wait(500);
+    assert!(d.drawn("held-more"));
+    for id in ["held-allow", "held-remember"] {
+        d.click(id);
+        assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER).len()), (Some("docker-held"), answers.len()), "{id}: not read to its end");
+    }
+    d.wait(500);
+    for stop in [Stop::Deny, Stop::Close] {
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(stop), "Tab passes both by");
+    }
+    d.press("end");
+    assert!(!d.drawn("held-more"));
+    d.click("held-allow");
+    answers.push(answer("5", true));
+    assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER)), (None, answers.clone()));
+    // A second click, meant for the one before.
+    ask(&mut d, "6", false);
+    d.click("held-allow");
+    assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER).len()), (Some("docker-held"), answers.len()));
+}
+
+/// While a yes that Luna keeps is on its way nothing takes the dialog down, so
+/// that a save that failed is always told.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_docker_yes_on_its_way_is_not_closed_over_its_error(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(cmd::HELD_ANSWER));
+    let sample = super::held::sample();
+    d.mailbox.event(crate::event::DOCKER_HELD, sample.clone());
+    d.settle();
+    d.wait(500);
+    d.click("held-remember");
+    assert_eq!(d.calls(cmd::HELD_ANSWER).len(), 1);
+    for stop in ["tab", "tab", "shift-tab"] {
+        d.wait(500);
+        d.press(stop);
+        assert_eq!(d.on_button(), None, "no button takes a click");
+        d.press("enter");
+    }
+    d.press("escape");
+    d.click("held-deny");
+    d.click("docker-held-close");
+    // The question is over for the core, and another takes its place.
+    let mut next = sample.clone();
+    next["id"] = json!("e".repeat(32));
+    next["question"]["id"] = next["id"].clone();
+    d.mailbox.event(crate::event::DOCKER_HELD, next);
+    d.settle();
+    assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER).len()), (Some("docker-held"), 1));
+    assert!(d.host.resolve(cmd::HELD_ANSWER, Err("the disk is full".into())));
+    d.settle();
+    assert_eq!(d.name(), Some("docker-held"));
+    let error = |d: &mut D<'_>| {
+        let Some(Dialog::Held(v)) = d.dialog() else { panic!("a question is up") };
+        v.read_with(d.cx, |v, _| v.error().map(str::to_owned))
+    };
+    assert_eq!(error(&mut d).as_deref(), Some("the disk is full"));
+    // Read, it goes, and the one that waited comes up.
+    d.press("escape");
+    assert_eq!((d.name(), error(&mut d)), (Some("docker-held"), None));
+    // One that is never answered does not stay for good.
+    d.wait(500);
+    d.click("held-remember");
+    d.press("escape");
+    // Nor does New chat take its place: it comes after it.
+    d.cx.dispatch_action(crate::keys::NewChat);
+    d.settle();
+    assert_eq!(error(&mut d), None);
+    d.wait(10_000);
+    assert!(error(&mut d).unwrap().starts_with(super::approval::UNANSWERED));
+    d.press("escape");
+    assert_eq!(d.name(), Some("new-chat"));
+}
+
+/// The same for a helper's request: its no closes nothing over "Allowing...".
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_helpers_yes_on_its_way_is_not_closed_over_its_error(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(cmd::HELPER_APPROVAL_ANSWER));
+    let error = |d: &mut D<'_>| {
+        let Some(Dialog::HelperApproval(v)) = d.dialog() else { panic!("the request is up") };
+        v.read_with(d.cx, |v, _| v.error().map(str::to_owned))
+    };
+    for (id, answer) in [("1", Some("the request is over")), ("2", None)] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, short(id));
+        d.settle();
+        d.wait(500);
+        d.click("approval-allow");
+        d.wait(500);
+        d.press("tab");
+        assert_eq!(d.on_button(), None, "no button takes a click");
+        d.press("enter");
+        d.press("escape");
+        d.click("approval-deny");
+        d.click("helper-approval-close");
+        // The core tells every window that it is over before it answers this one.
+        d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": id.repeat(32) }));
+        d.settle();
+        assert_eq!(error(&mut d), None);
+        match answer {
+            Some(why) => assert!(d.host.resolve(cmd::HELPER_APPROVAL_ANSWER, Err(why.into()))),
+            None => d.wait(10_000),
+        }
+        d.settle();
+        assert_eq!(error(&mut d).as_deref(), Some(answer.unwrap_or(super::approval::UNANSWERED)));
+        d.press("escape");
+        assert_eq!(d.name(), None);
+    }
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 2, "two yeses and no no");
+}
+
+/// The driver's `keys` presses a button as a person does, pauses included.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn the_drivers_keys_press_a_button_of_a_request(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("1"));
+    d.settle();
+    let keys = |d: &mut D<'_>, keys: &str| {
+        d.cx.update(|window, cx| assert!(super::drive("keys", keys, window, cx)));
+        d.settle();
+    };
+    d.wait(500);
+    keys(&mut d, "tab tab enter");
+    d.unanswered("straight after Tab");
+    d.wait(500);
+    keys(&mut d, "enter");
+    assert_eq!((d.name(), d.calls(cmd::HELPER_APPROVAL_ANSWER).len()), (None, 1));
+}
+
+/// What takes the focus behind a dialog gives it back, and no key reaches it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn what_is_behind_a_dialog_takes_no_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let behind = d.models.home.clone();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("1"));
+    d.settle();
+    d.wait(500);
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Deny));
+    // Taken between two frames: it keeps the button it was on.
+    d.cx.update(|window, cx| behind.focus(window, cx));
+    d.settle();
+    assert_eq!(d.on_button(), Some(Stop::Deny));
+    // A key that comes before the next frame is nobody's.
+    let layer = d.view.read_with(d.cx, |v, _| v.dialogs.clone());
+    d.cx.update(|window, cx| {
+        behind.focus(window, cx);
+        window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-n").unwrap(), cx);
+        assert!(layer.read(cx).focus.contains_focused(window, cx));
+    });
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"), "no binding had it");
+    // It is the person's to answer as before.
+    d.wait(500);
+    d.press("tab");
+    d.wait(500);
+    while d.on_button() != Some(Stop::Allow) {
+        d.press("tab");
+    }
+    d.wait(500);
+    d.press("enter");
+    assert_eq!((d.name(), d.calls(cmd::HELPER_APPROVAL_ANSWER).len()), (None, 1));
+}
+
+/// The request `id`, short enough to be read at once.
+#[cfg(debug_assertions)]
+fn short(id: &str) -> Value {
+    let mut ask = super::approval::sample(false);
+    ask["id"] = json!(id.repeat(32));
+    ask
+}
+
+/// The request `id`, longer than the dialog.
+#[cfg(debug_assertions)]
+fn long(id: &str) -> Value {
+    let mut ask = short(id);
+    ask["question"]["details"][0]["value"] = json!("echo one\n".repeat(100));
+    ask
+}
+
+/// A chat's mode switched and its draft sent as a request comes up: none of
+/// those keys is the dialog's, however fast they come.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_chats_mode_switched_and_its_draft_sent_allow_nothing(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let sequences: [&[(u64, &'static str)]; 5] = [
+        &[(300, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter")],
+        &[(300, "tab"), (250, "tab"), (80, "enter")],
+        // Woken by a pause, and on Allow: the draft goes all the same.
+        &[(600, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter")],
+        &[(600, "tab"), (150, "tab"), (80, "enter"), (80, "enter")],
+        &[(499, "tab"), (499, "tab"), (499, "tab"), (499, "space")],
+    ];
+    for (i, keys) in sequences.into_iter().enumerate() {
+        let id = ["a", "b", "c", "d", "e"][i];
+        d.mailbox.event(crate::event::HELPER_APPROVAL, short(id));
+        d.settle();
+        for (after, key) in keys {
+            d.wait(*after);
+            d.press(key);
+            d.unanswered(&format!("{keys:?}"));
+        }
+        if keys[0].0 < 500 {
+            assert_eq!(d.on_button(), None, "asleep all along: {keys:?}");
+        }
+        d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": id.repeat(32) }));
+        d.settle();
+        assert_eq!(d.name(), None);
+    }
+}
+
+/// A list is not read by keys typed for a chat, nor by one held since before.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn keys_typed_for_a_chat_read_no_list(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let unread = |d: &mut D<'_>, why: &str| {
+        assert_eq!(d.scrolled(), gpui::px(0.), "{why}");
+        d.wait(500);
+        assert!(d.drawn("approval-more"), "{why}");
+        for stop in [Stop::Deny, Stop::Close] {
+            d.press("tab");
+            assert_eq!(d.on_button(), Some(stop), "Tab passes the closed Allow: {why}");
+        }
+        d.unanswered(why);
+    };
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long("a"));
+    d.settle();
+    for (after, key) in [(100, "end"), (100, "home"), (450, "end"), (450, "home")] {
+        d.wait(after);
+        d.press(key);
+    }
+    unread(&mut d, "End, then Home");
+    // Held since before: its repeats, the first of them late as well.
+    for (before, id, key, first) in
+        [("a", "b", "down", 0), ("b", "c", "pagedown", 30), ("c", "d", "down", 990), ("d", "e", "pagedown", 990)]
+    {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": before.repeat(32) }));
+        d.mailbox.event(crate::event::HELPER_APPROVAL, long(id));
+        d.settle();
+        d.wait(first);
+        for _ in 0..60 {
+            d.key_down(key, true);
+            d.wait(30);
+        }
+        d.key_up(key);
+        unread(&mut d, key);
+    }
+    // One pressed while the dialog is awake scrolls for as long as it is held.
+    d.wait(500);
+    d.key_down("down", false);
+    for _ in 0..200 {
+        d.key_down("down", true);
+    }
+    d.key_up("down");
+    assert!(!d.drawn("approval-more"));
+}
+
+/// The keyboard sleeps till nobody has typed for half a second, and again after
+/// a key that is none of the dialog's.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_key_meant_for_something_else_allows_nothing(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let to_allow = |d: &mut D<'_>| {
+        d.wait(500);
+        d.press("tab");
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(Stop::Allow));
+    };
+    d.cx.update(|window, _| window.activate_window());
+    d.settle();
+    d.mailbox.event(event, short("a"));
+    d.settle();
+    // A key each 400 ms: it never wakes.
+    for key in ["shift-tab", "f", "tab", "i", "tab", "x", "space", "tab", "enter", "end"] {
+        d.wait(400);
+        d.press(key);
+        d.unanswered("typed for a chat");
+        assert!(!d.ringed(), "{key}");
+    }
+    // Awake, on Allow: straight after a Tab, a scroll key or itself, no yes.
+    to_allow(&mut d);
+    d.press("enter");
+    d.unanswered("straight after Tab");
+    d.wait(499);
+    d.press("enter");
+    d.unanswered("straight after Enter");
+    d.wait(500);
+    d.press("down");
+    d.wait(300);
+    d.press("enter");
+    d.unanswered("straight after a scroll key");
+    assert_eq!(d.on_button(), Some(Stop::Allow), "the keyboard is still there");
+    // Text and the window's own chords take it away.
+    let zoom: &'static str = Box::leak(crate::keys::primary_chord("=").into_boxed_str());
+    for key in ["x", "ctrl-enter", "shift-end", "shift-f6", zoom] {
+        d.press(key);
+        assert!(!d.ringed(), "{key}");
+        d.wait(499);
+        d.press("tab");
+        assert_eq!(d.on_button(), None, "asleep after {key}");
+        to_allow(&mut d);
+    }
+    // Held down, since before or on the button.
+    d.wait(500);
+    d.key_down("enter", true);
+    d.key_up("enter");
+    d.unanswered("a key down since before");
+    assert_eq!(d.on_button(), None, "and it puts the keyboard to sleep");
+    to_allow(&mut d);
+    d.wait(500);
+    d.key_down("enter", false);
+    d.wait(600);
+    d.key_down("enter", true);
+    d.key_up("enter");
+    d.unanswered("a key held on Allow");
+    // A platform that tells no repeat from a press.
+    d.wait(300);
+    d.key_down("enter", false);
+    d.wait(600);
+    d.key_down("enter", false);
+    d.key_up("enter");
+    d.unanswered("a key held on Allow, pressed too early");
+    // Let go of where it did not go down.
+    d.press("shift-tab");
+    d.wait(500);
+    d.key_down("enter", false);
+    d.press("tab");
+    d.key_up("enter");
+    d.unanswered("a key that went down on Deny");
+    d.wait(500);
+    d.key_down("enter", false);
+    d.key_up("space");
+    d.unanswered("another key let go of");
+    d.key_up("enter");
+    d.unanswered("a key whose press was over");
+    // Down on one request, let go of on the next, which sleeps again.
+    d.wait(500);
+    d.key_down("enter", false);
+    d.mailbox.event(event, json!({ "id": "a".repeat(32) }));
+    d.mailbox.event(event, short("b"));
+    d.settle();
+    d.key_up("enter");
+    for key in ["tab", "tab", "enter", "end"] {
+        d.wait(400);
+        d.press(key);
+        d.unanswered("a key meant for the request before");
+        assert_eq!(d.on_button(), None);
+    }
+    // And the person's own way still allows.
+    to_allow(&mut d);
+    d.wait(500);
+    d.press("enter");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "b".repeat(32), "allow": true })]);
+}
+
+/// A window that hung is no pause: the keys typed meanwhile come after it, each
+/// with the time it went down.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_key_that_waited_for_a_hung_window_came_when_it_was_pressed(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    use crate::diagnostics::keys::MESSAGE_AGE;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let late = |d: &mut D<'_>, key: &'static str, ms: u64| {
+        d.wait(ms);
+        MESSAGE_AGE.set(std::time::Duration::from_millis(ms - 80));
+        d.press(key);
+        MESSAGE_AGE.set(std::time::Duration::ZERO);
+    };
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("a"));
+    d.settle();
+    late(&mut d, "tab", 580);
+    assert_eq!(d.on_button(), None, "typed 80 ms after the request came up");
+    d.wait(500);
+    d.press("tab");
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Allow));
+    late(&mut d, "enter", 580);
+    d.unanswered("typed 80 ms after Tab");
+    // That one went down 500 ms ago.
+    d.press("enter");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "a".repeat(32), "allow": true })]);
+}
+
+/// The half second starts when the dialog is first drawn, not when it is made.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_drawn_late_sleeps_from_then(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open(cx);
+    let layer = d.view.read_with(d.cx, |v, _| v.dialogs.clone());
+    let made = layer.update(d.cx, |l, cx| {
+        l.approvals.push_back(super::approval::example("", crate::host::Attachment::capture(&l.models.host)));
+        l.next_approval(cx).expect("a request")
+    });
+    d.wait(900);
+    d.cx.update(|window, cx| layer.update(cx, |l, cx| l.show(made, window, cx)));
+    d.settle();
+    d.wait(400);
+    d.press("tab");
+    assert_eq!(d.on_button(), None, "400 ms after it was seen");
+    d.wait(400);
+    d.cx.update(|window, _| window.refresh());
+    d.wait(100);
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Deny), "drawing it again starts nothing anew");
+}
+
+/// Where the mouse was used or the window left, no ring stays on a button that
+/// no key presses.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn the_ring_goes_with_the_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.cx.update(|window, _| window.activate_window());
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("a"));
+    d.settle();
+    let to_allow = |d: &mut D<'_>| {
+        d.wait(500);
+        d.press("tab");
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(Stop::Allow));
+        assert!(d.ringed());
+        d.wait(500);
+    };
+    let words = d.cx.debug_bounds("helper-approval").unwrap().origin + gpui::point(gpui::px(60.), gpui::px(60.));
+    // A click on the text, and one begun on the button and let go of outside.
+    for from in [words, d.cx.debug_bounds("approval-allow").unwrap().center()] {
+        to_allow(&mut d);
+        d.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_move(words, Some(MouseButton::Left), Modifiers::none());
+        d.cx.simulate_mouse_up(words, MouseButton::Left, Modifiers::none());
+        d.settle();
+        assert!(!d.ringed());
+        d.press("space");
+        d.unanswered("after a click");
+        assert!(!d.ringed());
+    }
+    to_allow(&mut d);
+    d.key_down("enter", false);
+    d.cx.deactivate_window();
+    d.settle();
+    assert!(!d.ringed());
+    d.key_up("enter");
+    d.cx.update(|window, _| window.activate_window());
+    d.settle();
+    assert!(!d.ringed());
+    d.wait(400);
+    d.press("tab");
+    assert_eq!(d.on_button(), None, "asleep again as it comes back");
+    d.unanswered("let go of once the window was left");
+    // The mouse still answers.
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+}
+
+/// A chat's changes are one question: read to the end, one click for all, and
+/// taken from This PC's core alone.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_chats_changes_to_the_settings_are_allowed_as_one_list(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(400.)));
+    let guest = attached_guest(&mut d);
+    let event = crate::event::HELPER_APPROVAL;
+    d.mailbox.scoped_event(guest.binding(), event, super::approval::settings_sample(), 1024, || true);
+    d.settle();
+    assert_eq!(d.name(), None, "no environment asks about This PC's settings");
+    d.mailbox.event(event, super::approval::settings_sample());
+    d.settle();
+    let notices = d.host.desktop.notices.lock().unwrap().clone();
+    assert!(format!("{notices:?}").contains("A chat wants to change Luna's settings"), "{notices:?}");
+    d.arm_approval();
+    d.click("approval-allow");
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "the last change is out of sight");
+    assert!(d.drawn("approval-more"), "and the dialog says to scroll to it");
+    let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
+    let scroll = view.read_with(d.cx, |v, cx| v.keys.read(cx).scroll.clone());
+    view.update(d.cx, |_, cx| {
+        scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    d.settle();
+    view.update(d.cx, |_, cx| cx.notify());
+    d.settle();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+}
+
+/// A list withdrawn as it was being read, and another in its place at once: a
+/// click meant for the first does not allow the second.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_list_in_place_of_one_that_was_being_read_opens_its_allow_later(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let list = |id: &str| {
+        let mut ask = super::approval::settings_sample();
+        ask["id"] = json!(id.repeat(32));
+        ask["question"]["changes"].as_array_mut().unwrap().truncate(1);
+        ask
+    };
+    d.mailbox.event(event, list("a"));
+    d.settle();
+    d.arm_approval();
+    assert!(!d.drawn("approval-after"));
+    d.mailbox.event(event, json!({ "id": "a".repeat(32) }));
+    d.mailbox.event(event, list("b"));
+    d.settle();
+    assert!(d.name() == Some("helper-approval") && d.drawn("approval-after"));
+    d.arm_approval();
+    d.click("approval-allow");
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "too soon for it");
+    d.cx.executor().advance_clock(super::approval::ARM_AFTER);
+    d.settle();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "b".repeat(32), "allow": true })]);
+}
+
+/// A yes covers the skill it names: a long name goes on over more lines, and
+/// none of it past the dialog's edge.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_long_name_in_a_request_about_settings_is_there_whole(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |_| {});
+    let mut ask = super::approval::settings_sample();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, ask.clone());
+    d.settle();
+    let short = d.cx.debug_bounds("approval-item").expect("the skill's name");
+    d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": "e".repeat(32) }));
+    d.settle();
+    ask["id"] = json!("f".repeat(32));
+    ask["question"]["changes"][0]["item"] = json!("release-notes-".repeat(18));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, ask);
+    d.settle();
+    let long = d.cx.debug_bounds("approval-item").expect("the skill's name");
+    let dialog = d.cx.debug_bounds("helper-approval").expect("the dialog");
+    assert!(long.size.height > short.size.height * 2., "{long:?} beside {short:?}");
+    assert!(long.left() > dialog.left() && long.right() < dialog.right(), "{long:?} in {dialog:?}");
 }
 
 /// Who asks and where stand below the request, and need not be read for it: at
@@ -4091,7 +5604,7 @@ fn a_short_request_is_allowed_unscrolled_on_a_small_screen(cx: &mut TestAppConte
         d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(spawn));
         d.settle();
         let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
-        let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+        let scroll = view.read_with(d.cx, |v, cx| v.keys.read(cx).scroll.clone());
         assert!(f32::from(scroll.max_offset().y) > 0., "the lines about it do not fit");
         d.arm_approval();
         d.click("approval-allow");
@@ -4152,6 +5665,81 @@ fn a_guests_helper_request_is_answered_to_that_guest(cx: &mut TestAppContext) {
     assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "This PC's core heard nothing of it");
 }
 
+/// Two cores may give their requests the same id.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn requests_of_one_id_are_answered_each_to_its_own_core_after_a_change_of_focus(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let guest = attached_guest(&mut d);
+    guest.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null);
+    let event = crate::event::HELPER_APPROVAL;
+    d.mailbox.scoped_event(guest.binding(), event, super::approval::sample(false), 1024, || true);
+    d.settle();
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    assert_eq!(d.name(), Some("helper-approval"), "this PC's is up next");
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    d.escape();
+    assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": false })]);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_queued_request_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    d.new_chat();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    assert!(d.drawn("approval-show"));
+    d.host.reconnect(2);
+    d.escape();
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn changing_boards_keeps_open_dialogs_and_reserves_requests_per_target(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    d.new_chat();
+    let guest = attached_guest(&mut d);
+    let event = crate::event::HELPER_APPROVAL;
+    let most = super::approval::PER_TARGET;
+    for n in 0..=most {
+        let mut ask = super::approval::sample(false);
+        ask["id"] = json!(format!("{n:032x}"));
+        d.mailbox.scoped_event(guest.binding(), event, ask, 64, || true);
+    }
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"));
+    assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).approvals.len()), most + 1, "the guest's full share, and this PC's");
+    d.escape();
+    assert_eq!(d.name(), Some("helper-approval"));
+}
+
+#[cfg(debug_assertions)]
+fn attached_guest(d: &mut D<'_>) -> Arc<FakeHost> {
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    guest
+}
+
 #[gpui::test]
 #[cfg(debug_assertions)]
 fn held_requests_expire_and_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
@@ -4164,6 +5752,7 @@ fn held_requests_expire_and_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
     assert_eq!(d.name(), None);
     d.mailbox.event(event, super::held::sample());
     d.settle();
+    d.arm_approval();
     d.host.reconnect(2);
     d.click("held-allow");
     assert!(d.calls(cmd::HELD_ANSWER).is_empty());
@@ -4175,6 +5764,7 @@ fn host_read_remember_uses_the_held_id_and_host_connection(cx: &mut TestAppConte
     let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
     d.mailbox.event(crate::event::DOCKER_HELD, super::held::sample());
     d.settle();
+    d.arm_approval();
     d.click("held-remember");
     assert_eq!(d.name(), None);
     assert_eq!(d.calls(cmd::HELD_ANSWER), vec![json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true,"remember":true})]);
@@ -4195,6 +5785,7 @@ fn net_join_dialog_approves_the_held_request_with_no_implicit_folder_grant(cx: &
     sample["question"]["networks"] = json!([{"id":"d".repeat(64),"name":"dev-dependencies"}]);
     d.mailbox.event(crate::event::DOCKER_HELD, sample);
     d.settle();
+    d.arm_approval();
     d.click("held-allow");
     assert_eq!(d.name(), None);
     assert_eq!(d.calls(cmd::HELD_ANSWER), vec![json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true})]);

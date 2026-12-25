@@ -7,8 +7,9 @@ use crate::agents::read::transcript_path;
 use crate::agents::registry::{descendants, is_descendant, is_dev, is_self, persons_chat_in, reg, scope_all_in, write_reach, Registry};
 use crate::agents::spawn::account::allowed_account_dirs;
 use crate::agents::spawn::places;
-use crate::agents::teardown::{unread_until, AUTO_DELETE_IDLE_MS};
+use crate::agents::teardown::unread_until;
 use crate::boundary::AbsPath;
+use crate::mcp::size;
 use crate::provider::Provider;
 use crate::throttle::now_ms;
 use serde::{Deserialize, Serialize};
@@ -306,7 +307,7 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
     };
     let prefix = text.as_deref().filter(|t| cli_id_prefix(t));
     let wanted = q.state.as_ref().filter(|s| !s.is_empty());
-    let mut matched = rows.into_iter().filter_map(|(id, name, parent, told, found)| {
+    let matched = rows.into_iter().filter_map(|(id, name, parent, told, found)| {
         if !found {
             let prefix = prefix?;
             if !cli_session_id(&id)?.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
@@ -327,17 +328,26 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
         Some((id, name, parent, told, state, ask))
     });
     let mut sessions = Vec::new();
-    for (id, name, parent, told, state, ask) in matched.by_ref().skip(from).take(limit) {
-        sessions.push(SessionSummary {
+    let mut next_cursor = None;
+    // What one answer carries, less the rest of this one.
+    let mut room = size::ANSWER.saturating_sub(size::of_value(&unknown) + size::of_value(&caller) + 100).max(size::ANSWER / 4);
+    for (id, name, parent, told, state, ask) in matched.skip(from) {
+        let row = SessionSummary {
             ask_id: ask.and_then(|a| a.id).filter(|_| told),
             turns_ended: crate::activity::turn_state(&id).map(|t| t.turns_ended).unwrap_or(0),
             name,
             parent,
             state,
             id,
-        });
+        };
+        let size = size::of_value(&row);
+        if sessions.len() == limit || (size > room && !sessions.is_empty()) {
+            next_cursor = Some((from + sessions.len()).to_string());
+            break;
+        }
+        room = room.saturating_sub(size);
+        sessions.push(row);
     }
-    let next_cursor = matched.next().is_some().then(|| (from + sessions.len()).to_string());
     Ok(SessionPage { me: caller.to_string(), sessions, next_cursor, unknown })
 }
 
@@ -354,9 +364,9 @@ pub fn session_get(caller: &str, id: &str, all: bool, include: &[String]) -> Res
         let told = all || is_self(&r, caller, id) || is_descendant(&r, caller, id);
         let task = r.tasks.get(id).filter(|_| told).cloned();
         let group = r.groups.get(id).map(|g| g + 1);
-        let left = r.auto.get(id).and_then(|a| a.idle_since).map(|since| {
+        let left = r.auto.get(id).and_then(|a| a.idle_since.map(|since| since.saturating_add(a.idle_limit()))).map(|until| {
             let unread = r.owed.iter().filter(|((_, target), _)| target == id).filter_map(|(_, o)| unread_until(o)).max();
-            since.saturating_add(AUTO_DELETE_IDLE_MS).max(unread.unwrap_or(0))
+            until.max(unread.unwrap_or(0))
         });
         (known.clone(), r.names.get(id).cloned().unwrap_or_default(), told, task, group, left)
     };
@@ -618,9 +628,9 @@ pub struct AccountSummary {
 
 /// `luna_account_list`: every account folder an agent may use, `provider`'s alone
 /// if given.
-pub fn account_list(provider: Option<&str>) -> Vec<AccountSummary> {
+pub fn account_list(provider: Option<&str>) -> Result<Vec<AccountSummary>, String> {
     let usage = reg().lock().unwrap_or_else(|e| e.into_inner()).usage.clone();
-    allowed_account_dirs()
+    Ok(allowed_account_dirs()?
         .into_iter()
         .filter(|a| provider.is_none_or(|p| a.provider.as_str() == p))
         .map(|a| AccountSummary {
@@ -629,7 +639,7 @@ pub fn account_list(provider: Option<&str>) -> Vec<AccountSummary> {
             provider: a.provider,
             name: a.name,
         })
-        .collect()
+        .collect())
 }
 
 /// `luna_account_get`: one account with what a helper gets on it in `folder`
@@ -649,7 +659,7 @@ pub fn account_get(caller: &str, name: &str, provider: Option<&str>, folder: Opt
         folder
     };
     let found: Vec<_> =
-        allowed_account_dirs().into_iter().filter(|a| a.name == name && provider.is_none_or(|p| a.provider.as_str() == p)).collect();
+        allowed_account_dirs()?.into_iter().filter(|a| a.name == name && provider.is_none_or(|p| a.provider.as_str() == p)).collect();
     if found.len() > 1 {
         return Err(format!("both providers have an account {name:?}: say which with provider"));
     }
@@ -737,6 +747,34 @@ mod tests {
             assert_eq!(claude["permissionMode"], "plan");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_page_of_sessions_ends_where_one_answer_does() {
+        let register_one = |id: &str, parent: Option<&str>| {
+            register(id, Provider::Claude, "/p", "/acc/anthropic/one", parent, parent.is_none(), serde_json::json!({}));
+        };
+        register_one("big-me", None);
+        let ids: Vec<String> = (0..120).map(|n| format!("big-{n:03}")).collect();
+        for id in &ids {
+            register_one(id, Some("big-me"));
+            crate::agents::registry::set_name(id, &"\u{e9}\"\\".repeat(80));
+        }
+        let (mut got, mut cursor, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let page = session_list("big-me", &SessionQuery { limit: Some(PAGE_MAX), cursor, ..Default::default() }).unwrap();
+            let size = size::of_answer(&json!(page));
+            assert!(size <= size::ANSWER, "{size}");
+            got.extend(page.sessions.into_iter().map(|s| s.id));
+            (cursor, pages) = (page.next_cursor, pages + 1);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(got == ids && pages > 1, "{} in {pages}", got.len());
+        for id in ids.iter().map(String::as_str).chain(["big-me"]) {
+            crate::agents::teardown::forget(id);
+        }
     }
 
     #[test]

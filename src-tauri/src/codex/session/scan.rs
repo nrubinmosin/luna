@@ -73,7 +73,7 @@ impl Since {
 
 /// Each chat's rollout as it stood when its process was spawned, where it
 /// resumed a thread (`note_spawn`): the file and its length then.
-fn at_spawn() -> &'static Mutex<HashMap<String, (u128, PathBuf, u64)>> {
+pub(super) fn at_spawn() -> &'static Mutex<HashMap<String, (u128, PathBuf, u64)>> {
     static S: OnceLock<Mutex<HashMap<String, (u128, PathBuf, u64)>>> = OnceLock::new();
     S.get_or_init(Default::default)
 }
@@ -89,6 +89,16 @@ pub fn note_spawn(chat_id: &str, spawned_at_ms: u128, account_path: &str, resume
         Some((len, path)) => m.insert(chat_id.to_string(), (spawned_at_ms, path, len)),
         None => m.remove(chat_id),
     };
+}
+
+#[cfg(test)]
+pub(crate) fn note_spawn_for_test(chat_id: &str) {
+    at_spawn().lock().unwrap().insert(chat_id.to_string(), (0, PathBuf::new(), 0));
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_noted_for_test(chat_id: &str) -> bool {
+    at_spawn().lock().unwrap().contains_key(chat_id)
 }
 
 /// What tells the lines of `path` of the live process from an earlier one's.
@@ -574,6 +584,23 @@ fn ask_of(args: &Value, blocking: bool) -> Option<crate::agents::Ask> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a resumed thread stood at the spawn outlasts the `release` that
+    /// follows it, and goes with the chat.
+    #[test]
+    fn what_a_spawn_noted_goes_with_its_chat() {
+        let (root, t0) = rollout_bench("noted");
+        let acct = root.to_string_lossy().into_owned();
+        let (chat, thread) = (format!("chat-noted-{t0}"), format!("own{t0}"));
+        write_rollout(&root, t0 + 1_000, &thread, Some(r#""cli""#));
+        let noted = || at_spawn().lock().unwrap().contains_key(&chat);
+        note_spawn(&chat, t0 as u128, &acct, Some(&thread));
+        release(&chat);
+        assert!(noted(), "a respawn lets go of the claim alone");
+        forget(&chat);
+        assert!(!noted());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A session's subagents, at any depth, are at work while the last turn
     /// their own rollout opened has not ended. One done with its task sleeps

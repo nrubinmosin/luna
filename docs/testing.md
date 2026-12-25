@@ -30,15 +30,21 @@ what it finds becomes a fixture at level 1 or a golden at level 2.
   variables set, so a test reads none of them: it passes the values it means, or
   clears or sets them in a process of its own.
 - **Scripts**: `gate.ps1 -Group scripts` runs the PowerShell checks and
-  `scripts/check-commit-msg.test.sh`. Run `./scripts/test-accounts.ps1 self-test`
-  for the test-account checks.
+  the shell checks' tests (`scripts/check-commit-msg.test.sh`,
+  `scripts/check-private.test.sh`, `.agents/hooks/*.test.sh`); alone, it does
+  not wait for the build lock. The test files run side by side, so one must
+  write only into a folder of its own (`test-build/<name>/<guid>`, or
+  `mktemp`). Run `./scripts/test-accounts.ps1 self-test` for the test-account
+  checks.
 
 Run them:
 
 ```powershell
 ./scripts/gate.ps1                         # PowerShell checks on the host and Rust checks in Docker
 ./scripts/gate.ps1 -Group rust             # the Rust half only (Linux)
+./scripts/gate.ps1 -Windows                # and CI's Windows lints and release-flavor check
 ./scripts/windows-tests.ps1 -Build -Run    # the Rust tests as Windows executables, run here
+./scripts/windows-tests.ps1 -Check          # only type-check them, debug_assertions off as CI builds them
 ```
 
 ## 2. Integration
@@ -55,13 +61,16 @@ Run them:
 - **Test-build smoke**: `./scripts/test-build.ps1 -Run -Background` builds and
   starts the test flavor (`test-build/rm-luna-test.exe`), which keeps its log,
   settings and downloaded CLIs in `test-build/` and runs beside the Luna in use
-  without touching it. `-DevCaller` also registers a scripted MCP caller, so
-  Luna's tools can be exercised over HTTP (`agents/registry.rs`
-  `register_dev_caller`). `./scripts/gpui-shots.ps1` renders the native
-  window's demo scenes off screen.
+  without touching it. On a PC it is built without the release's link-time
+  optimization: to measure speed or load, build it with `-Full`
+  ([development](development.md#toolchains)). `-DevCaller` also registers a
+  scripted MCP caller, so Luna's tools can be exercised over HTTP
+  (`agents/registry.rs` `register_dev_caller`). `./scripts/gpui-shots.ps1`
+  renders the native window's demo scenes off screen.
 - **Fit on small screens**: the window crate's `fit_tests.rs` opens every demo
   scene and popup at small screen sizes and fails on a control off the window,
-  squeezed to nothing, or cut off inside a frame with no scrolling to it
+  squeezed to nothing, or cut off inside a frame with no scrolling to it, and on
+  a line of explanation that loses its end
   ([development](development.md#fit-on-small-screens)).
 
 The golden, hub and fit tests run in the gate and in CI with the rest of the
@@ -82,6 +91,11 @@ Use the test build's [`LUNA_TEST_DRIVE` file](development.md#native-window-shots
 or messages to its own window handles. Never use global input (`SendInput`,
 `keybd_event`, `mouse_event`, `SendKeys`, cursor moves), `SetForegroundWindow`,
 or target any other window.
+
+`LUNA_TEST_CLIPBOARD` stands in for the clipboard for Luna's own reads and
+writes only: a CLI on Windows or macOS writes the real one itself, so never
+drag in its screen or press its copy key there, in the test build or in a
+PTY of your own; test a CLI's copy in a Linux container.
 
 ### Fake provider smoke
 
@@ -127,25 +141,19 @@ The smoke checks the list's authenticated caller, rejects swapped live
 tokens, and observes accepted and rejected hook deliveries at the hub.
 Continuing in the fake after a status hook does not prove delivery.
 
-The focused Linux smoke for legacy guests reads the driver's ID and volume
-markers against a private fixture volume after the native checks. It runs
-both providers' real guard hook configuration in a pane and in a helper
-without Luna MCP tools. The fakes report the guard decision without
-running the proposed command. The smoke checks Claude's
-native ask in chat and sign-in panes, rejected chat credentials, and denial,
-exact retry, and replay refusal through the window's core command. For both
-helper providers, it approves after the denied turn exits and retries in
-the next turn. The Linux gate runs the same integration test. To run it
-alone, use `./scripts/linux-check.ps1 -Filter both_fake_providers_run_the_guard`.
-This is not a real-provider Linux capability test. The Docker Desktop
-Provision case also checks an own-work bind and an outside bind against the
-real startup markers, without executing either proposed command.
-
-The scripts gate also runs a PowerShell native child as an argv recorder.
-It checks that a splat can deliver more arguments than it occupies in the
-shell text. No recorded command is sent to Docker.
+The Linux gate also runs the smoke as a core in an environment does, with the
+driver's identity, volume and proxy markers set. After the checks above, each
+provider's chat, a helper without Luna's tools over three turns, each in a
+process of its own, and Claude Code's sign-in pane say whether any of those
+markers reached them. To run it alone, use
+`./scripts/linux-check.ps1 -Filter both_fake_providers_run`.
+This is not a real-provider Linux capability test.
 
 ### Docker environment acceptance
+
+CI does not run this: it needs Windows with Docker Desktop. Whoever changes the
+Docker environments, the proxy or these scripts runs it on their own machine
+before the pull request merges, and says in its description how it ended.
 
 From an ordinary Windows x64 PowerShell 7.4+ terminal with Docker Desktop
 using Linux containers, run:
@@ -191,9 +199,10 @@ Linux artifact. The script refuses mismatched fingerprints.
 The run uses a unique background test window, signed test fixtures on a
 local loopback registry and disposable fake accounts on both targets. The
 signed-image builds share a run-owned four-CPU Buildx builder. The driver
-renames and restores a guest account, then applies **Paste from** each way
+renames and restores a guest account, then applies **Copy from another account** each way
 using different settings and checks the files on both targets.
-The test starts the stopped environment from New chat, picks
+The test chooses the stopped environment in New chat, checks that it
+stays stopped until **Start**, picks
 `/home/agent/projects` and opens Claude Code there. It sets `sandbox_mode =
 "danger-full-access"` in the fake Codex account, since Docker blocks Codex's
 sandboxes, makes a subfolder with **Browse → New folder** and opens Codex
@@ -206,9 +215,10 @@ to propose a Library edit. The driver checks the original item in a second
 environment, accepts the edit in Review, verifies delivery to the second
 environment and removes it.
 
-The checks cover Settings creation and mounts, distinct guest PIDs and
+The checks cover creation in the Environments panel and mounts, distinct guest PIDs and
 conversation IDs from Luna's readers, recognized composers, unique input,
-observed PTY sizes, and authenticated hook and MCP receipts. Helpers run
+observed PTY sizes, chats without the core's startup markers, and
+authenticated MCP receipts. Helpers run
 before the first scripted prompt so prior turn completion cannot interrupt
 the fixture's wait. The test
 drops the guest UI relay, checks both CLI screens after reconnecting and
@@ -227,7 +237,7 @@ before restoration and a live revision change through guest control.
 It checks automatic startup of the replacement, asks the idle guest
 to wind down and verifies that retries leave it down. It then inspects
 and stops the coreless replacement before starting it and attaching again.
-With This PC focused, Settings stops and starts the guest. The test checks
+With This PC focused, the Environments panel stops and starts the guest. The test checks
 that the visible Codex pane resumes, exits it, stops the guest again and
 starts it once more. With fake
 sessions on both targets, tray Quit must leave the container running
@@ -235,19 +245,52 @@ and both sessions gone. A fresh coordinator must honor the guest's
 orderly Quit. The same-image Refresh checks both named volumes, the project
 commit, both fake account sentinels, trusted folders, and the hashes of both
 attachments. The final Stop checks a running login shell process marked as
-an environment terminal. The test closes Settings after confirming Stop
+an environment terminal. The test closes the panel after confirming Stop
 and Remove and checks Docker state, including removal of the registry
 entry, host chat list, management container and volumes.
 
-The bounded `test-build/provision-*/acceptance.json` records results as they
-are checked, with the daemon identity, Docker kernel/backend and fixture
-resource IDs. Cleanup only addresses that run's receipts, verifies the
-labels again, and leaves any remaining named volumes in place. A failure
-before Compose starts skips only the Compose cleanup. The test does not prune.
-Inspect the cleanup record if a workload or core was left running. A run
-with the fakes proves Luna and the Docker integration, not real provider
-permissions or login. Signing uses fixtures only, not the production key
-or a GHCR publication.
+Each result is printed as it is checked, and the last lines name the Docker
+backend and kernel. The run's `acceptance.json` holds the same with the daemon
+identity and fixture resource IDs, and stays with a run that failed. A run with the fakes proves Luna and the Docker integration,
+not real provider permissions or login. Signing uses fixtures only, not the
+production key or a GHCR publication.
+
+#### What a run leaves
+
+A run of any case takes away what it made, whether it passed or failed: its
+window and Windows core (by pid, when they do not end by themselves), its
+Buildx builder, containers, networks, volumes and images. A script that is
+killed cleans up nothing, so each run first writes `run-ledger.json` in its
+`test-build/provision-*` folder, and drops it once nothing is left. The next
+run in the same checkout clears what a dead run's ledger leads to.
+
+The folder itself goes with a run that passed. One that failed or was killed
+keeps its `*.log`, `*.json` and `*.txt` files alone, without the copies of Luna
+and the CLIs: Luna's log, `acceptance.json`, and for a failed run the end of
+each guest's own log and of what its containers printed (`guest-*.log`), saved
+before the volumes go. `ProviderProbe` saves no guest log. `clean.ps1` takes
+such a folder after 14 days ([what is kept where](development.md#what-is-kept-where)).
+
+To clear what dead runs left without a run:
+
+```powershell
+./scripts/environment-tests.ps1 -Clean          # lists it
+./scripts/environment-tests.ps1 -Clean -Apply   # removes it
+```
+
+Things are found by the labels that carry the run's random ID, by the registry
+in its folder and by the environment IDs in its ledger, and looked at again
+right before each removal (`scripts/environment-leftovers.ps1`). What proves
+each kind to be the run's is in the
+[threat model](security/threat-model.md), at the end of B8. Whatever fails a
+check stays, and is printed with the reason and the command that removes it:
+a volume whose run was killed before its receipt was written, one Compose made
+inside the guest, a container you started from the run's image, and that
+image with it. A run that is still going is skipped, and said to be. The test
+does not prune.
+
+`EndToEnd` pulls the Ryuk image when this PC has none, and removes it at its
+end; a run killed in between leaves that image, which nothing marks as its own.
 
 #### Operator probe with real providers
 
@@ -258,7 +301,7 @@ After the fake case, an operator can run the separate procedure:
 ```
 
 Run this case yourself. It opens a disposable visible Luna Test window for
-the sign-in and refusal prompts. In **Menu → Accounts**, add the two accounts
+the sign-in. In **Menu → Accounts**, add the two accounts
 with the names the script gives. Paste Claude Code's browser code into its
 pane as usual. For Codex, first enable device code login in ChatGPT security
 settings or ask your workspace admin to enable it. Leave the Codex sign-in
@@ -274,18 +317,16 @@ quota.
 
 Start one chat per account in the work folder printed by the script with
 Luna tools enabled. Once both show a signed-in prompt, enter `ready` in the
-script. Follow its per-provider steps. Ask for the exact harmless shell
-fixture and refuse any confirmation. Then ask for `luna_session_list`.
-The script requires the authenticated pre-tool receipt for that literal
-command, absence of the execution sentinel, a successful authenticated MCP
-receipt tied to that chat, and the CLI version. The operator observes the
-login and CLI refusal. Do not substitute tool output that merely claims a
-call or let the model retry with a different command.
+script. In each chat, ask for `luna_session_list`.
+The script requires a successful authenticated MCP receipt tied to that chat
+and the CLI version. The operator observes the login. Do not substitute tool
+output that merely claims a call.
 
 End both chats and delete the two throwaway accounts using **Menu →
 Accounts** before confirming cleanup. The script checks that their guest
-directories are gone. The named volume is retained even on failure. If
-interrupted before deletion, treat the volume as holding live credentials
+directories are gone. Its volumes are retained, even on failure, and
+nothing else of it is removed unless its guest was stopped idle: neither the
+next run nor `-Clean` takes it, both print it. If interrupted before deletion, treat the volume as holding live credentials
 and revoke those sessions before reusing or disposing of it. Do not share the raw
 logs, credential files, device codes, or tokens. The existing native
 [live suite](#3-live) is independent of this procedure.
@@ -295,9 +336,8 @@ logs, credential files, device codes, or tokens. The existing native
 For an offscreen run, use
 `./scripts/environment-tests.ps1 -Case ProviderProbe -Build -BackgroundProbe`.
 This mode uses the same fresh guest, real quota and receipt checks. The
-test window drives Accounts, New chat and both chats. It declines Claude's
-permission question in that terminal and sends Deny for the corresponding
-Codex question in Luna. No interactive console answers are needed.
+test window drives Accounts, New chat and both chats. No interactive console
+answers are needed.
 
 The test window reads the named login PTY before rendering. For Claude
 it requires an OSC 8 destination on `https://claude.ai/oauth/authorize`
@@ -325,8 +365,8 @@ on normal exit and handled failures. After a failure it also attempts to
 exit each verified work chat and remove the disposable accounts, even if
 only one chat started. If interrupted, check for leftovers
 and follow the retained-volume guidance above. An unexpected CLI prompt
-can time out the run. The acceptance evidence records the two authenticated
-receipts per provider, never the sign-in text.
+can time out the run. The acceptance evidence records the authenticated MCP
+receipt of each provider, never the sign-in text.
 
 ## Fuzzing
 
@@ -452,13 +492,17 @@ renews it as it starts, and the renewed tokens must be on disk once the ask
 has let it go, the account still signed in (issue #75). It rotates the test
 account's refresh token, as any session near expiry would, so it runs only
 when asked for: `./scripts/live-tests.ps1 -ClaudeAccount live -Renew`
-(`LUNA_LIVE_RENEW=1`); without it the script leaves it out (`--skip`) and
-reports it as skipped. Run it on a throwaway account with its own fresh sign-in.
+(`LUNA_LIVE_RENEW=1`); without it the script leaves it out and names it as
+not run. Run it on a throwaway account with its own fresh sign-in.
 
 ### Accounts
 
 The live tests run only on throwaway accounts in `test-build/accounts`, which
-the test build also uses by default:
+the test build also uses by default. Most need one that is signed in; the
+project-hook tests of Codex and the peer checks need no sign-in, and each test
+says which it is in its ignore reason (`#[ignore = "live: signed in"]` or
+`"live: no sign-in; ..."`, the one place for it; a test of the suite fails
+where a reason says neither):
 
 ```powershell
 ./scripts/test-accounts.ps1 clone -Source <account folder> -Provider anthropic -Name live
@@ -501,15 +545,45 @@ the account needs no login. A release has none of it either.
 ### Running
 
 ```powershell
-./scripts/live-tests.ps1 -ClaudeAccount live -CodexAccount live
-./scripts/live-tests.ps1 -ClaudeAccount live -NoBuild    # one provider, last build
+./scripts/live-tests.ps1 -ClaudeAccount live -CodexAccount live   # the full run
+./scripts/live-tests.ps1                                          # what needs no sign-in
+./scripts/live-tests.ps1 -ClaudeAccount live -NoBuild             # one provider, last build
 ```
 
-The script checks each account is there, reached through no link and signed
-in; builds the Windows test executables (`windows-tests.ps1 -Build`) into
-`test-build/live-tests`; and runs only the live tests, one at a time, with
-`LUNA_LIVE=1` and `LUNA_LIVE_CLAUDE_ACCOUNT` / `LUNA_LIVE_CODEX_ACCOUNT` set. The
-CLI is the test build's managed copy when it has one, else the one on PATH,
+The script checks each account named is there and reached through no link;
+builds the Windows test executables (`windows-tests.ps1 -Build`) into
+`test-build/live-tests`; reads from them which tests there are and what each
+needs; and runs those it can, one at a time, with `LUNA_LIVE=1` and
+`LUNA_LIVE_CLAUDE_ACCOUNT` / `LUNA_LIVE_CODEX_ACCOUNT` set. A test that needs a
+sign-in runs only where the provider's account is named and signed in. One that
+needs none runs either way: in the signed-in account, or, for a provider with
+none named and signed in, in one the script makes,
+`test-build/accounts/<provider>/live-signed-out`, and removes after. It holds no
+login. Codex's names a model provider of its own, so that no sign-in screen
+opens, at a loopback endpoint the script serves that refuses every request: a
+turn starts, fails and is over, and nothing is spent. For a provider that is not
+signed in, the variables that would sign its CLI in or send it elsewhere anyway
+(`ANTHROPIC_API_KEY`, `CLAUDE_CODE_USE_BEDROCK`, `OPENAI_API_KEY` and the like)
+are unset for the run.
+
+The script's own account carries the marker `.live-tests-account`. A folder of
+that name without it, or one that has been signed into (a login file that cannot
+be read counts), is neither emptied nor removed: at the start the run stops and
+says so, at the end a warning names it. `test-accounts.ps1` clones no account
+under that name. Two runs in one checkout would share the build and the
+accounts, so a run holds `test-build/live-tests.lock` and a second one stops and
+says so.
+
+The summary names every test that was not run and why, and the exit code says
+whether the run was a full one:
+
+| Exit | Means |
+| --- | --- |
+| 0 | every live test ran and passed; without `-Renew`, all but the token renewal, which is named |
+| 2 | what ran passed, and tests were left out for want of a signed-in account or a CLI: not a full run |
+| 1 | a test failed, or the script could not run |
+
+The CLI is the test build's managed copy when it has one, else the one on PATH,
 resolved by the script and passed by its full path in `LUNA_LIVE_CLAUDE_CLI` /
 `LUNA_LIVE_CODEX_CLI`: only test executables read those, as Luna itself starts
 nothing but its managed copy.
@@ -528,13 +602,13 @@ some steps have deadlines of their own) and deletes its helper and work folder w
 ends, passed or not. `LUNA_LIVE_CLAUDE_MODEL` / `LUNA_LIVE_CODEX_MODEL` pick a
 model; the account's default is used otherwise, at low effort.
 
-The peer checks need only the Codex CLI and `LUNA_LIVE=1`, no account, and
-are run on their own with `--ignored --exact`:
+The peer checks need only the Codex CLI and `LUNA_LIVE=1`, no account:
 `live::the_core_endpoint_refuses_a_sandboxed_codex_and_welcomes_a_plain_process`
 on Windows (the sandboxed client must be refused, at the pipe's open or by the
-core's `serve`; the plain one welcomed) and
+core's `serve`; the plain one welcomed), which `live-tests.ps1` runs, and
 `live::the_core_socket_refuses_a_sandboxed_codex_and_lets_a_plain_process_in`
-on Linux (needs user namespaces). `live-tests.ps1` leaves both out.
+on Linux (needs user namespaces), which it cannot: run that one by name, with
+`--ignored --exact`.
 
 One more ignored test reaches the machine rather than a CLI:
 `power::machine::tests::windows_takes_the_shutdown_request_and_its_abort` asks

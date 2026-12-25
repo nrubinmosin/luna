@@ -21,7 +21,7 @@ function Assert-AcceptanceAccounts {
     Expect-Drive 'panels' ($renamed + ' rename-ready true')
     Drive @('rename-to claude-fake')
     Expect-Drive 'panels' $guestList
-    Drive @('panel settings')
+    Drive @('panel environments')
     Record-Acceptance 'guestAccountRename'
 }
 
@@ -29,12 +29,15 @@ function Assert-AcceptanceAccounts {
 # the first provider while the focused board still belongs to This PC.
 function Start-ChatOnStoppedEnvironment {
     Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
-    Drive @("environment stop $name", 'environment-confirm yes')
+    Invoke-EnvironmentWork 'stop'
     Expect-Drive 'environment state' 'status: "Stopped".*\) Up error None' 120
     Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
     Drive @('panel close', 'dialog new-chat')
     Expect-Drive 'dialogs' 'new-chat up.*target This PC Ready'
     Drive @("newchat target $name")
+    Expect-Drive 'dialogs' "new-chat up.*target $name Offline"
+    Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
+    Drive @('newchat start')
     Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
     Drive @("newchat folder $root/projects", 'newchat account 1', 'newchat worktree off', 'newchat tools on')
@@ -136,14 +139,14 @@ function Assert-LibraryPropagation {
     $edit = Join-Path $fixtureSkill 'edited.txt'
     $laidOut = Join-Path $stage "accounts/anthropic/native-fake/$item/edited.txt"
     $guestEdit = "$root/library/$item/edited.txt"
-    Drive @('panel settings')
+    Drive @('panel environments')
     Expect-Drive 'environment state' 'available: true, can_create: true'
     try {
         # Checking the primary environment has already accepted the higher
         # image version. Seed the mirror from that same signed update offer.
         $createdMirror = Driver @('create-signed', $mirrorName, 'offered')
         Expect-Drive 'links' "$mirrorName Up" 180
-        $mirror = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+        $mirror = (Read-Shared $registry | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if (!$mirror.ready -or $mirror.record.id -cne $createdMirror.id -or $mirror.record.engineId -cne $engine) {
             throw 'Missing second environment receipt'
@@ -173,17 +176,16 @@ function Assert-LibraryPropagation {
         Write-Warning "Library propagation check failed: $_"
         throw
     } finally {
-        $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+        $pending = (Read-Shared $registry | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if ($pending) {
-            Drive @('panel close', 'panel settings')
+            Drive @('panel close', 'panel environments')
             Expect-Drive 'environment state' "name: `"$mirrorName`"[^}]*status: `"(Running|Stopped)`"[^}]*removable: true" 90
-            Drive @("environment remove $mirrorName")
-            Expect-Drive 'dialogs' 'environment-remove up'
-            Drive @('environment-confirm yes', 'panel close')
-            Until 'second environment removal' {
-                !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName })
-            } 120
+            Invoke-EnvironmentWork 'remove' -Environment $mirrorName
+            Drive @('panel close')
+            if ((Read-Shared $registry | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName }) {
+                throw 'The second environment is still registered after its removal'
+            }
             Assert-Engine
             foreach ($kind in 'volume', 'network', 'container') {
                 $opts = if ($kind -eq 'container') { @('-a') } else { @() }
@@ -564,28 +566,6 @@ function Assert-FakeInput($Chat, [int]$Row, [string]$Marker) {
     Guest @('/usr/bin/rg', '-l', '-F', $Marker, "$($Chat.account)/$files") | Out-Null
 }
 
-function Require-AcceptanceComposeApproval($Chat) {
-    Until 'authenticated Compose decision' {
-        $decision = Observe @{ op = 'inspect'; id = $Chat.id; marker = '' }
-        $decision.compose -or $decision.composeError
-    }
-    $receipt = Observe @{ op = 'inspect'; id = $Chat.id; marker = '' }
-    if (!$receipt.compose -or $receipt.composeError) {
-        throw "Compose fixture rejected by the guard: $($receipt.composeError)"
-    }
-    $conversation = $receipt.conversation
-    if ($conversation -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'Missing verified Claude conversation for Compose' }
-    # The receipt is written before the hook reply reaches Claude. Verify the
-    # fake's own literal verdict in its transcript before acting on the reply.
-    Until 'fake Claude to receive the Compose allow reply' {
-        $reply = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/rg', '-q', '-F', '--glob', "$conversation.jsonl", '--',
-            'LUNA-FAKE-GUARD pass acceptance-compose', "$($Chat.account)/projects") 10 -AllowFailure
-        if ($reply.Code -notin 0, 1) { throw "Could not read the Compose verdict from fake Claude: $($reply.Err)" }
-        $reply.Code -eq 0
-    }
-    Record-Acceptance 'guardAllowedCompose'
-}
-
 function Invoke-AcceptanceBind {
     # The shared management image has reserved labels. Use an ordinary
     # workload image already present in the engine, with pulls disabled.
@@ -620,7 +600,7 @@ services:
 "@
     Guest @('/bin/sh', '-ec', 'umask 077; mkdir acceptance-bind acceptance-absolute; printf %s "$1" > acceptance-bind/source; printf %s "$1" > acceptance-absolute/source; printf "%s\n" "$2" > acceptance.yml', 'sh', $nonce, $manifest) | Out-Null
     # Record the normalized fixture model without touching the daemon. If
-    # the guard refuses it, the renderer and engine checks can be told apart.
+    # the proxy refuses it, the renderer and engine checks can be told apart.
     $rendered = Guest @('/usr/bin/env', '-i', 'HOME=/nonexistent', 'PATH=/usr/bin:/bin',
         'DOCKER_HOST=unix:///nonexistent/docker.sock', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1',
         'GIT_ALLOW_PROTOCOL=', 'GIT_TERMINAL_PROMPT=0', '/usr/bin/timeout', '--signal=KILL', '3',
@@ -634,10 +614,10 @@ services:
     $evidence.composeProject = $composeProject
     Assert-Engine
     Guest @('/usr/bin/docker', 'compose', '-f', 'acceptance.yml', 'up', '--no-build', '--pull', 'never') 60 | Out-Null
-    Save-AcceptanceWorkloadReceipt -Required
+    Save-AcceptanceWorkloadReceipt
     if ((Guest @('/usr/bin/cat', "$root/projects/acceptance-bind/result")) -cne "$nonce$nonce") { throw 'Compose child did not read both project binds' }
     Record-Acceptance 'composeRelativeAndAbsoluteProjectsBinds'
-    Remove-AcceptanceWorkload -KeepReceipt
+    Remove-AcceptanceWorkload
 }
 
 function Get-GuestControlProcess {
@@ -668,8 +648,8 @@ function Assert-CorelessReplacement($Updated) {
     if ((Docker-Checked $inspectArgs) -cne 'idle') { throw 'A retry restarted the idle guest' }
     Record-Acceptance 'orderlyExitStaysDown'
     if ($Sidecar) {
-        # Retiring the proxy checkpoints a new fingerprint. A Settings
-        # row from before WindDown can no longer authorize maintenance.
+        # Retiring the proxy checkpoints a new fingerprint. A
+        # list read before WindDown can no longer authorize maintenance.
         Until 'proxy retirement after idle exit' {
             $current = Checkpoint
             $current.record.containerId -ceq $after -and !$current.sidecar.process
@@ -680,54 +660,95 @@ function Assert-CorelessReplacement($Updated) {
             throw 'Idle wind-down retained the sidecar'
         }
         Record-Acceptance 'idleProxyRetired'
-        Drive @('panel close', 'panel settings')
+        Drive @('panel close', 'panel environments')
         Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
     }
 }
 
-function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) {
-    foreach ($action in $Actions) {
-        $success = "drive: environment_$action succeeded"
-        $busy = "environment_${action}: another Docker environment operation is in progress"
-        $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
-        # What the window logs when the operation itself fails.
-        $failure = "environment_${action}: (?!another Docker environment operation is in progress)"
-        $failures = @(Select-String -LiteralPath $log -Pattern $failure).Count
-        $observed = @{ busy = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count }
-        $steps = @("environment $action $name")
-        if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
-        Drive $steps
-        $sent = [Diagnostics.Stopwatch]::StartNew()
-        if ($CloseSettings) {
+# What the test window logs as Luna's work on an environment ends, whatever
+# words Luna has for it.
+function Get-EndedWork([string]$Action = '(create|start|stop|update|recover|remove|forget)', [string]$End = '(succeeded|failed)') {
+    if (Test-Path -LiteralPath $log) {
+        Select-String -LiteralPath $log -CaseSensitive -Pattern "drive: environment_$Action $End" | Where-Object LineNumber -GT $workSeen.Line
+    }
+}
+
+# What failed does not end well later: nothing is gained by waiting on.
+function Assert-NoFailedWork {
+    # Invoke-EnvironmentWork judges what it asked for itself, also when that
+    # ends during a look of its own at the window.
+    if ($workSeen.Judged) { return }
+    $failed = Get-EndedWork -End 'failed' | Select-Object -First 1
+    if ($failed) {
+        # Said once: the cleanup after it has work of its own to ask for.
+        $workSeen.Line = $failed.LineNumber
+        throw "Luna's work on an environment failed: $($failed.Line)"
+    }
+}
+
+# Has Luna work on an environment and waits until it has: well, or with a
+# failure that $Fails matches. It is asked again while something else has the
+# environment (the monitor looks at it on a beat of its own), and any other
+# failure ends the wait.
+function Invoke-EnvironmentWork([string]$Action, [string]$Fails, [string]$Environment = $name, [switch]$ClosePanel, [int]$Seconds = 120, [int]$AskAgain = 15) {
+    # Only what ended well since the last look is passed over.
+    Assert-NoFailedWork
+    $last = Get-EndedWork | Select-Object -Last 1
+    if ($last) { $workSeen.Line = $last.LineNumber }
+    $sent = [Diagnostics.Stopwatch]::new()
+    $ask = {
+        Drive @("environment $Action $Environment")
+        if ($ClosePanel) {
+            # Behind a closed panel nothing is seen of an action the row
+            # dropped, so its question has to be up first.
+            foreach ($more in 3..0) {
+                try { Expect-Drive 'dialogs' 'environment-ask up' 8; break } catch { if (!$more) { throw } }
+                Drive @("environment $Action $Environment")
+            }
+        }
+        if ($Action -cne 'start') { Drive @('environment-confirm yes') }
+        if ($ClosePanel) {
             Drive @('panel close')
             Expect-Drive 'panels' 'no panel up'
         }
-        Until "$action to complete successfully" {
-            if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
-            $failed = @(Select-String -LiteralPath $log -Pattern $failure)
-            if ($failed.Count -gt $failures) { throw "The environment did not ${action}: $($failed[-1].Line)" }
-            $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
-            if ($now -gt $observed.busy -and !$CloseSettings) {
-                # The guest monitor can briefly own the operation lock after
-                # replacement. Let the test window read the latest row again.
-                $observed.busy = $now
-                Drive @('panel close', 'panel settings')
-                Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
-                Drive $steps
-                $sent.Restart()
-            } elseif (!$CloseSettings -and $sent.Elapsed.TotalSeconds -gt 15) {
-                # The row drops an action sent while it is being read again
-                # and logs nothing. It also drops one sent again while the
-                # first still runs. A Start whose workspace could not be saved
-                # shows its error in Settings alone.
+        $sent.Restart()
+    }
+    $workSeen.Judged = $true
+    try {
+        & $ask
+        Until "$Action of $Environment" {
+            $end = Get-EndedWork $Action | Select-Object -First 1
+            if ($end) {
+                $workSeen.Line = $end.LineNumber
+                if ($end.Line -cmatch 'another Docker environment operation is in progress') {
+                    Drive @('panel close', 'panel environments')
+                    Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
+                    & $ask
+                    return $false
+                }
+                $well = $end.Line -cmatch ' succeeded$'
+                if ($Fails ? !$well -and $end.Line -match $Fails : $well) { return $true }
+                throw "Not how the $Action of $Environment was to end: $($end.Line)"
+            }
+            if (!$ClosePanel -and $sent.Elapsed.TotalSeconds -gt $AskAgain) {
+                # The row drops an action sent while it is being read again, and
+                # logs nothing. It also drops one sent again while the first still
+                # runs. A Start whose workspace could not be saved shows its error
+                # in Environments alone.
                 Expect-Drive 'environment state' '\) Up error None'
-                Drive $steps
-                $sent.Restart()
+                # It may have ended during that look.
+                if (!(Get-EndedWork $Action)) { & $ask }
             }
             $false
-        } 120
+        } $Seconds
+    } finally { $workSeen.Judged = $false }
+}
+
+function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$ClosePanel) {
+    foreach ($action in $Actions) {
+        Invoke-EnvironmentWork $action -ClosePanel:$ClosePanel
         $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
-        if ($CloseSettings) { Drive @('panel settings') }
+        if ($ClosePanel) { Drive @('panel environments') }
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
         $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
         Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
@@ -738,7 +759,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
             } elseif ($checkpoint.sidecar.process) { throw 'Stop left the sidecar active' }
         }
         $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
-        if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
+        if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match the panel" }
     }
 }
 
@@ -872,25 +893,14 @@ function Invoke-AcceptanceChats {
         Drive @('text size', 'keys enter')
         $size = "LUNA-FAKE-SIZE ${rows}x${cols}"
         Until "PTY to observe $size" { (Observe @{ op = 'inspect'; id = $chat.id; marker = $size }).screen }
-        if ($Sidecar) {
-            Type-Chat $row 'guard-inventory'
-            Until 'no guest Docker hook' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-GUARD inventory absent' }).screen }
-            Expect-Drive 'dialogs' 'no dialog up'
-        } else {
-            Type-Chat $row 'acceptance-refuse'
-            if ($chat.provider -ceq 'codex') {
-                Expect-Drive 'dialogs' 'docker-guard up'
-                Drive @('dialog none')
-                Expect-Drive 'dialogs' 'no dialog up'
-            }
+        Type-Chat $row 'core-markers'
+        Until 'chat without the core''s startup markers' {
+            (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-CORE-MARKERS none' }).screen
         }
+        Expect-Drive 'dialogs' 'no dialog up'
         Type-Chat $row 'mcp'
-        Until 'provider hook inventory and MCP receipts' {
-            $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
-            ($Sidecar -xor [bool]$receipt.guard) -and $receipt.mcp
-        }
-        Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
-        Record-Acceptance "$($chat.provider)PtyHookMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
+        Until 'MCP receipt' { (Observe @{ op = 'inspect'; id = $chat.id; marker = '' }).mcp }
+        Record-Acceptance "$($chat.provider)PtyMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
@@ -919,7 +929,7 @@ function Invoke-AcceptanceChats {
         }
     }
 
-    Drive @('panel settings')
+    Drive @('panel environments')
     [IO.File]::WriteAllText($fault, 'drop')
     Until 'only the guest relay to close' {
         (Test-Path -LiteralPath $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'closed selected relay fixture')
@@ -970,7 +980,7 @@ function Invoke-AcceptanceChats {
     Until 'native fake on the mixed board' { @(Native-Fakes).Count -eq 1 }
     Expect-Drive 'dump' 'layout 3 .*active pane 3 chats 1 folders 1'
     foreach ($marker in $markers) { Check-Marker $marker -History }
-    Drive @('focus 3', 'text exit', 'keys enter')
+    Send-Exit 3
     Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
     Drive @('unseat 3', "board-target $name")
     Record-Acceptance 'mixedBoardNativeAndGuestPanes'
@@ -1009,7 +1019,7 @@ function Assert-AcceptanceExit {
             $exited = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
             $exited.exited -and !$exited.alive -and $null -ne $exited.exitCode -and $exited.exitCode -eq 0
         }
-        $expected = $evidence.assertions["$($chat.provider)PtyHookMcp"].conversation
+        $expected = $evidence.assertions["$($chat.provider)PtyMcp"].conversation
         if ($chat.provider -ceq 'claude') {
             $check = 'test ! -e "$1/sessions/$2.json"; find "$1/projects" -name "$3.jsonl" -type f | grep -q .'
         } else {
@@ -1060,15 +1070,12 @@ function Invoke-ProviderProbe {
         if ($BackgroundProbe) {
             Invoke-ProbeTurn $chat
         } else {
-            Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
-            Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
-            Write-Host 'Then ask it to call the Luna MCP tool luna_session_list and confirm it returns a result.'
-            if ((Read-Host 'Type checked when the CLI shows the refusal and the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
+            Write-Host "In the $($chat.provider) chat, ask it to call the Luna MCP tool luna_session_list and confirm it returns a result."
+            if ((Read-Host 'Type checked when the CLI shows the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
         }
         $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
-        Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
-        if (!$receipt.guard -or !$receipt.mcp -or !$receipt.cliVersion -or $receipt.cliVersion -match 'fake') { throw 'Missing real pre-tool refusal, authenticated MCP receipt, or CLI version' }
-        Record-Acceptance "$($chat.provider)RealHookAndMcp" @{ version = $receipt.cliVersion; pid = $chat.pid }
+        if (!$receipt.mcp -or !$receipt.cliVersion -or $receipt.cliVersion -match 'fake') { throw 'Missing authenticated MCP receipt or CLI version' }
+        Record-Acceptance "$($chat.provider)RealMcp" @{ version = $receipt.cliVersion; pid = $chat.pid }
     }
     if ($BackgroundProbe) {
         Stop-ProbeChats

@@ -6,12 +6,23 @@
 #   ./scripts/windows-tests.ps1 -Build      build them into test-build\windows-tests
 #   ./scripts/windows-tests.ps1 -Run        run what is there
 #   ./scripts/windows-tests.ps1 -Build -Run
+#   ./scripts/windows-tests.ps1 -Check      type-check them as -Build compiles them,
+#                                           without building: -Build's profile
+#                                           lacks what debug_assertions gates
+#   -Full                                    on a PC, -Build and -Check with the
+#                                            release's profile (lib.ps1
+#                                            Get-TestProfile), as GitHub's runners do
 #   -Dir <path>                             another folder (relative to the repo root)
-#   -Filter <name>,<name>                    run tests whose names contain any filter
+#   -Filter <name>,<name>                    run tests whose names contain any filter;
+#                                            one that no test's name contains fails
+#                                            before any test is run. Tests behind
+#                                            debug_assertions are in no build here:
+#                                            it says which of them a filter names
 #   -Package <crate>,<crate>                 build those crates' tests alone (gpui-pre-windows
 #                                            only when it is one of them), into a folder of
 #                                            their own, test-build\windows-tests-package;
 #                                            -Run runs theirs alone, from that folder
+#                                            (-Check takes -Package too)
 #
 # The results go to the output stream, so `> log` and `*> log` keep them.
 #
@@ -25,8 +36,10 @@
 # a stray '.' must not cost the checkout. -Run only reads, so its -Dir may be
 # anywhere, such as where CI downloads the build.
 param(
+    [switch]$Check,
     [switch]$Build,
     [switch]$Run,
+    [switch]$Full,
     [string]$Dir = 'test-build/windows-tests',
     [string[]]$Filter = @(),
     # Strings split at commas: `pwsh -File` hands a list over whole.
@@ -34,7 +47,8 @@ param(
 )
 . "$PSScriptRoot/lib.ps1"
 
-if (-not ($Build -or $Run)) { throw 'say -Build, -Run or both' }
+if (-not ($Check -or $Build -or $Run)) { throw 'say -Check, -Build or -Run' }
+if ($Full -and -not ($Check -or $Build)) { throw '-Run runs what was built last: build with -Full first, then -Run without it' }
 $packages = @($Package -split ',' | ForEach-Object { $_.Trim() })
 if ($PSBoundParameters.ContainsKey('Package')) {
     # The names go into the build's shell script as they are.
@@ -67,15 +81,30 @@ function Assert-StagingDir([string]$Path) {
     }
 }
 
+# What -Check and -Build compile. The patched GPUI crate is a dependency outside
+# the workspace, so it is taken on its own; the workspace's crates by name, or
+# all of them.
+$gpui = 'gpui-pre-windows'
+$members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
+$withGpui = -not $packages -or $gpui -in $packages
+$profileFlags = "--locked --profile $(Get-TestProfile -Full:$Full) --target x86_64-pc-windows-msvc"
+
+if ($Check) {
+    Use-BuildLock {
+        $image = Build-Image luna-winbuild windows-build.Dockerfile
+        # --tests: the targets as test builds, the integration tests among
+        # them, which -Build leaves out.
+        $commands = @(
+            if ($members) { "cargo xwin check $profileFlags $members --tests" }
+            if ($withGpui) { "cargo xwin check $profileFlags -p $gpui --tests" }
+        ) -join "`n"
+        Invoke-WinBuild 'Windows test check' (Get-BuildStamp) $image "cd src-tauri`n$commands" $TestBuildEnv
+    }
+}
+
 if ($Build) {
     Assert-StagingDir $Dir
     $stamp = Get-BuildStamp
-
-    # The patched GPUI crate is a dependency outside the workspace, so it is
-    # built on its own; the workspace's crates by name, or all of them.
-    $gpui = 'gpui-pre-windows'
-    $members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
-    $withGpui = -not $packages -or $gpui -in $packages
 
     # stdout is cargo's JSON alone; the human-readable diagnostics go to
     # stderr. The messages file is this run's own, and the build, the reading
@@ -88,7 +117,7 @@ if ($Build) {
         New-Item -ItemType Directory -Force (Split-Path $messages) | Out-Null
         try {
             $image = Build-Image luna-winbuild windows-build.Dockerfile
-            $cargo = 'cargo xwin test --locked --release --no-run --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics'
+            $cargo = "cargo xwin test $profileFlags --no-run --message-format=json-render-diagnostics"
             $commands = @(
                 if ($members) { "$cargo $members --lib --bins >> /app/test-build/$name" }
                 if ($withGpui) { "$cargo -p $gpui --lib >> /app/test-build/$name" }
@@ -136,9 +165,40 @@ if ($Run) {
         $missing = @($packages | Where-Object { $_ -notin @($exes | ForEach-Object { $of[$_.Name] }) })
         if ($missing) { throw "no test executables of $($missing -join ', ') in $Dir - build them with -Build -Package" }
     }
+    # A second run of these executables waits: it would empty the first's temp
+    # folder under it.
+    $key = [Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Dir, $RepoRoot).ToLowerInvariant())
+    $id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($key), 0, 4).ToLowerInvariant()
+    $alone = [Threading.Mutex]::new($false, "Global\luna-windows-tests-$id")
+    try {
+        if (-not $alone.WaitOne(0)) {
+            Write-Host "another run of $Dir is in progress; waiting for it"
+            [void]$alone.WaitOne()
+        }
+    } catch [Threading.AbandonedMutexException] {
+        # A run that died holding it: the mutex is ours now.
+    }
+    # A test makes its folders under temp_dir, and one that fails or is cut off
+    # leaves them there. So the tests get a temp folder of this staging folder's
+    # own, emptied before each run: no more than one run's leftovers ever stay.
+    # In the system's temp, not test-build/: many tests need a folder with no git
+    # checkout above it.
+    $temp = Join-Path ([IO.Path]::GetTempPath()) "luna-windows-tests-$id"
+    Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $temp | Out-Null
+    $was = $env:TEMP, $env:TMP
     $passed = 0; $ignored = 0
     Push-Location -LiteralPath $Dir
     try {
+        $env:TEMP = $env:TMP = $temp
+        if ($filtered) {
+            # Each fragment names a test, or what it was to run would be
+            # missed with nothing said: a test's path is not always its file's.
+            $names = @(foreach ($exe in $exes) { @(& $exe.FullName --list) -clike '*: test' -creplace ': test$' })
+            $debugOnly = @(Get-DebugOnlyTests | Where-Object { -not $packages -or $_.Crate -in $packages } | ForEach-Object Name)
+            $faults = Get-FilterFaults $filters $names $debugOnly $Dir
+            if ($faults.Refused) { throw $faults.Refused }
+        }
         foreach ($exe in $exes) {
             Write-Output "== $($exe.Name)"
             $argsForTest = $filters
@@ -162,9 +222,16 @@ if ($Run) {
                 }
             }
         }
+        # Every test passed and took its folders with it.
+        $env:TEMP, $env:TMP = $was
+        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     } finally {
         Pop-Location
+        $env:TEMP, $env:TMP = $was
+        $alone.ReleaseMutex()
+        $alone.Dispose()
     }
     if ($filtered -and $passed -eq 0) { throw "no tests passed for -Filter $($filters -join ',')" }
     Write-Output "Windows unit tests: $passed passed, $ignored ignored, in $($exes.Count) executables"
+    if ($filtered -and $faults.Missing) { Write-Output $faults.Missing }
 }

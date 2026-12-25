@@ -6,8 +6,8 @@
 - Read live usage limits for free (no tokens spent).
 - Keep Claude Code's OAuth token fresh the way the CLI does.
 - Write trust bits, Claude Code's copy-on-select and synced settings into
-  files the CLIs also rewrite, without racing them. Nothing else of Luna's goes
-  into an account's own files: what a CLI needs inside Luna is passed at every
+  files the CLIs also rewrite, without racing them, and on Windows one theme
+  file beside them. Nothing else of Luna's goes into an account's own files: what a CLI needs inside Luna is passed at every
   start.
 
 ## Key modules
@@ -21,6 +21,7 @@
 | `claude/oauth.rs` | access-token refresh |
 | `claude/trust.rs`, `codex/trust.rs` | trust before the spawn |
 | `claude/config.rs` | an account's `.claude.json`: read, and `edit`, the one way Luna writes it (trust bit, copy-on-select) |
+| `claude/theme.rs` | `themes/luna.json`, Luna's light or dark for Claude Code on Windows |
 | `account_settings/` | sync from a parent (`sync.rs`), the file found, checked and written (`files.rs`); `mod.rs` the lock every change goes under |
 | `account_use.rs` | which accounts have a CLI of Luna's on them until it exits, and the holds that keep new ones off |
 | `src-tauri/crates/window/src/accounts/` | Accounts panel, shared settings and sign-in terminal |
@@ -49,8 +50,8 @@ the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
 
-Accounts initially selects the focused pane's core, defaulting to This PC.
-Switching targets replaces the panel and cancels any pending sign-in.
+The Accounts panel reads every core that is up, and opens on the focused pane's,
+defaulting to This PC. A core that goes away ends its pending sign-in.
 Each core lists, validates and changes its own accounts.
 Sign-in cleanup is keyed by target and login
 session ID, so another target can sign in to a same-named account while
@@ -93,8 +94,10 @@ accounts root's device), holds the account's to the identity asked about
 where there is one, and removes it through that handle
 (`held::Dir::remove_tree`): a link inside goes as itself, a mount inside
 refuses the removal before anything goes. List is a readdir of the two
-subfolders. A fresh account gets no file. A rename carries local chats, the native
-settings parent and the Library ledger along. Luna refuses it while a chat or
+subfolders. A fresh account gets no file. A rename carries local chats, the
+settings parent of its place and the Library ledger along; a deletion clears that
+parent (`SettingsParents::follow`), or a new account of the name would be copied
+over the others. Luna refuses it while a chat or
 helper runs on it, an idle or restored helper included
 (`background::uses_account`) and a start waiting for its library pass
 (`library::lay_out_for`), asked again under the library's lock. A rename and a
@@ -254,15 +257,41 @@ sign it out.
 ## Trust
 
 A ticked Claude Code trust box writes `hasTrustDialogAccepted` to the
-account's `.claude.json` before spawn. Claude Code requires this consent in
+account's `.claude.json` before spawn, under the name the CLI looks for: a
+link's target, the drive letter as the chat's folder has it. Claude Code requires this consent in
 advance when starting with `--worktree`.
+
+`claude_trusted_folders` lists the folders an account has marked, read as a
+write reads the file: one that will not read is an error, not an empty list.
+Beside each it says what an interactive Claude Code does there without that mark
+(`without`): trusts the folder `through` another one, `asks`, or `unknown`; or
+that it goes by no mark under that name (`unused`). `claude_folder_trusted`
+answers the same for the folder of a new chat. Both follow
+[the CLI's own rule](../cli-compatibility.md#when-claude-code-asks-about-trust)
+in `claude/trust/rule.rs`, which is not Codex's. `unknown` stands wherever Luna
+is not sure, since a person told that Claude Code will ask relies on it: another
+spelling of a marked folder, a worktree git has not registered as Luna reads it
+or whose repository was made with `--separate-git-dir`, a mark on a link to a
+repository that may have worktrees, a short name of Windows's (`PROGRA~1`), a
+folder that is gone, a network share or drive, every folder where the account
+has a `.config.json` or Luna's environment `CLAUDE_CODE_SANDBOXED`
+(`beyond_marks`), and what 3 seconds did not suffice for (`in_time`; a look that hangs goes on in its own thread, at most 16
+of them).
+
+A chat on This PC that asks for one account by name gets the marked names alone
+(`trusted_names`, `mcp/settings.rs`), with nothing on them looked at, and none
+of an account that is closed to agents.
+
+`claude_untrust_folder` takes the mark off one of those names, matched word for
+word, under the locks of every other write there (`claude/config.rs` `edit`),
+leaves the rest of the entry, and answers whether there was a mark.
 
 Luna supplies Codex trust for one run via
 `-c projects={"<project>"={trust_level="trusted"}}` (`trust_override`).
 Background helpers use the Git checkout root or, for verified linked
 worktrees, the main repository. Outside Git the helper uses its own
 folder. The same override applies under `codexTrustedRoots` (Settings →
-Agents → Trusted folders) or for a chat whose approved directory
+Trusted folders) or for a chat whose approved directory
 still matches at launch. Luna saves the chat's grant with the chat and
 leaves `config.toml` to Codex and the account owner.
 
@@ -282,7 +311,8 @@ passes it, and `Item`s in `applied.rs` name it for the goldens (`golden.rs`
   `--system-prompt-snapshot off` (`FRESH_PROMPT`) so resumed chats use the
   launch's current instructions. Its copy-on-select is read
   from the global config (`.claude.json`) only, which no start can reach: written
-  there, as the person chose (below).
+  there, as the person chose (below). On Windows a chat is also given Luna's
+  theme, from a file Luna keeps in the account (below).
 - Codex chat: `-c check_for_update_on_startup=false`, `-c tui.notifications=false`
   (`codex/launch.rs` `NO_UPDATE_CHECK`, `TUI_NOTIFICATIONS`), and its
   copy-on-select as Settings has it: `-c tui.copy_on_select="never"` for off,
@@ -290,7 +320,7 @@ passes it, and `Item`s in `applied.rs` name it for the goldens (`golden.rs`
   (`copy_on_select_override`). `--no-daemon` keeps the chat in its own
   process, and `-c tui.terminal_title=["thread-id"]` lets the core track the
   active thread through the terminal title. With the listener and curl
-  8.3 or later available, `codex/hooks.rs` `status_hook_args` adds Luna's status hooks and
+  8.3 or later available, `codex/hooks.rs` `start_args` adds Luna's status hooks and
   their trust hashes through `-c hooks.<event>` and `-c hooks.state`.
   The URL goes in `LUNA_HOOK_URL`.
 - Codex helper: `background/command.rs` passes
@@ -349,6 +379,48 @@ fails after it may leave the key changed:
   Codex chat's says its `-c`). The log (`claude-config`) has each write and
   each failure.
 
+### `themes/luna.json`, Luna's light or dark on Windows
+
+A ConPTY keeps Claude Code's question about the background to itself, so `auto`
+is dark on This PC under Windows. The CLI does follow a custom theme's file while it
+runs (`docs/cli-compatibility.md`), so `claude/theme.rs` keeps one:
+`{"name":"Luna","base":"light"|"dark","overrides":{}}`.
+
+- The window says what it shows (`follow_theme`, `{ dark }`, on the Send lane)
+  as a core comes up and at each change of light and dark. The files are written
+  on threads of their own, one an account, not on the keystrokes'. A window
+  hidden in the tray hears the system's change as an open one does.
+- `before_chat`, before the chat's settings file is written: where the
+  account's own `theme` is `auto` or exactly `custom:luna` (`settings.json`, else
+  `.claude.json`) and no project's or managed file says another, the file is
+  made right and `--settings` names `custom:luna`. Enter in the CLI's `/theme`
+  list, which opens on Luna's theme in a chat given it, writes that name into
+  the account (2.1.358). Any other theme: nothing written, nothing named. The same
+  holds off Windows, in an environment, for a sign-in and for a helper without a
+  terminal.
+- A change rewrites the files of the accounts whose chats were given the
+  theme, while one of their CLIs runs and the theme is still one of the two.
+  Whoever writes looks again at what the window shows afterwards, so a start and
+  a change at once end right.
+- A write Windows refuses (another program holds the file) is tried again after
+  50 ms, and is done where another writer has made the file right meanwhile. A
+  change still refused, or one that finds the account's settings unreadable,
+  is tried again after 0.25, 1, 3 and 10 s, then given up with a line in the
+  log.
+- Written through held folders (`held.rs`): `themes` and the file are opened as
+  themselves, a link or junction refused, and a temp file is renamed over
+  the old one. A file that is not one of Luna's two contents is the person's:
+  left alone, and nothing is named.
+- A failure holds nothing up: the chat starts without the theme, and its
+  `claude.theme` item and the log (`claude-theme`) say why. So it does where the
+  account's folder has not answered within 2 s, or a settings file it goes by
+  cannot be read. A core not yet told names the theme and writes the file once it
+  is told, which the CLI takes up.
+- The file is never removed, by a change of the account's theme or by the
+  uninstaller: a chat still running may be drawn by it, and it says nothing
+  to a chat that does not name it. An account left at `custom:luna` keeps the
+  light or dark the file last had.
+
 Luna 0.19 wrote such keys into accounts from its Recommendations window and
 noted trust writes in `<data>/applied-ledger.json`. 0.20 removes the ledger
 file at the window's start (`applied::drop_0_19_ledger`) and leaves what was
@@ -363,8 +435,13 @@ A parent account per CLI; its settings file is copied onto the others (now,
 or once at each core start). Claude Code's `settings.json` goes as it is written.
 Codex's `config.toml` keeps the receiving account's own `projects` (its
 trusted folders) and `hooks.state` (the hooks it trusted), and the merged
-file is parsed before it is written. Logins stay each account's own. A blank Codex parent is valid. A sync waits for processes only,
-not retained helpers.
+file is parsed before it is written. Its other hooks in that file give way to
+the parent's; `hooks.json` is not touched. The Library's hooks stay out of the
+copy and in the receiving account (`hook_files::without` and `with_kept`), in
+an environment as on This PC. Logins stay each account's own. What the
+question says of this is the window's `account_copy.rs`, which the copy's tests
+hold to what a copy does. A blank Codex parent is valid. A sync waits for
+processes only, not retained helpers.
 
 ## Account settings editor (`account_settings/editor.rs`)
 
@@ -401,16 +478,23 @@ temporary files.
 
 ### An account's hooks (`account_settings/editor/hooks.rs`)
 
+The window shows and changes them in [Library](library.md#the-window).
+
 `account_hooks` lists the hooks in the account's own files, read through the
 same held folder: `settings.json`, or `config.toml` and `hooks.json`. It is
 bounded (`MAX_HOOKS`, `MAX_TEXT`, and a total), says when it was cut, and
-reports each file that cannot be read apart from the other. A file with more
+reports each file that cannot be read apart from the other. A `config.toml`
+that is not TOML is marked besides (`stops_cli`), since Codex exits on it and so
+runs none of the hooks in `hooks.json` either. A file with more
 than 100,000 brackets and separators is refused before it is parsed, for a
 listing and a change alike, since its tree would take many times its size. The
 sync warning, in Edit settings too, does not parse such a file of the account
 or its parent either, and says that a sync can replace it. A
 row is built only while there is room for it, and what its group gives it is
-formatted once. The hooks Luna
+formatted once. A field that is a list is told by its values, not as the file
+lays it out. What a listing does not say whole, such as a field that is a table
+or a value it cuts, is told apart by a digest (`Hook::others`), so that the
+window never takes two different hooks for one. The hooks Luna
 adds to a session travel in the launch and are in none of these files.
 
 `change_account_hook` adds, edits or removes one hook under the writer path of
@@ -437,13 +521,22 @@ mount from the path, so the time limit alone covers it. Lookups run on threads o
 listing waits one second for all of them.
 
 For Codex the list compares each hook with the account's `hooks.state` using
-the hash of `codex/project_hooks.rs`, by file, event label and place. A
-handler with a field that code does not hash gets no verdict, and neither do
-the hooks of a file that Codex drops whole (`not_loaded`, by the same types
-that read project hooks) or while the feature is off. Nothing here writes
-`hooks.state`.
+the hash of `codex/project_hooks.rs`, by file, event label and place. A hook
+that Luna's own grants leave to the person always needs a review (`is_unsure`,
+the question `for_roots` asks too). That is one with a field Luna does not know,
+on the handler or its group: Codex leaves such a field out of the hash, so an
+approval that fits says nothing of it. It is also one whose tool `input` has a
+number with a fraction, an exponent or more than 64 bits, or a negative zero.
+Codex hashes the digits as `hooks.json` spells them and Luna does not see them,
+so the approval of `1.5` would pass for one of `1.50`. A group or handler
+written as a list needs a review as well (`review_unread`), since Codex runs it
+and Luna does not read it. The hooks of a file that Codex drops
+whole (`not_loaded`, by the same types that read project hooks) get no verdict,
+and neither do any while the feature is off. Nothing here writes `hooks.state`.
 
 Since that state goes by place, a removal or a move hands it to other hooks.
+A command too long to be told whole keeps its start, its end and its script's
+name (`account_hooks.rs` `shortened`, which the window uses too).
 `account_hook_effects` makes the change in memory, pairs each hook's old place
 with its new one, and reports those whose "off" or approval changes, "off"
 first, and the changed hook itself where Codex already trusts it. The window
@@ -494,13 +587,17 @@ ones the person was told.
 The [guest launch transaction](docker-environments.md#discovery-and-seeded-starts)
 and later control updates share an allowlist. This PC supplies the blocked
 agent accounts, helper limit, delegate compaction setting, copy-on-select
-preference and library reach and audience choices. Claude Code and Codex
+preference, the waiting texts and library reach and audience choices. A guest
+refuses the whole document over a member it does not know, its start included,
+so the waiting texts go only to a core installed by a Luna that has them
+([capabilities](docker-environments.md#session-environment-facts)), as must
+any member added later. Claude Code and Codex
 continue to consume these through their existing launch paths.
 
 Account roots, Codex trust, account health, library source and per-folder
 paths remain local. The delivery report counts skipped host paths without
 naming them. The guest resolves its own volume paths and disables
-keep-awake. Parent selection and Copy on every start are local to each
+keep-awake. Parent selection and Copy at every start are local to each
 core. A missing Luna settings file uses defaults. A malformed or
 unreadable file fails the transaction.
 

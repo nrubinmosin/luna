@@ -197,10 +197,23 @@ static RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// Writes the helpers out if they changed since the last write: every
 /// SAVE_EVERY, and at once on what a core killed now must not undo (a spawn, a
-/// delete, a question asked). Not to be called with the registry's lock or the
+/// delete, a question asked, a stop). Not to be called with the registry's lock or the
 /// agent layer's held.
 pub fn save() {
+    #[cfg(test)]
+    SAVES.set(SAVES.get() + 1);
     save_helpers();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many saves this test's thread asked for.
+    static SAVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn saves_for_test() -> u32 {
+    SAVES.get()
 }
 
 /// Whether the next core can read this snapshot as saved.
@@ -504,8 +517,34 @@ pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Vec<crate::procs::K
 /// `resumeOnRestart`: each starts its next turn by itself. Off this thread,
 /// and only once the hub listens: a turn's MCP config names its port. One let
 /// run unrestricted whose parent has yet to say that it does waits for that,
-/// at most `PARENT_WAIT`.
-pub fn resume_stopped() {
+/// at most `PARENT_WAIT`. With the settings never read they wait on
+/// (`hold_resumes`), and the first good read calls this again. How many it set
+/// going.
+pub fn resume_stopped() -> usize {
+    let ids = hold_resumes();
+    if ids.is_empty() || crate::settings::unread().is_some() {
+        return 0;
+    }
+    let going = ids.len();
+    let pending = ids.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("luna-bg-resume".into())
+        .spawn(move || resume_each(pending, PARENT_WAIT, std::time::Duration::from_millis(500), resume))
+    {
+        for id in ids {
+            set_resume_waits(&id, false);
+            warn_interrupted(&id, &format!("could not start automatic resume: {e}"));
+        }
+        save();
+        return 0;
+    }
+    going
+}
+
+/// Marks the helpers `resume_stopped` starts again as about to go on, and
+/// names them: a notice of a turn cut short is not to go out for one of them.
+/// What stopped with no turn to come is said in the log.
+pub fn hold_resumes() -> Vec<String> {
     let candidates: Vec<_> = lock()
         .entries
         .iter()
@@ -521,6 +560,10 @@ pub fn resume_stopped() {
     let mut ids = Vec::new();
     let mut warned = false;
     for (id, resumable, blocked) in candidates {
+        #[cfg(test)]
+        if !crate::agents::sweep_includes(&id) {
+            continue;
+        }
         if !crate::agents::resumes_on_restart(&id) {
             warned |= warn_interrupted(&id, "automatic resume is off");
         } else if blocked || !resumable {
@@ -532,25 +575,8 @@ pub fn resume_stopped() {
     if warned {
         save();
     }
-    if ids.is_empty() {
-        return;
-    }
-    // Said before the thread is up: a notice of a turn cut short is not to go
-    // out for one about to go on.
-    for id in ids.iter().filter(|id| crate::agents::authority::not_known_yet(id)) {
-        set_resume_waits(id, true);
-    }
-    let pending = ids.clone();
-    if let Err(e) = std::thread::Builder::new()
-        .name("luna-bg-resume".into())
-        .spawn(move || resume_each(pending, PARENT_WAIT, std::time::Duration::from_millis(500), resume))
-    {
-        for id in ids {
-            set_resume_waits(&id, false);
-            warn_interrupted(&id, &format!("could not start automatic resume: {e}"));
-        }
-        save();
-    }
+    ids.retain(|id| set_resume_waits(id, true));
+    ids
 }
 
 /// How long an automatic resume waits for the parents of an unrestricted helper
@@ -632,8 +658,12 @@ fn warn_interrupted(id: &str, why: &str) -> bool {
 /// callers are owed the end of that turn, and told it is running. One that
 /// cannot start ends as `run_turn` records it and leaves the helper cut short
 /// with its text kept: the caller's notice is then the one for a helper that
-/// did not go on.
+/// did not go on. With the settings never read it is not tried, which would
+/// count as a turn that failed: `resume_stopped` comes back to it.
 pub(super) fn resume(id: &str) {
+    if crate::settings::unread().is_some() {
+        return;
+    }
     let reserved = {
         let mut r = lock();
         // A turn like any: with no place free on its line it waits for one
@@ -1660,6 +1690,35 @@ mod tests {
         resume("resume-late");
         let e = lock().entries.remove("resume-late").unwrap();
         assert_eq!(e.turns_ended, 4, "no second turn tried");
+    }
+
+    /// What lets go of a helper (an opening as a chat that failed, a delete
+    /// refused) has it go on, which settings never read put off: no turn is
+    /// counted and no error kept.
+    #[test]
+    fn a_resume_waits_for_settings_never_read() {
+        use crate::settings::OwnSettings;
+        let own = OwnSettings::new("resume", Some(OwnSettings::CUT));
+        let id = "resume-unread";
+        take_up_for_test(id, "C:\\luna-no-such-folder", 3, &["queued"], None);
+        let resumes = serde_json::json!({ "background": true, "resumeOnRestart": true });
+        crate::agents::register(id, Provider::Claude, "C:\\p", "C:\\acc", None, false, resumes);
+        let before = {
+            let r = lock();
+            (r.entries[id].turns_ended, r.entries[id].error.clone())
+        };
+        go_on(id);
+        {
+            let r = lock();
+            let e = &r.entries[id];
+            assert_eq!((e.turns_ended, e.error.clone()), before);
+            assert!(e.cut_short && e.run.is_none());
+            assert_eq!(e.undelivered, ["queued"]);
+        }
+        own.write("{}");
+        go_on(id);
+        assert!(lock().entries.remove(id).unwrap().turns_ended > before.0, "tried now");
+        crate::agents::forget(id);
     }
 
     #[test]

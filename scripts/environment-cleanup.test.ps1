@@ -11,6 +11,66 @@ function Must-Refuse([scriptblock]$Run, [string]$Message) {
     throw "Expected refusal matching $Message"
 }
 
+# Real processes under the core's name: the run's own ends, another run's
+# lives, and what the run starts never holds the output of the run's caller,
+# who still gets its errors.
+if ($IsWindows) {
+    & {
+        $test = Join-Path (Split-Path $PSScriptRoot) "test-build/cleanup-test-$([guid]::NewGuid().ToString('n'))"
+        $folders = 'own/core/build', 'other/core/build' | ForEach-Object { (New-Item -ItemType Directory -Path (Join-Path $test $_)).FullName }
+        $processes = @()
+        $caller = $null
+        try {
+            foreach ($folder in $folders) {
+                $copy = Join-Path $folder 'rm-luna-test-core.exe'
+                Copy-Item -LiteralPath "$env:SystemRoot\System32\ping.exe" -Destination $copy
+                $processes += Start-Process $copy '-n 120 127.0.0.1' -PassThru -WindowStyle Hidden
+            }
+            $stage = (Resolve-Path (Join-Path $test 'own')).Path
+            Stop-FailedNativeFixture
+            if (!$processes[0].WaitForExit(5000)) { throw 'The core of a failed run was left running' }
+            if ($processes[1].HasExited) { throw 'The core of another run was ended' }
+
+            $run = Join-Path $test 'run.ps1'
+            [IO.File]::WriteAllText($run, @'
+param($Cleanup, $Exe)
+. $Cleanup
+$start = [Diagnostics.ProcessStartInfo]::new($Exe, '-n 120 127.0.0.1')
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$p = Start-WithoutOurOutput $start
+# The same start again, as after a Quit.
+$again = Start-WithoutOurOutput $start
+$again.Kill()
+$failing = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/c echo early failure 1>&2')
+$failing.UseShellExecute = $false
+(Start-WithoutOurOutput $failing).WaitForExit()
+[Console]::Out.WriteLine("started $($p.Id)")
+'@)
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            foreach ($arg in '-NoProfile', '-File', $run, "$PSScriptRoot/environment-cleanup.ps1", (Join-Path $folders[0] 'rm-luna-test-core.exe')) {
+                $start.ArgumentList.Add($arg)
+            }
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+            $caller = [Diagnostics.Process]::Start($start)
+            $said = $caller.StandardOutput.ReadToEndAsync()
+            $errors = $caller.StandardError.ReadToEndAsync()
+            if (![Threading.Tasks.Task]::WaitAll(@($said, $errors), 30000)) { throw 'The output of the caller stayed open' }
+            if ($errors.Result -notmatch 'early failure') { throw "What a start says on stderr was lost: $($errors.Result)" }
+            if ($said.Result -notmatch 'started \d+' -or @(Native-FixtureCores).Count -ne 1) { throw "Nothing was left running to check: $($said.Result)" }
+        } finally {
+            if ($caller) { $caller.Dispose() }
+            foreach ($own in 'own', 'other') {
+                $stage = Join-Path (Resolve-Path $test).Path $own
+                Stop-FailedNativeFixture
+            }
+            $processes | ForEach-Object Dispose
+            Remove-Item -LiteralPath $test -Recurse
+        }
+    }
+}
+
 function Driver($Command) {
     if ($Command -cne 'stop-native-idle') { throw 'Cleanup asked for an unsealed stop' }
     if ($nativeReply -is [string]) { throw $nativeReply }
@@ -28,153 +88,70 @@ $nativeReply = $true
 $nativePresent = $true
 Must-Refuse { Stop-NativeFixture } 'No verified idle stop'
 
-function Assert-Engine {}
-function Remove-AcceptanceWorkload { throw 'invalid workload receipt' }
-function Checkpoint { throw 'invalid checkpoint' }
+# The core's refusal right after a failure is asked again, no other answer.
+& {
+    function Stop-NativeFixture { $script:tries++; if ($tries -le $refusals) { throw $answer } }
+    $answer = 'Provision test driver failed: fixture core 1234 refused the idle stop: busy'
+    $refusals = 2
+    $script:tries = 0
+    Stop-NativeFixtureWithin 30 1
+    if ($tries -ne 3) { throw "Not asked until it agreed: $tries" }
+    $refusals = [int]::MaxValue
+    Must-Refuse { Stop-NativeFixtureWithin 0 1 } 'refused the idle stop'
+    foreach ($answer in 'cannot prove fixture core 1234 is idle and of this build', 'No verified idle stop of the staged native core') {
+        $script:tries = 0
+        Must-Refuse { Stop-NativeFixtureWithin 30 1 } $answer
+        if ($tries -ne 1) { throw "Asked again: $answer" }
+    }
+}
+
+# The run's own end: what stays fails a run that passed, and is kept for the
+# next one to look at.
 function Record-Acceptance($Name, $Value = $true) { $recorded[$Name] = $Value }
-function Docker-Checked([string[]]$Arguments, [int]$Seconds, [switch]$AllowFailure) {
-    $script:calls.Add(($Arguments -join ' '))
-    switch ($Arguments[0..1] -join ' ') {
-        'container inspect' {
-            @{ Id = $registryContainer; Image = $registryImage; Mounts = @(); Config = @{ Labels = @{ $testLabel = $nonce } }; Name = "/$registryName" } |
-                ConvertTo-Json -Depth 4 -Compress
-        }
-        'container rm' {}
-        'image inspect' {
-            @{ Code = 0; Out = (@{ Id = $Arguments[-1]; Config = @{ Labels = @{ $testLabel = $nonce } } } | ConvertTo-Json -Depth 4 -Compress) }
-        }
-        'image rm' {}
-        'image ls' { if ($Arguments[-1] -ceq "reference=$registryTag") { "sha256:$('c' * 64)" } }
-        'volume ls' {
-            if ($Arguments[-1] -ceq "name=^$foreign$") { throw 'foreign volume query failed' }
-            $volume
-        }
-        'exec -u' {
-            if ($Arguments[-2] -cne 'LUNA-FAKE-GUARD pass acceptance-compose' -or $Arguments[-4] -cne "$conversation.jsonl") {
-                throw 'Compose verdict was not checked literally in the selected transcript'
-            }
-            @{ Code = $fakeReply; Err = '' }
-        }
-        default { throw "Unexpected Docker command: $Arguments" }
-    }
+function Clear-Run([string]$Folder, [switch]$Apply, [switch]$Idle) {
+    if ($Folder -cne $stage -or !$Apply) { throw 'Cleanup did not clear its own run' }
+    $asked.Add([bool]$Idle)
+    $stays
 }
-
-$Case = 'EndToEnd'
+function Save-RunLedger($Folder, $Ledger) { $saved.Add($Ledger.ended) }
+$SignedInHold = 'signed in'
 $stage = $PSScriptRoot
-$registry = $PSCommandPath # Exists, but the mocked checkpoint is broken.
-$registryName = 'registry-test'
-$registryTag = 'env-image-fixture:registry-test'
-$registryContainer = 'b' * 64
-$registryImage = "sha256:$('c' * 64)"
-$imageId = "sha256:$('d' * 64)"
-$image = 'env-luna:provision-test'
-$Sidecar = $false
-$volume = 'p-test'
-$foreign = 'foreign-test'
-$suffix = '-luna-test'
-$nonce = 'a' * 32
-$testLabel = 'fixture-label'
-$partialId = $updateImageId = $updateTag = $fixtureTag = $null
-$evidence = @{ composeProject = 'acceptance-test' }
+$evidence = @{ backend = 'fixture'; kernel = 'fixture' }
 $recorded = @{}
-$calls = [Collections.Generic.List[string]]::new()
+$asked = [Collections.Generic.List[bool]]::new()
+$saved = [Collections.Generic.List[bool]]::new()
 $cleanup = [Collections.Generic.List[string]]::new()
-$retainedVolumes = [Collections.Generic.List[string]]::new()
-$retainedImages = [Collections.Generic.List[string]]::new()
-
-& {
-    Set-StrictMode -Version Latest
-    $evidence = [ordered]@{ assertions = [ordered]@{}; backend = 'fixture'; kernel = 'fixture' }
-    # An early failure has neither a Compose project nor a creation receipt.
-    Must-Refuse { Invoke-FixtureCleanup } 'invalid checkpoint'
-    if ($calls -cnotcontains "container rm -f $registryContainer" -or ($cleanup -join ' ') -match 'Compose|engine:') {
-        throw 'Missing Compose evidence blocked independent cleanup'
-    }
-    $calls.Clear()
-    $cleanup.Clear()
-    $retainedVolumes.Clear()
-    Must-Refuse { Remove-ManagementFixtures } 'invalid checkpoint'
-    $evidence.assertions.confirmedRemoval = $true
-    Remove-ManagementFixtures
-}
-
-Must-Refuse { Invoke-FixtureCleanup } 'invalid checkpoint'
-foreach ($expected in "container rm -f $registryContainer", "image rm --no-prune $registryImage", "image rm --no-prune $imageId") {
-    if ($calls -cnotcontains $expected) { throw "Fault prevented independent cleanup: $expected" }
-}
-if ($recorded.cleanup.retainedVolumes -cnotcontains $volume -or ($recorded.cleanup.failures -join ' ') -notmatch 'foreign volume query failed') {
-    throw 'Volume inventory did not survive independent cleanup failures'
-}
-
-$registryImage = $registryContainer = $null
-$calls.Clear()
+$runLedger = @{ ended = $false }
+$Case = 'EndToEnd'
+$stays = @()
+Invoke-FixtureCleanup 3>$null
+if ($saved.Count -or $recorded.cleanup.left.Count) { throw 'A clean end left a word' }
+$stays = @('a volume left: No matching creation stamp')
+Must-Refuse { Invoke-FixtureCleanup 3>$null } 'No matching creation stamp'
+if (!$saved[0] -or $recorded.cleanup.left[0] -cne $stays[0]) { throw 'What stays was not written down' }
 $cleanup.Clear()
-Must-Refuse { Invoke-FixtureCleanup } 'tag retained'
-if ($recorded.cleanup.retainedImages -cnotcontains $registryTag -or ($calls | Where-Object { $_ -like "image rm*$registryTag*" })) {
-    throw 'Registry tag without an image ID was not inventoried safely'
+$Case = 'ProviderProbe'
+$stays = @('a volume left: signed in')
+$guest = @{ State = @{ Running = $true } }
+$registry = $PSCommandPath
+function Checkpoint { @{ image_id = 'image'; record = @{ id = 'probe'; containerId = 'guest' } } }
+function Assert-Container { $guest }
+function Driver($Command) {
+    if ($Command[0] -ceq 'status') { return @{ welcome = @{ sessions = $sessions } } }
+    if ($Command[0] -cne 'stop-idle') { throw 'Cleanup asked for an unsealed stop' }
+    $guest.State.Running = $false
 }
+$sessions = 1
+Must-Refuse { Invoke-FixtureCleanup 3>$null } 'active sessions'
+$cleanup.Clear()
+$sessions = 0
+Invoke-FixtureCleanup 3>$null
+$stays = @('a volume left: No matching creation stamp; signed in')
+Must-Refuse { Invoke-FixtureCleanup 3>$null } 'No matching creation stamp; signed in'
+$cleanup.Clear()
+if ("$asked" -cne 'False False False True True') { throw "Only a guest stopped idle gives up a probe's things: $asked" }
 
-function Observe($Request) { @{ compose = $guardPass; composeError = $guardError; conversation = $conversation } }
 function Until($What, [scriptblock]$Ready) { if (!(& $Ready)) { throw "Timed out waiting for $What" } }
-$chat = @{ id = 'fixture'; account = '/fixture/claude' }
-$conversation = '00000000-0000-0000-0000-000000000001'
-$id = 'fixture'
-$guardPass = $false
-$guardError = 'denied'
-$fakeReply = 1
-Must-Refuse { Require-AcceptanceComposeApproval $chat } 'rejected by the guard'
-$guardPass = $true
-$guardError = $null
-Must-Refuse { Require-AcceptanceComposeApproval $chat } 'fake Claude to receive'
-if ($recorded.ContainsKey('guardAllowedCompose')) { throw 'Core receipt alone counted as Compose approval' }
-$fakeReply = 0
-Require-AcceptanceComposeApproval $chat
-if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not recorded' }
-& {
-    Set-StrictMode -Version Latest
-    $owner = 'owner'
-    $flavor = 'flavor'
-    $roleLabel = 'role'
-    $cleanup = [Collections.Generic.List[string]]::new()
-    $retainedVolumes = [Collections.Generic.List[string]]::new()
-    $proxy = '3' * 64
-    $bridge = '4' * 64
-    $resource = "luna-env-$nonce"
-    $removed = [Collections.Generic.List[string]]::new()
-    function Assert-RemovalReceipt($Expected, $Seen) {
-        if ($Expected -cne $Seen) { throw 'Unclaimed object' }
-    }
-    function Assert-Container($Receipt, $EnvId, $Role, $Image) {
-        if ($Receipt -cne $proxy -or $EnvId -cne $nonce -or $Role -cne $which -or $Image -cne $imageId) { throw 'Wrong proxy' }
-        @{ Name = "/$resource-proxy$suffix" }
-    }
-    function Docker-Checked([string[]]$Arguments) {
-        switch ($Arguments[0..1] -join ' ') {
-            'container ls' { $proxy }
-            'network ls' { $bridge }
-            'network inspect' {
-                @{ Id = $bridge; Name = "$resource-bridge$suffix"; Driver = 'bridge'
-                   Labels = @{ owner = $nonce; flavor = 'test'; role = 'bridge' } } | ConvertTo-Json -Compress
-            }
-            'network rm' { $removed.Add($Arguments[-1]) }
-            'container rm' { $removed.Add($Arguments[-1]) }
-            'volume ls' { $Arguments[-1] }
-            default { throw "Unexpected cleanup command: $Arguments" }
-        }
-    }
-    Remove-FixtureSidecar @{}
-    foreach ($which in 'proxy', 'install', 'unclaimed') {
-        $retainedVolumes.Clear()
-        $removed.Clear()
-        $p = @{ id = $proxy; installer = $which -ceq 'install'; image = $imageId }
-        if ($which -ceq 'unclaimed') { $p.id = $null }
-        Remove-FixtureSidecar @{ record = @{ id = $nonce }; sidecar = @{ process = $p; network = $bridge } }
-        if ($retainedVolumes.Count -ne 3 -or !$removed.Contains($bridge) -or $removed.Contains($proxy) -ne ($which -cne 'unclaimed')) {
-            throw "Incorrect $which cleanup inventory: $cleanup"
-        }
-    }
-    if ($cleanup.Count -ne 1 -or $cleanup[0] -notlike "*$proxy*Unclaimed object*") { throw 'Unclaimed sidecar missing from evidence' }
-}
 & {
     . "$PSScriptRoot/environment-probe.ps1"
     $name = 'fixture'
@@ -193,21 +170,16 @@ if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not r
     function Expect-Drive($Command, $Pattern) { $commands.Add("$Command $Pattern") }
     function Observe($Request) {
         if ($Request.id -cne $expected) { throw 'Wrong probe session' }
-        @{ prompt = $true; guard = $true; mcp = $true; screen = $true }
+        @{ prompt = $true; mcp = $true; screen = $true }
     }
     foreach ($row in $live) {
         $commands.Clear()
         $expected = $row.id
         Invoke-ProbeTurn $row
-        $deny = if ($row.provider -ceq 'claude') { 'keys escape' } else { 'guard-deny second' }
-        $i = $commands.IndexOf($deny)
-        if ($i -lt 0 -or $commands[$i - 1] -eq 'dialog none' -or
-            ($commands -join ',') -notmatch 'luna-acceptance-unknown.*luna_session_list') {
-            throw 'Missing refusal or MCP request'
-        }
+        if (($commands -join ',') -notmatch 'luna_session_list') { throw 'Missing MCP request' }
     }
-    function Observe { @{ prompt = $true; guard = $false } }
-    Must-Refuse { Invoke-ProbeTurn $live[0] } 'authenticated pre-tool decision'
+    function Observe { @{ prompt = $true; mcp = $false } }
+    Must-Refuse { Invoke-ProbeTurn $live[0] } 'authenticated Luna MCP result'
     function Observe { @{ id = 'unrelated' } }
     $commands.Clear()
     Must-Refuse { Stop-InterruptedProbe } 'Incomplete probe chat identities'
@@ -294,4 +266,4 @@ if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not r
         [IO.Directory]::Delete($RepoRoot)
     }
 }
-Write-Host 'Environment cleanup, Compose approval and background probe tests passed'
+Write-Host 'Environment cleanup and background probe tests passed'

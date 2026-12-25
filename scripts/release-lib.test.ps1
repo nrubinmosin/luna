@@ -4,6 +4,8 @@
 # Run: pwsh scripts/release-lib.test.ps1 (the gate runs it with the scripts group)
 . "$PSScriptRoot/lib.ps1"
 . "$PSScriptRoot/release-lib.ps1"
+# The build scripts called below run against a fake docker.
+$LunaBuildLockName = "Local\luna-release-lib-tests-$PID"
 
 $failures = 0
 function Check([string]$Name, [scriptblock]$Test) {
@@ -955,12 +957,19 @@ ab83  rm-luna-0.10.1-linux-x86_64.sig
             [IO.File]::WriteAllBytes((Join-Path $captureOut $asset), $elf)
             Set-Content -LiteralPath (Join-Path $captureOut 'core-fingerprint.txt') '0123456789abcdef'
         }
-        $captureOut = Join-Path $root 'release'
-        & "$RepoRoot/scripts/build-linux-core.ps1" -Out $captureOut
-        $captureOut = Join-Path $root 'test'
-        & "$RepoRoot/scripts/build-linux-core.ps1" -Out $captureOut -Test
+        $wasCpus = $env:LUNA_BUILD_CPUS
+        $env:LUNA_BUILD_CPUS = '3'
+        try {
+            $captureOut = Join-Path $root 'release'
+            & "$RepoRoot/scripts/build-linux-core.ps1" -Out $captureOut
+            $captureOut = Join-Path $root 'test'
+            & "$RepoRoot/scripts/build-linux-core.ps1" -Out $captureOut -Test
+        } finally {
+            $env:LUNA_BUILD_CPUS = $wasCpus
+        }
         Assert-Equal $capture.Count 2
         Assert-Equal ($capture[0] -contains '--rm') $true
+        foreach ($run in $capture) { Assert-Equal $run[$run.IndexOf('--cpus') + 1] '3' }
         Assert-Equal (@($capture[0] | Where-Object { $_ -eq '/target' -or $_ -like '*:/target' }) -join ',') '/target'
         Assert-Equal (@($capture[1] | Where-Object { $_ -eq '/target' -or $_ -like '*:/target' }) -join ',') 'luna-linux-target:/target'
     }

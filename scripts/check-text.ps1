@@ -1,5 +1,5 @@
 #Requires -Version 7.4
-# Keeps tracked text in US English. Each finding is printed as path:line:col
+# Keeps the repository's text in US English. Each finding is printed as path:line:col
 # message. Known text types must also be UTF-8, and links and directories
 # are skipped.
 #
@@ -7,7 +7,8 @@
 # stands alone, it also skips the next line. The comment opener must start
 # the line or follow whitespace.
 #
-#   pwsh -File scripts/check-text.ps1           check the files Git tracks
+#   pwsh -File scripts/check-text.ps1           check the files Git tracks, and the
+#                                               new ones it does not ignore
 #   pwsh -File scripts/check-text.ps1 FILE...   check just these files
 
 $ErrorActionPreference = 'Stop'
@@ -290,10 +291,11 @@ function Find-FileTextIssues([string[]]$Paths) {
     }
 }
 
-function Get-TrackedTextPaths {
+# A new file is not tracked until it is added: left out, it would pass unread.
+function Get-TreeTextPaths([string]$Root = $textCheckRoot) {
     # Read Git's NUL-delimited bytes without normalizing newlines in filenames.
-    $start = [Diagnostics.ProcessStartInfo]::new('git', 'ls-files -z')
-    $start.WorkingDirectory = $textCheckRoot
+    $start = [Diagnostics.ProcessStartInfo]::new('git', 'ls-files -z --cached --others --exclude-standard')
+    $start.WorkingDirectory = $Root
     $start.RedirectStandardOutput = $true
     $start.UseShellExecute = $false
     $process = [Diagnostics.Process]::Start($start)
@@ -303,7 +305,7 @@ function Get-TrackedTextPaths {
         $process.WaitForExit()
         if ($process.ExitCode) { throw "git ls-files failed (exit $($process.ExitCode))" }
         foreach ($path in [Text.Encoding]::UTF8.GetString($bytes.ToArray()).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) {
-            [IO.Path]::Combine($textCheckRoot, $path)
+            [IO.Path]::Combine($Root, $path)
         }
     } finally {
         $bytes.Dispose()
@@ -312,7 +314,7 @@ function Get-TrackedTextPaths {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $paths = if ($args.Count) { $args } else { Get-TrackedTextPaths }
+    $paths = if ($args.Count) { $args } else { Get-TreeTextPaths }
     $findings = @(Find-FileTextIssues $paths)
     $findings
     if ($findings.Count) {

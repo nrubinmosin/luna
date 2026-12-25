@@ -6,14 +6,15 @@ use crate::provider::Provider;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-/// The same with each account's folder.
-pub(in crate::agents) fn allowed_account_dirs() -> Vec<crate::accounts::AccountInfo> {
-    let blocked = crate::settings::get().agent_blocked_accounts;
-    crate::accounts::list_accounts()
+/// The accounts agents may use, each with its folder. An error while the
+/// settings were never read: which ones the person closed is not known.
+pub(in crate::agents) fn allowed_account_dirs() -> Result<Vec<crate::accounts::AccountInfo>, String> {
+    let blocked = crate::settings::known()?.agent_blocked_accounts;
+    Ok(crate::accounts::list_accounts()
         .unwrap_or_default()
         .into_iter()
         .filter(|a| !blocked.iter().any(|b| b == &format!("{}/{}", a.provider.as_str(), a.name)))
-        .collect()
+        .collect())
 }
 
 /// Whether an account folder holds a login its CLI can start on: Claude
@@ -179,10 +180,9 @@ pub fn account_usage(usage: HashMap<String, serde_json::Value>, sender: Option<S
         crate::accounts::list_accounts().ok().map(|list| list.into_iter().map(|a| format!("{}/{}", a.provider.as_str(), a.name)).collect());
     let mut reg = reg().lock().unwrap_or_else(|e| e.into_inner());
     if let (Some(sender), Some(seq)) = (sender, seq) {
-        if !newer_send(&reg.usage_seqs, &sender, seq) {
+        if !take_send(&mut reg.usage_seqs, sender, seq) {
             return;
         }
-        reg.usage_seqs.insert(sender, seq);
     }
     reg.usage = merged(&reg.usage, usage, listed.as_ref());
 }
@@ -217,9 +217,24 @@ fn merged(
     out
 }
 
-/// Whether send `seq` of `sender` is newer than the last taken from it.
-fn newer_send(seqs: &HashMap<String, u64>, sender: &str, seq: u64) -> bool {
-    seqs.get(sender).is_none_or(|last| seq > *last)
+/// How many senders' counts are kept: each window's run is a sender of its
+/// own and a core outlives many. A send is late by seconds, so one of a run
+/// this many before the last is not on its way any more.
+const SENDERS_KEPT: usize = 8;
+
+/// Takes send `seq` of `sender`, unless one as new was taken from it before.
+fn take_send(seqs: &mut Vec<(String, u64)>, sender: String, seq: u64) -> bool {
+    if let Some(at) = seqs.iter().position(|(s, _)| *s == sender) {
+        if seq <= seqs[at].1 {
+            return false;
+        }
+        seqs.remove(at);
+    }
+    seqs.push((sender, seq));
+    if seqs.len() > SENDERS_KEPT {
+        seqs.remove(0);
+    }
+    true
 }
 
 /// Account names the user has switched off for agents, as `provider/name`.
@@ -234,13 +249,15 @@ pub fn agent_blocked_accounts() -> Vec<String> {
 pub fn set_agent_account(provider: Provider, name: String, allowed: bool) -> Result<Vec<String>, String> {
     crate::accounts::validate_name(&name)?;
     let key = format!("{}/{}", provider.as_str(), name);
-    crate::settings::update(|s| {
-        s.agent_blocked_accounts.retain(|k| k != &key);
-        if !allowed {
-            s.agent_blocked_accounts.push(key.clone());
-        }
-    })?;
+    crate::settings::update(|s| open_account(s, &key, allowed))?;
     Ok(crate::settings::get().agent_blocked_accounts)
+}
+
+pub(crate) fn open_account(s: &mut crate::settings::Settings, key: &str, open: bool) {
+    s.agent_blocked_accounts.retain(|k| k != key);
+    if !open {
+        s.agent_blocked_accounts.push(key.into());
+    }
 }
 
 #[cfg(test)]
@@ -253,12 +270,28 @@ mod tests {
     /// still held to that window's count.
     #[test]
     fn an_older_usage_send_is_dropped() {
-        let seqs: HashMap<String, u64> = [("w1".to_string(), 5), ("w2".to_string(), 2)].into();
-        assert!(newer_send(&HashMap::new(), "w1", 1), "the first is taken");
-        assert!(newer_send(&seqs, "w1", 6));
-        assert!(!newer_send(&seqs, "w1", 5), "the same again");
-        assert!(!newer_send(&seqs, "w1", 4), "an older one that came late, after w2's");
-        assert!(newer_send(&seqs, "w3", 1), "another window's run starts its own count");
+        let mut seqs = Vec::new();
+        let mut take = |sender: &str, seq| take_send(&mut seqs, sender.into(), seq);
+        assert!(take("w1", 5), "the first is taken");
+        assert!(take("w2", 2));
+        assert!(!take("w1", 5), "the same again");
+        assert!(!take("w1", 4), "an older one that came late, after w2's");
+        assert!(take("w1", 6));
+        assert!(take("w3", 1), "another window's run starts its own count");
+    }
+
+    /// A core that outlives any number of windows keeps the counts of the
+    /// latest alone, and the one still sending is never among those let go.
+    #[test]
+    fn only_the_latest_windows_counts_are_kept() {
+        let mut seqs = Vec::new();
+        for run in 0..100 {
+            assert!(take_send(&mut seqs, "still open".into(), run + 1));
+            assert!(take_send(&mut seqs, format!("run {run}"), 3));
+            assert!(seqs.len() <= SENDERS_KEPT);
+        }
+        assert!(!take_send(&mut seqs, "still open".into(), 100));
+        assert!(!take_send(&mut seqs, "run 98".into(), 2), "the last window's late send");
     }
 
     /// Whichever window sent it, an account's older reading does not replace

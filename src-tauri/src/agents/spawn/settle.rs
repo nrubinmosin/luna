@@ -1,6 +1,7 @@
 //! Spawns that never completed: what their caller is told, and those started
 //! afresh under a later core.
 
+use crate::agents::delivery::Reader;
 use crate::agents::notifier::CALLER_RETURN_MS;
 use crate::agents::registry::{is_dev, label, reg, Registry};
 use crate::agents::said::note_file;
@@ -20,7 +21,7 @@ fn spawn_called(s: &SpawnTaken) -> String {
 /// The notice of a spawn nothing came of. It says why the call itself failed: the
 /// caller's CLI went with the same core, and all it has of that call is an error.
 fn never_completed(s: &SpawnTaken, why: Option<&str>) -> String {
-    let prompt = match note_file(&format!("spawn-{}", s.request), &s.params.prompt) {
+    let prompt = match note_file(Reader(&s.caller), &format!("spawn-{}", s.request), &s.params.prompt) {
         Some(path) => format!("Its prompt is in {}", path.display()),
         None => "Its prompt was not kept".to_string(),
     };
@@ -218,6 +219,46 @@ mod tests {
         forget(caller);
     }
 
+    /// While the settings were never read a spawn the last core left is not
+    /// settled, so not failed over the closed gate either; once they read it
+    /// goes on, once. (Into a folder no agent may name: nothing starts.)
+    #[test]
+    fn a_spawn_waits_for_settings_never_read_and_goes_on_once() {
+        use crate::settings::OwnSettings;
+        let caller = "spawn-unread-caller";
+        let _sweep = sweep_only(&[caller]);
+        let own = OwnSettings::new("spawn-held", Some(OwnSettings::CUT));
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        let mut again = spawn_taken(9_000_400, caller, None, true);
+        again.params.folder = Some("not-absolute".into());
+        take_up(Vec::new(), Vec::new(), vec![again, spawn_taken(9_000_401, caller, None, false)]);
+        let left = || {
+            let r = reg().lock().unwrap();
+            [9_000_400, 9_000_401].map(|n| (r.spawns[&n].settled, r.spawns[&n].news.clone()))
+        };
+        for text in [None, Some(OwnSettings::CUT)] {
+            crate::agents::notifier::tick_for_test(caller);
+            assert_eq!(left(), [(false, None), (false, None)]);
+            match text {
+                Some(text) => own.write(text),
+                None => own.remove(),
+            }
+        }
+        own.write("{}");
+        crate::agents::notifier::tick_for_test(caller);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while left()[0].1.is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let told = left();
+        assert!(told[0].1.as_ref().is_some_and(|n| n.contains("started afresh, it failed too: folder")), "{told:?}");
+        assert!(told[1].1.as_ref().is_some_and(|n| n.contains("never completed")), "{told:?}");
+        crate::agents::notifier::tick_for_test(caller);
+        assert_eq!(left(), told, "not again");
+        reg().lock().unwrap().spawns.retain(|_, s| s.caller != caller);
+        forget(caller);
+    }
+
     #[test]
     fn a_spawn_with_the_flag_is_started_afresh_and_says_so_or_why_not() {
         // No such caller to spawn for: as a spawn would fail, and the caller told.
@@ -251,10 +292,10 @@ mod tests {
             reg().lock().unwrap().spawns.remove(&request).and_then(|s| s.news).unwrap()
         };
         for (i, (folder, why)) in kept.iter().enumerate() {
-            let news = news_of(9_000_400 + i as u64, folder);
+            let news = news_of(9_000_500 + i as u64, folder);
             assert!(news.contains("never completed") && news.contains(&format!("it failed too: {why}")), "{folder}: {news}");
         }
-        let news = news_of(9_000_410, &own);
+        let news = news_of(9_000_510, &own);
         assert!(news.contains("it failed too") && !news.contains("it failed too: folder:"), "its own folder: {news}");
         forget("kf-caller");
     }

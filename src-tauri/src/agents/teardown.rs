@@ -16,13 +16,49 @@ use serde::Serialize;
 /// work and a follow-up first.
 pub(super) const AUTO_DELETE_IDLE_MS: u64 = 30 * 60 * 1000;
 
+/// The same for one an agent stopped mid-turn (`kill`): what it was in the
+/// middle of is there to go on from, so it is given a long weekend, and not
+/// for good, or every stop would leave a helper, its folder of notes and its
+/// place on the list behind.
+pub(super) const STOPPED_IDLE_MS: u64 = 72 * 60 * 60 * 1000;
+
 /// An `autoDelete` helper's progress towards going.
 #[derive(Default)]
 pub(super) struct Auto {
     /// Since when it has been idle with nobody owed its answer.
     pub(super) idle_since: Option<u64>,
+    /// When an agent stopped it mid-turn, until its next turn (`turn_began`).
+    pub(super) stopped_at: Option<u64>,
     /// Luna is deleting it now, so its end goes down as `auto-deleted`.
     pub(super) deleting: bool,
+}
+
+impl Auto {
+    /// How long it sits idle before it goes.
+    pub(super) fn idle_limit(&self) -> u64 {
+        if self.stopped_at.is_some() {
+            STOPPED_IDLE_MS
+        } else {
+            AUTO_DELETE_IDLE_MS
+        }
+    }
+
+    /// One a previous core stopped, its idle time counted on across the
+    /// restart: 72 hours are longer than many a core lives. What is left of
+    /// them is never less than any helper has, as the core may have been away
+    /// for days and nobody has had the chance to look.
+    pub(super) fn stopped(at: u64, idle_since: Option<u64>, now: u64) -> Self {
+        let latest = now.saturating_sub(STOPPED_IDLE_MS - AUTO_DELETE_IDLE_MS);
+        Self { stopped_at: Some(at), idle_since: idle_since.map(|since| since.clamp(latest, now)), deleting: false }
+    }
+}
+
+/// A turn of `id` began at `started_ms`: one an agent had stopped before goes
+/// as any other from here on. A turn older than the stop is the one stopped.
+pub fn turn_began(id: &str, started_ms: u64) {
+    if let Some(a) = reg().lock().unwrap_or_else(|e| e.into_inner()).auto.get_mut(id) {
+        a.stopped_at = a.stopped_at.filter(|at| started_ms <= *at);
+    }
 }
 
 /// What a helper has at stake in a delete, as the person's Delete dialog lists it:
@@ -111,12 +147,19 @@ pub fn kill(caller: &str, id: &str) -> Result<Killed, String> {
     }
     let between_turns = crate::activity::turn_state(id).is_some_and(|t| !t.busy);
     // Stopped is not done with: what it was in the middle of is still there
-    // to go on from, so it stays until it is deleted. Between turns it was in the
-    // middle of nothing, and goes by itself as before.
+    // to go on from, so it stays longer (`STOPPED_IDLE_MS`). Between turns it
+    // was in the middle of nothing, and goes by itself as before.
     if !between_turns {
-        reg().lock().unwrap_or_else(|e| e.into_inner()).auto.remove(id);
+        if let Some(a) = reg().lock().unwrap_or_else(|e| e.into_inner()).auto.get_mut(id) {
+            a.stopped_at = Some(now_ms());
+            a.idle_since = None;
+        }
     }
     let ended = crate::background::kill(id);
+    if !between_turns {
+        // At once: a core killed now would give it back with 30 minutes to go.
+        crate::background::save();
+    }
     Ok(Killed { ok: true, ended })
 }
 
@@ -175,8 +218,8 @@ pub(super) fn unread_until(o: &crate::agents::owed::Owed) -> Option<u64> {
 /// Deletes the `autoDelete` helpers that are done with: nobody is owed their
 /// answer or waiting on them, nothing is owed to them, no helper of theirs is
 /// still there, nothing their turns left is still in their job, and they have
-/// sat idle — or exited — for AUTO_DELETE_IDLE_MS since. Its worktree stays,
-/// with whatever work is in it.
+/// sat idle — or exited — since for as long as `Auto::idle_limit` says. Its
+/// worktree stays, with whatever work is in it.
 #[cfg(test)]
 fn reap(pty: &crate::pty::PtyManager) {
     reap_with_losses(pty, &[]);
@@ -217,7 +260,7 @@ fn reap_these(pty: &crate::pty::PtyManager, ids: Vec<String>, losses: &[(String,
                 continue;
             }
             let since = *a.idle_since.get_or_insert(now);
-            if unread || now.saturating_sub(since) < AUTO_DELETE_IDLE_MS {
+            if unread || now.saturating_sub(since) < a.idle_limit() {
                 continue;
             }
             a.deleting = true;
@@ -334,8 +377,14 @@ pub fn forget(id: &str) {
     r.transcript_generations.remove(id);
     r.exits.remove(id);
     r.receipts.retain(|(who, chat), _| who != id && chat != id);
+    // A send still on its way to it finds it unknown (owed.rs `owe_in`), and a
+    // deleted session's id is not given out again, so neither count is missed.
+    r.handovers.remove(id);
+    r.hands_changed.remove(id);
     drop(r);
     forget_transcript(id);
+    crate::cli::forget_session(id);
+    super::question::forget_question(id);
     if spawned {
         crate::agentlog::ended(id, if auto.is_some_and(|a| a.deleting) { "auto-deleted" } else { "deleted" });
     }
@@ -569,11 +618,94 @@ mod tests {
         assert!(k.ok && k.ended.is_empty());
         assert!(reg().lock().unwrap().auto.contains_key("ks-s"), "between turns it was in the middle of nothing");
         crate::background::in_turn_for_test("ks-s");
+        let saves = crate::background::saves_for_test();
         kill("ks-c", "ks-s").unwrap();
-        assert!(!reg().lock().unwrap().auto.contains_key("ks-s"), "stopped mid-turn, it stays for luna_session_send");
+        assert_eq!(crate::background::saves_for_test(), saves + 1, "a core killed right after still knows of the stop");
+        let limit = || reg().lock().unwrap().auto["ks-s"].idle_limit();
+        assert_eq!(limit(), STOPPED_IDLE_MS, "stopped mid-turn, it stays longer for luna_session_send");
+        kill("ks-c", "ks-s").unwrap();
+        crate::background::idle_for_test("ks-s", Provider::Claude, 2, false);
+        kill("ks-c", "ks-s").unwrap();
+        assert_eq!(limit(), STOPPED_IDLE_MS, "a second stop, for what it left, changes nothing of that");
+        let stopped_at = reg().lock().unwrap().auto["ks-s"].stopped_at.unwrap();
+        crate::background::turn_on_record_for_test("ks-s", stopped_at - 1);
+        assert_eq!(limit(), STOPPED_IDLE_MS, "the turn that was stopped, told of late");
+        crate::background::turn_on_record_for_test("ks-s", stopped_at + 1);
+        assert_eq!(limit(), AUTO_DELETE_IDLE_MS, "gone on with, it goes as any other");
+        // One its caller means to delete itself is not made to go by a stop.
+        reg().lock().unwrap().auto.remove("ks-s");
+        crate::background::in_turn_for_test("ks-s");
+        kill("ks-c", "ks-s").unwrap();
+        assert!(!reg().lock().unwrap().auto.contains_key("ks-s"), "autoDelete: false stays so");
         crate::background::gone_for_test("ks-s");
         forget("ks-s");
         forget("ks-c");
+    }
+
+    /// One stopped mid-turn is still there for its parent past a weekend's
+    /// 71 idle hours and gone at 73, whether one core or two counted them, and
+    /// never while something its turns left runs. Both providers alike.
+    #[test]
+    fn a_helper_stopped_mid_turn_goes_after_three_idle_days_across_cores() {
+        use crate::throttle::at_time_for_test;
+        const HOUR: u64 = 60 * 60 * 1000;
+        const T0: u64 = 1_000 * HOUR;
+        let pty = crate::pty::manager();
+        let known = |id: &str| reg().lock().unwrap().known.contains_key(id);
+        for (provider, id) in [(Provider::Claude, "sw-claude"), (Provider::Codex, "sw-codex")] {
+            let sweep = |hours: u64| at_time_for_test(T0 + hours * HOUR, || reap_these(pty, vec![id.into()], &[]));
+            let bg = serde_json::json!({ "background": true });
+            let stop = || {
+                register("sw-top", Provider::Claude, "C:/p", "C:/acc/anthropic/one", None, true, serde_json::json!({}));
+                register(id, provider, "C:/p", "C:/acc/one", Some("sw-top"), false, bg.clone());
+                reg().lock().unwrap().auto.insert(id.into(), Auto::default());
+                crate::background::idle_for_test(id, provider, 1, false);
+                crate::background::in_turn_for_test(id);
+                at_time_for_test(T0, || kill("sw-top", id)).unwrap();
+                crate::background::idle_for_test(id, provider, 2, false);
+            };
+
+            stop();
+            sweep(0);
+            sweep(71);
+            assert!(known(id), "{provider:?}: 71 hours idle");
+            // What a stopped turn left runs on: however long, nothing goes from under it.
+            crate::background::left_for_test(id, &[("tail.exe", 22105)]);
+            sweep(500);
+            assert!(known(id), "{provider:?}: something it left still runs");
+            crate::background::left_for_test(id, &[]);
+            sweep(501);
+            sweep(501 + 71);
+            assert!(known(id), "{provider:?}: counted from when that had gone");
+            sweep(501 + 73);
+            assert!(!known(id), "{provider:?}: 73 hours idle");
+            assert!(!crate::background::has(id));
+
+            // Over a restart: what the first core saved goes on in the second.
+            stop();
+            sweep(0);
+            let saved = serde_json::to_value(ties_of(id).unwrap()).unwrap();
+            assert_eq!(saved["autoDelete"], false, "a core from before the 72 hours leaves it be");
+            let again = |hours: u64| {
+                let ties: Ties = serde_json::from_value(saved.clone()).unwrap();
+                reg().lock().unwrap().auto.remove(id);
+                at_time_for_test(T0 + hours * HOUR, || crate::agents::tie_back(id, provider, "C:/p", "C:/acc/one", ties));
+            };
+            again(40);
+            sweep(40);
+            sweep(71);
+            assert!(known(id), "{provider:?}: 71 hours over two cores");
+            again(300);
+            sweep(300);
+            assert!(known(id), "{provider:?}: no core for days, and nobody had the chance to look");
+            again(40);
+            sweep(40);
+            sweep(73);
+            assert!(!known(id), "{provider:?}: 73 hours over two cores");
+            crate::background::gone_for_test(id);
+            forget(id);
+            forget("sw-top");
+        }
     }
 
     /// A helper the person is opening as a chat is theirs to be: its parent can

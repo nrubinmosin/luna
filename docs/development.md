@@ -17,12 +17,37 @@ and tests macOS on Apple silicon. See [Testing](testing.md) and
 The gate fails when the Rust pins disagree. Each base image has a tag and
 digest. Build images are tagged by a hash of their Dockerfile.
 `scripts/lib.ps1` also provides the build lock, build stamp and shared
-container arguments.
+container arguments. A test that runs a build script against a fake `docker`
+names a lock of its own (`$LunaBuildLockName`), so it waits for no build.
+
+A container that compiles, and the build of a toolchain image, gets half of
+Docker's processors (at least one), so that a build leaves room for other work
+on the PC; cargo starts as many jobs. `LUNA_BUILD_CPUS` sets another number, or
+`none` for no limit. GitHub's runners have none. An image build is limited only
+where `docker build` has `--resource`.
+
+On a PC the builds for tests (`windows-tests.ps1`, `test-build.ps1` and the
+test exe of `fake-cli-tests.ps1`) use the `quick` profile of
+`src-tauri/Cargo.toml`: the release without its link-time optimization,
+`debug_assertions` off as there, built in a fraction of the time, so the build
+lock is held that much less. GitHub's runners and every release build use
+`release`, and `-Full` on `windows-tests.ps1` and `test-build.ps1` does too,
+for measuring speed or load (`lib.ps1` `Get-TestProfile`). The screenshot
+harness and the test Linux core are `quick` everywhere.
+
+Tests built in cargo's `test` profile (the gate's and `linux-check.ps1`'s Linux
+tests, `gpui-shots.ps1 -Fit`, the macOS workflow) have their dependencies
+optimized (`[profile.test.package."*"]`, with debug information for backtraces
+alone), since the window's layout tests spend their time in GPUI. Luna's own
+crates are built as in any dev build, with `debug_assertions` and overflow checks
+on everywhere. The first such run in a target folder, and the first after a
+dependency moves, compiles longer for it; `cargo build` and clippy are not
+affected.
 
 ## First clone
 
 ```powershell
-git config core.hooksPath .githooks   # pre-commit and commit-msg hooks
+git config core.hooksPath .githooks   # pre-commit, commit-msg and pre-push hooks
 ```
 
 - In Docker Desktop, add the main checkout's folder once under Settings >
@@ -55,6 +80,46 @@ git config core.hooksPath .githooks   # pre-commit and commit-msg hooks
   the check's own tests are `scripts/check-commit-msg.test.sh`, run in
   `gate.ps1 -Group scripts`.
 
+- All three hooks run `scripts/check-private.sh`, which refuses what is real of
+  a person ([CONTRIBUTING.md](../CONTRIBUTING.md#nothing-private)): pre-commit
+  over the staged lines and new paths, commit-msg over the message, and
+  pre-push over the commits the remote does not have yet, which is where a
+  rebase, a cherry-pick or a `--no-verify` is caught. By hand: `--staged`,
+  `--message FILE`, `--range A..B`, `--tree [REV]` for every tracked file, or
+  `--text FILE...` (`-` for stdin). The private names come from
+  `info/private-names` in the shared git folder, `--list FILE`,
+  `$PRIVATE_NAMES_FILE`, or the base64 in `$PRIVATE_NAMES`. It exits 1 on a find
+  and 2 when it could not check: a list it cannot read, that is not UTF-8 text
+  or has no expression in it, or, with `--need-list`, none at all.
+  What it does not see: text in the pixels or a compressed part of a picture or
+  an archive, a name split over two lines or spelled another way, and names no
+  list has.
+- An agent's `gh` command goes through `.agents/hooks/gh-private.sh` first, a
+  pre-tool hook of both CLIs. One that posts nothing passes at once. One that
+  posts passes only if the hook can read all of it as it stands: words written
+  out in full, and files that are there and that no other command on the line
+  may change (or change the folder of). A variable, a `$(...)`, a
+  here-document, standard input, a pattern, or letters of flags written together
+  with `-F` is refused. So is any `gh`, even one that only reads, in what
+  another shell on the line is given (`bash`, `sh`, `pwsh`, `cmd`, `eval` and
+  the like: its arguments, its here-document, a pipe into it). The way that
+  always works is to write the text to a file in one call and post it in the
+  next with `--body-file FILE`, alone on its line. Codex runs a project's hooks
+  only once they are trusted
+  ([cli-compatibility.md](cli-compatibility.md#the-hook-before-a-gh-command)).
+
+  The hook guards against a slip, not against someone set on getting past it.
+  It does not see a `gh` run by a script, an alias, a function's or a
+  variable's value (`$G issue create`), a name put together from pieces, a
+  program that is no shell (Python, `ssh`, `Start-Process`, `source <(...)`),
+  another program that posts (`curl`), or a web page. One more way to hide a
+  `gh` from it belongs in this list, not in the hook: what gets by is caught by
+  `posts.yml` after the fact.
+- The tests are `scripts/check-private.test.sh`,
+  `scripts/check-private-event.test.sh` (which needs `jq`, and is passed over
+  without it but in CI) and `.agents/hooks/gh-private.test.sh`, run in
+  `gate.ps1 -Group scripts`, which also checks every tracked file.
+
 ## Scripts
 
 The gate a change passes is [CI](#ci) on GitHub, not a run of the scripts
@@ -70,27 +135,36 @@ full gates run one after another there, while CI runs them in parallel.
 
 | Command | What it does |
 | --- | --- |
-| `./scripts/ci-wait.ps1` | waits for the `ci.yml` run of a commit (`-Sha`, HEAD by default; a prefix that fits runs of several commits is refused, naming them) on a branch (`-Branch`, the current one by default) in the origin repository (`-Repo`), first for it to appear (GitHub may lag behind the push), then to finish; `-TimeoutMinutes` (120). Read-only: it reruns and cancels nothing. Each poll (`-PollSeconds`, 60) is one `gh run view` call, which answers for the run's status, conclusion, attempt and jobs together, so a rerun cannot pair one attempt's conclusion with another's jobs; a new attempt is followed, and so is a newer run of the same commit (each poll also lists the runs, as does the check before a finished run counts). It **fails fast**: as soon as a job has failed it prints that job with its failing steps and the tail of its log (read from the job log REST endpoint, `gh api repos/{repo}/actions/jobs/{id}/logs`, because `gh run view` refuses logs while the run goes; if that fails it says the log comes when the run ends), lists the jobs still running and exits 1, leaving the run going. A job that was canceled while the run goes on counts as a failure too, but only when seen on two polls in a row, which gives the run's own canceled conclusion (a newer push taking it down) the chance to end the wait first; that exits 1 saying "canceled". `-WaitAll` waits for the whole run instead, then reads its failed logs with `gh run view --log-failed`. On success it prints the run's id, url and each job's conclusion. The last `-LogLines` (40) lines of a failed log are shown, a job's log ending at its last `##[error]` line, not at the cleanup after it. The last pause before `-TimeoutMinutes` is cut to what is left, so the deadline gets a final poll. A GitHub rate limit (HTTP 403 or 429), also on the login check, is waited out, 2, 4, 8 minutes and then 10 at a time, and does not count as a `gh` failure; it still ends at `-TimeoutMinutes`. `gh` output that carries escape codes (a literal `^[` on this PC) is cleaned for the log tail, and a call `gh` refuses for its escape sequences is repeated with `--allow-escape-sequences` where this `gh` has that flag. Needs `gh`, logged in. Exits 0 on success, 1 on a failed run or job, 2 on timeout, 3 when `gh` is missing or not logged in, the repository, branch or commit cannot be worked out (a failed `git` lookup included), or `gh` fails five times in a row in one kind of call (listing runs, viewing the run; rate limits aside) while it polls. Its decisions and its polling loop, with `gh` replaced, are tested on sample JSON by `scripts/ci-wait-lib.test.ps1`, a step of the gate |
-| `./scripts/gate.ps1` | US English, PowerShell script tests, toolchain pins, Rust formatting and lints, Linux tests and the macOS bundle script tests. Stops at the first failure and reports a summary |
-| `./scripts/gate.ps1 -Group scripts` | the PowerShell checks and commit-message tests on the host. Other groups are `rust`, `windows`, and `release`; `-Group scripts,rust` runs several |
+| `./scripts/ci-wait.ps1` | waits for the `ci.yml` run of a commit (`-Sha`, HEAD by default; a prefix that fits runs of several commits is refused, naming them) on a branch (`-Branch`, the current one by default; with `-Sha` alone, the commit's run on any branch, a prefix being completed from the checkout) in the origin repository (`-Repo`), first for it to appear (GitHub may lag behind the push), then to finish; `-TimeoutMinutes` (120). Read-only: it reruns and cancels nothing. Each poll (`-PollSeconds`, 60) is one `gh run view` call, which answers for the run's status, conclusion, attempt and jobs together, so a rerun cannot pair one attempt's conclusion with another's jobs; a new attempt is followed, and so is a newer run of the same commit (each poll also lists the runs, as does the check before a finished run counts). It **fails fast**: as soon as a job has failed it prints that job with its failing steps and the tail of its log (read from the job log REST endpoint, `gh api repos/{repo}/actions/jobs/{id}/logs`, because `gh run view` refuses logs while the run goes; if that fails it says the log comes when the run ends), lists the jobs still running and exits 1, leaving the run going. A job that was canceled while the run goes on counts as a failure too, but only when seen on two polls in a row, which gives the run's own canceled conclusion (a newer push taking it down) the chance to end the wait first; that exits 1 saying "canceled". `-WaitAll` waits for the whole run instead, then reads its failed logs with `gh run view --log-failed`. On success it prints the run's id, url and each job's conclusion. The last `-LogLines` (40) lines of a failed log are shown, a job's log ending at its last `##[error]` line, not at the cleanup after it. The last pause before `-TimeoutMinutes` is cut to what is left, so the deadline gets a final poll. A GitHub rate limit (HTTP 403 or 429), also on the login check, is waited out, 2, 4, 8 minutes and then 10 at a time, and does not count as a `gh` failure; it still ends at `-TimeoutMinutes`. `gh` output that carries escape codes (a literal `^[` on this PC) is cleaned for the log tail, and a call `gh` refuses for its escape sequences is repeated with `--allow-escape-sequences` where this `gh` has that flag. Needs `gh`, logged in. Exits 0 on success, 1 on a failed run or job, 2 on timeout, 3 when `gh` is missing or not logged in, the repository, branch or commit cannot be worked out (a failed `git` lookup included), or `gh` fails five times in a row in one kind of call (listing runs, viewing the run; rate limits aside) while it polls. Its decisions and its polling loop, with `gh` replaced, are tested on sample JSON by `scripts/ci-wait-lib.test.ps1`, a step of the gate |
+| `./scripts/gate.ps1` | US English, PowerShell script tests, toolchain pins, Rust formatting and lints, Linux tests and the macOS bundle script tests. Stops at the first failing step and reports a summary. The script checks are one step: their files run side by side, a processor each, all to the end whatever fails, and the summary gives each file's time. A file still running after 10 minutes (5 on GitHub's runners) is stopped and fails, with what it had written |
+| `./scripts/gate.ps1 -Group scripts` | the PowerShell checks and commit-message tests on the host. Alone, it builds nothing and does not wait for the build lock. Other groups are `rust`, `windows`, and `release`; `-Group scripts,rust` runs several |
+| `./scripts/fmt.ps1` | rustfmt of the pinned toolchain over the workspace's crates (`src-tauri/rustfmt.toml`), writing to the tree; `gate.ps1 -Group rust` only checks. It builds no crate and takes no build lock, so it takes seconds. It needs the Linux toolchain image, and makes it first where it is missing. A rewritten file has LF endings, on a CRLF checkout too |
 | `./scripts/check-changes.ps1` | validates changelog fragments and requires one for product changes on feature branches |
 | `./scripts/labels.ps1` | creates or updates the issue labels CONTRIBUTING.md lists; `-Prune` deletes every other label, `-DryRun` prints the `gh` calls instead. Needs `gh`, logged in |
-| `./scripts/gate.ps1 -Windows` | adds clippy over the Windows build. The test builds below run no clippy, so this is the local check for a lint in Windows-only code |
-| `./scripts/windows-tests.ps1 -Build -Run` | the workspace unit tests and the vendored GPUI Windows crate tests cross-built as Windows executables (files named by cargo's JSON messages), copied to a folder of their own and run on this machine. `-Build` and `-Run` also work separately. `-Dir` selects the staging folder, which defaults to `test-build/windows-tests`. `-Build` writes only into a folder directly in `test-build/`. `-Filter checkout::tests,codex::trust::tests` runs tests matching either name fragment. Pass comma-separated fragments with `pwsh -File` or a string array from a PowerShell session. A filtered run fails if no tests pass. `-Package luna-docker-proxy,luna-window` builds the tests of the named crates alone, which holds the build lock for much less time (`gpui-pre-windows` only when named; `-p luna` still compiles the window and GPUI it depends on), and stages them into `test-build/windows-tests-package`, leaving the full set's executables; `-Run -Package` runs the named crates' alone, and fails for one with none there. The results go to the output stream, so `*> log` keeps them. |
-| `./scripts/linux-check.ps1` | the workspace built for Linux and all its unit tests run there, the Unix code (`keeper/`, `procs/unix.rs`, parts of `pty/`) included, which the Windows build leaves out (`gate.ps1 -Group rust` and the macOS workflow compile it too). Checkout mounted read-only, on Windows as a copy made before the build ([why](#linux-checks-on-windows)); caches in named volumes |
+| `./scripts/gate.ps1 -Windows` | adds CI's Windows clippy and [release-flavor check](#ci). The test builds below run no clippy, so this is the local check for a lint in Windows-only code. It does not check the tests without what `debug_assertions` gates, as CI builds them (`windows-tests.ps1 -Check` does) |
+| `./scripts/windows-tests.ps1 -Build -Run` | the workspace unit tests and the vendored GPUI Windows crate tests cross-built as Windows executables (files named by cargo's JSON messages), copied to a folder of their own and run on this machine. `-Build` and `-Run` also work separately. `-Dir` selects the staging folder, which defaults to `test-build/windows-tests`. `-Build` writes only into a folder directly in `test-build/`. `-Filter checkout::tests,codex::trust::tests` runs tests matching either name fragment. Pass comma-separated fragments with `pwsh -File` or a string array from a PowerShell session. A filtered run fails before any test for a fragment that no test's name contains, and if no tests pass. Tests behind `debug_assertions` (many of the native window's) are in neither profile it builds: it refuses a filter that names only those, says at its end which of them a wider one left out, and points to `linux-check.ps1 -Filter`, which runs them, as CI's `rust-linux` does. `-Package luna-docker-proxy,luna-window` builds the tests of the named crates alone, which holds the build lock for much less time (`gpui-pre-windows` only when named; `-p luna` still compiles the window and GPUI it depends on), and stages them into `test-build/windows-tests-package`, leaving the full set's executables; `-Run -Package` runs the named crates' alone, and fails for one with none there. On a PC it builds in the `quick` [profile](#toolchains), and in the release's with `-Full`. `-Check` type-checks those crates' tests with `-Build`'s profile and flags without building them (the integration tests too, which `-Build` leaves out), so a test that uses what only `debug_assertions` builds have fails here rather than in CI. It takes `-Package` and the build lock: about 2 minutes the first time in a checkout and under a minute after an edit, where CI's `-Build` step takes about 18. The results go to the output stream, so `*> log` keeps them. |
+| `./scripts/linux-check.ps1` | the workspace built for Linux and all its unit tests run there, the Unix code (`keeper/`, `procs/unix.rs`, parts of `pty/`) included, which the Windows build leaves out (`gate.ps1 -Group rust` and the macOS workflow compile it too). `-Filter relay,mcp::size` runs the tests whose names contain any of the fragments, all in one build, and fails before any test for a fragment that is in no test's name, or in ignored tests' alone. Checkout mounted read-only, on Windows as a copy made before the build ([why](#linux-checks-on-windows)); caches in named volumes |
 | `./scripts/docker-proxy-test.ps1` | builds a per-run copy of the Linux sidecar under the build lock and exercises its API and approval socket against Docker Desktop with the pinned local env-luna image and Ryuk 0.12.0. Pulls Ryuk if absent and removes the test pull afterward. See [Docker API proxy](architecture/docker-proxy.md). |
 | `./scripts/docker-proxy-build-test.ps1` | exercises buildx 0.39.1, Compose 5.8.1, image ownership, notices and refused builds through the standalone proxy. Pulls the pinned Docker CLI image if needed and removes that pull and the labeled test resources afterward. |
-| `./scripts/test-build.ps1` | the test build, `test-build/rm-luna-test.exe` (below); `-Test` is the Windows tests; `-Run -Notifications` to check its notifications |
+| `./scripts/test-build.ps1` | the test build, `test-build/rm-luna-test.exe` (below); `-Test` is the Windows tests; `-Run -Notifications` to check its notifications; `-Full` builds it, and `-Test`'s tests, in the release's [profile](#toolchains) |
 | `./scripts/build-windows.ps1` | the release exe, `src-tauri/target/x86_64-pc-windows-msvc/release/luna.exe` (self-contained), built with `cargo xwin build`; `-Source <folder>` builds another tree and writes the same paths there (the local release builds a git export that way) |
 | `./scripts/build-windows.ps1 -Installer` | and the unsigned NSIS setup, made by makensis from `src-tauri/windows/installer.nsi`: `…/release/bundle/nsis/rm-luna_*_x64-setup.exe` ([below](#installer)) |
+| `./scripts/installer-cases.ps1 -Build` | the setup for the [installer cases](#installer-cases), into `test-build/installer-cases`; `-Run` works on a GitHub-hosted Windows runner alone |
 | `./scripts/build-linux-core.ps1 -Out <directory>` | the Linux x86-64 release core and its build fingerprint, from the pinned Debian 13 Rust image. Its output path must have no links or junctions. Release builds get a fresh anonymous target volume, removed with the build container. A separate Debian 13 runtime container loads the exe as an unprivileged user with no network or capabilities and checks its fingerprint |
 | `sh scripts/macos-app.sh <exe> <version> <out-dir>` | `Luna.app` from a macOS build of the exe, with an ad-hoc seal (`codesign -s -`, no identity) where `codesign` is there; on a Mac (`LUNA_APP_DRY_RUN=1` elsewhere, as `scripts/macos-app.test.sh` in the gate does). No workflow runs it yet |
-| `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <parts of names>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Size 683x400` at those window sizes; `-Cpus 4` holds its containers to that many CPUs; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
+| `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <parts of names>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Size 683x400` at those window sizes; `-Cpus 4` holds its containers to that many CPUs instead of half of Docker's, `-Cpus 0` to none; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
 | `./scripts/fuzz.ps1` | the fuzz targets over the transcript readers, built and run in `docker/fuzz.Dockerfile`'s image; `-Seconds`, `-Reproduce <file>`, `-Minimize` (see [testing.md](testing.md#fuzzing)) |
-| `./scripts/live-tests.ps1` | the live suite on real CLIs and throwaway accounts (`scripts/test-accounts.ps1`); never run by CI, see [testing.md](testing.md). It runs the test build's managed CLIs, found through their `state.json` record, or else the matching `.exe` on `PATH` (`scripts/live-tests-lib.ps1`, tested on made-up trees by `scripts/live-tests-lib.test.ps1`, a step of the gate) |
+| `./scripts/live-tests.ps1` | the live suite on real CLIs and throwaway accounts (`scripts/test-accounts.ps1`); without a signed-in account, the tests that need none; exits 2 when some were left out; never run by CI, see [testing.md](testing.md). It runs the test build's managed CLIs, found through their `state.json` record, or else the matching `.exe` on `PATH` (`scripts/live-tests-lib.ps1`, which also picks the tests; tested on made-up input by `scripts/live-tests-lib.test.ps1`, a step of the gate) |
 | `./scripts/release.ps1` | bump the version and collect changelog fragments, or tag a release for the workflow (see [releasing.md](releasing.md)) |
+| `./scripts/clean.ps1` | what builds and checks left behind and has not been used for a while ([below](#what-is-kept-where)): it lists each with its size, last use and why, and deletes only with `-Apply`, which waits for a build in progress |
 | `./scripts/supply-chain.ps1` | the supply-chain checks: cargo-deny and gitleaks ([below](#supply-chain)) |
 | `./scripts/third-party-notices.ps1 -Out <file>` | the license texts and source for each crate linked into the Windows exe, the Rust standard library inventory, and the components listed in `third-party-licenses/components.json`. The installer ships the notices and the release publishes them. The script fails when a shipped crate has no license text |
+
+In Claude Code on Windows, `.agents/hooks/docker-msys.sh` refuses a Git Bash
+`docker` command whose bind mount MSYS would rewrite; run Docker from pwsh.
+Where the hook's `awk` is missing or fails, it refuses every command that
+mentions Docker, saying so, and lets the rest through. Its tests
+(`docker-msys.test.sh`) run in the gate's scripts group.
 
 For a test window provisioning an environment, build the local guest with
 `./scripts/build-linux-core.ps1 -Test -Out test-build/environment-test`.
@@ -114,11 +188,37 @@ under `test-build` and builds the Debian 13 image from `docker/env-luna`.
 It does not launch a window or sign a CLI in. It provisions the longest
 supported test name, checks the real socket, runtime, mounts and guest
 accounts for both providers, and checks that the partial tree, executable
-and management container survive interrupted checkpoints and restart. The
-runner removes fixture containers and the image only by their recorded IDs.
-Docker has no ID-conditional volume removal, so it reports and leaves the
-disposable named volumes in place. Its host evidence stays in
-`test-build/provision-*`.
+and management container survive interrupted checkpoints and restart. It
+removes what it made; only a run that fails keeps its logs, in
+`test-build/provision-*` ([testing.md](testing.md#what-a-run-leaves)).
+
+### What is kept where
+
+Nothing temporary grows without end, and what every check reuses is not thrown
+away after each run: it goes by age since it was last used, or past a size.
+
+| What | Kept |
+| --- | --- |
+| `luna-linux-target`, the Docker volume of every Linux check | up to 20 GB. Past that, each run of a check ends by removing the units used longest ago (`scripts/trim-target.sh`), never one used in the last two days; a warm set is some 14 GB. Incremental compilation is off there: every check starts with `cargo clean -p`, which removes what it would read |
+| Checkout copies, `luna-checkout-*` volumes | until the run ends. A run killed outright leaves its own: `clean.ps1` takes it |
+| Build images `luna-linuxcheck`, `luna-winbuild`, `luna-linux-core-runtime`, `luna-fuzz` | the one each checkout's Dockerfile names. The next image build removes another's tag once no build used it for 7 days |
+| Cargo targets of each worktree: `test-build/target`, `test-build/fake-cli-release-target`, `src-tauri/target`, `src-tauri/fuzz/target` | `clean.ps1` takes one not built for 7 days |
+| What a script writes in each worktree's `test-build/`, by its exact name: `*.log`, `provision-*`, `acceptance-artifacts-*`, the staging folders (`windows-tests`, `live-tests`, `notices`, ...), the script tests' folders, and each set under `shots/` holding only pictures as `gpui-shots.ps1` names them (the list is at the top of `scripts/clean-lib.ps1`) | `clean.ps1` takes what was not made or written for 14 days. A `provision-*` is there only of a run that failed or was killed. One whose `acceptance.json` names a volume that still exists stays, and so does one with a `run-ledger.json`: its run left something in Docker ([testing.md](testing.md#what-a-run-leaves)) |
+| The Windows tests' temp folder, `luna-windows-tests-<id>` in the system's temp (one for each staging folder: many tests need a folder outside any checkout) | gone after a run that passed. A failed one's stays until the next run empties it; `clean.ps1` takes it after 14 days |
+| A test's folder in the system's temp, `luna-<name>-<process id>`, by the names the sources under `src-tauri/` give | `clean.ps1` takes one not made or written for 14 days with no process under that id, and names a younger one |
+| `test-build/accounts` (sign-ins), and everything else: notes, `*.txt` and patches, a git checkout or a folder holding one, any other name | until a person removes it |
+| The cargo registry volumes, `luna-xwin-cache` and `luna-fuzz-target` | until a person removes them: a few GB, which every build reads |
+
+`clean.ps1` only names what it does not know as ours, so a new script's
+scratch waits for its pattern: once nothing in it is newer than 14 days, or at
+once past 1 GB. An environment's `luna-env-*` volume that no container has is
+named too. Ages are the newer of creation and write time, and a file moved in,
+or copied with `robocopy`, keeps both: an old log or set of shots brought into
+`test-build/` today counts as old. The script judges each thing again right before removing
+it, goes through no link, leaves what a running process or container names or a
+build holds locked, touches no other volume (an environment's `luna-env-*`
+included) and never runs `docker prune`. Once a wave has landed, run it, read
+the list and run it again with `-Apply`.
 
 ### Linux checks on Windows
 
@@ -129,13 +229,14 @@ CI fail. So on Windows `Invoke-LinuxCargo` (gate.ps1, linux-check.ps1,
 the target folders and other worktrees, into a volume of the run's own, which
 the build mounts read-only at `/app`, as CI mounts its checkout, and which the
 run removes. CI and other hosts mount the checkout itself. A run killed outright
-may leave its volume, named `luna-checkout-*`, for `docker volume rm`.
+may leave its volume, named `luna-checkout-*`, which
+`clean.ps1` removes.
 
 cargo reports errors on stderr, which `| Select-Object` does not take:
 `linux-check.ps1` puts both streams of its run into one for that. A formatting
 check needs no build: `gate.ps1 -Group rust` runs `cargo fmt --check` first,
-and since the checkout is read-only there, `cargo fmt` itself is run in a
-container of its own.
+and since the checkout is read-only there, `./scripts/fmt.ps1` does the
+formatting itself, in a container that may write to the tree.
 
 Write release notes in `changes/<slug>.md` with a lowercase slug and a
 `###` heading such as `### Fixed`, followed by bullets. Use `### None` with
@@ -152,9 +253,9 @@ assets, vendored crates, `Cargo.lock`, and Cargo's product dependency,
 feature, and release profile tables. Dedicated test files are exempt. On
 `master` and versioned release branches, only the content checks run.
 
-`pwsh -File scripts/check-text.ps1` checks every tracked text file for letters
-outside the Latin script and British spellings, and that known text types are
-UTF-8; generated, vendored and license files, binaries and links are passed
+`pwsh -File scripts/check-text.ps1` checks every text file git tracks,
+and new ones it does not ignore, for letters outside the Latin script and
+British spellings, and that known text types are UTF-8; generated, vendored and license files, binaries and links are passed
 over. Pass file paths to check only those files.
 A line that must keep its wording carries a `lang-check: allow` comment, either
 on that line or alone just above it.
@@ -218,7 +319,7 @@ dark scenes: `panes.png` from `chats-4-light.png`, `dark.png` from
 
 `./scripts/gpui-shots.ps1` shoots the native window: it builds
 `test-build/luna-window-shots.exe` (the window crate's `shots` feature, in the
-`shots` profile: release without its link-time optimization) in the Windows
+`quick` [profile](#toolchains)) in the Windows
 image and runs it here. Each scene of `src-tauri/crates/window/src/demo.rs`, in light
 and dark, is opened over a fake host past the right edge of the displays,
 never activated, and rendered in the app (`Window::render_to_image`) to
@@ -233,7 +334,8 @@ image, then shoots every scene at each of its sizes into
 Up to four of the harness run at once (`--part N/OF` gives each its share of the
 scenes), at about 5 s a shot each. `-Scenes` takes several parts of names
 (`-Scenes peek,title`). `-Size 683x400` shoots at a window size of your own, in
-logical pixels, and `-Cpus` caps the build's and the fit check's containers.
+logical pixels, and `-Cpus` sets the cap of the build's and the fit check's
+containers.
 
 The same exe runs the terminal's burst bench:
 `test-build/luna-window-shots.exe --bench 60 test-build/bench.json` feeds a
@@ -242,15 +344,28 @@ takes and writes its frame times, latencies, lock waits and the grid's
 checksum against a headless replay (architecture/native-window.md,
 "Screenshots").
 
+`test-build/luna-window-shots.exe --load 2 test-build/load.json` measures what
+the window costs while chats work: idle, one pane, four, chats off the board,
+streaming, a flood of output, typing, minimized and on another virtual desktop,
+2 s each, three rounds, about two and a half minutes in all. For each it prints
+the frames a second, the window thread's own processor time (which a busy PC
+does not change much) and that time a frame by part, and for typing the time
+from a key to the present that shows its echo. Names after the file
+(`streaming`, `four`) pick scenarios.
+
 The test build's board shows the chats of its own `window/chats.json` (or,
 on its first start, those its own data dir's 0.19 WebView store held); their
 accounts must be under `test-build/accounts`. For a smoke run that may use
 no global input and must not touch the clipboard, `LUNA_TEST_DRIVE` names a
-file of lines the window acts on (`keys ctrl-c enter`, `text words`,
+file of lines the window acts on (`keys ctrl-c enter`, each key pressed and
+let go of, `text words`,
 `focus 2`, `row 3`, `put 2 3`, `swap 1 2`, `unseat 1`, `toboard`, `dump`,
 `close`, one a line, read every 200 ms once its newline is written; `dump`
 writes the board's state into Luna's log, and `status`, `terms`, `panels` and
-`dialogs` the status bar's, the terminals', the panel's and the dialog's; the
+`dialogs` the status bar's, the terminals' (with what a copy just made says in
+the pane's strip), the panel's and the dialog's; with a hook's page up in
+Library, `library-says` writes what that page says of the hook and of each
+account; the
 status bar, orphan line, notices, dialogs and panels take commands of their
 own, all listed in `src-tauri/crates/window/src/drive.rs`) and `LUNA_TEST_CLIPBOARD` a JSON file standing in for the
 clipboard (`{"text": ...}`, `{"files": [...]}` or `{"image": true}`; an image
@@ -324,6 +439,9 @@ must be in reach. It fails on a control that is
   is meant: in a scene that opens a frame, only what is inside the frame is
   held to this, in one that opens a menu only what the menu must show.
 
+A line of explanation (`ui::note`) fails when it is laid out wider than the room
+it is given, as one in a wrapping row that does not shrink: its end is lost.
+
 A scene that opens anything names what it must then show, and the frame
 that must fit where it opened with nothing scrolled (`OPENS`), at every size
 (the status bar's "..." list only below 800 px, the only place it is) and
@@ -360,13 +478,16 @@ PR merged on the operator's yes. `./scripts/ci-wait.ps1` reads the outcome:
 
 | Job | Runs |
 | --- | --- |
-| `scripts` | `gate.ps1 -Group scripts` for the US English and changelog fragment checks and PowerShell tests, then the commit-message check over the pushed range |
+| `scripts` | `gate.ps1 -Group scripts` for the US English and changelog fragment checks and PowerShell tests, the tests of the shell checks and `check-private.sh --tree`, then the commit-message check and, on a push, `check-private.sh` over the pushed range and the branch name |
 | `rust-linux` | `gate.ps1 -Group rust` in `docker/linux-check.Dockerfile`'s image |
-| `windows-build` | `gate.ps1 -Group windows,release`, `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
-| `windows-tests` | runs those executables on a `windows-2025` runner |
+| `windows-lint` | `gate.ps1 -Group windows,release` |
+| `windows-build` | `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
+| `windows-tests` | runs those executables on a `windows-2025` runner, and fails in its last step when `windows-lint` did not succeed: the `master` ruleset asks for it and not for `windows-lint` |
 
 Run `./scripts/gate.ps1 -Group release` to check the app library and binary
-and their window crate in the Windows release profile. The check uses the
+and their window crate in the Windows release profile; `-Windows` includes it.
+The lints build the test flavor, so this is what finds a warning only the plain
+flavor has, such as an import that only the test build uses. The check uses the
 release's MSVC target and default features, with `LUNA_FLAVOR` unset and
 without test targets or the `shots` feature. The gate adds `-D warnings` to the
 MSVC target's Rust flags so warnings fail the check. `cargo xwin check` skips
@@ -375,7 +496,39 @@ code generation, linking, and installer packaging.
 `.github/workflows/pr.yml` runs `pr-message` on every pull request when it is
 opened, edited or pushed to: its title, with GitHub's ` (#N)`, and its
 description, checked as one commit message (`check-commit-msg.sh --message`),
-since a squash or a merge makes them the commit on master.
+since a squash or a merge makes them the commit on master. Its `private-names`
+job looks for anything private in the title, the body, the branch name and the
+commits. `.github/workflows/posts.yml` does so for issues, comments, reviews,
+discussions and releases: after the fact, since GitHub cannot refuse a post, so
+a red run is the notice. A release counts as the owner's text whoever its author
+is: `release.yml` drafts it as GitHub's bot.
+
+Both run `scripts/check-private-event.sh`, which reads the text from the
+event's file and checks the list only against what the owner's account wrote: a
+title only if the owner opened the item, a body only if the owner wrote it.
+Otherwise a stranger could put a guess at the list in a title and watch the run
+turn red. What the owner quotes of a stranger is the owner's text, and is
+checked: do not quote what looks like a guess.
+
+The names come from the repository secret `PRIVATE_NAMES`: the list in base64,
+on one line. A runner puts `***` for each line of a secret wherever its log
+shows that text, so a list in plain lines would mark the names in a public log.
+In base64 there is no such line, and the check never prints what it found: a log
+gives the place alone, neither the text nor the number of the list's line, which
+only a run on your machine shows. After a change to the list, set the secret
+again, in Git Bash or another POSIX shell:
+
+```sh
+base64 <"$(git rev-parse --git-common-dir)/info/private-names" | tr -d '\r\n' | gh secret set PRIVATE_NAMES
+```
+
+A secret that is not base64 of UTF-8 text, or has no expression in it, fails the
+check. So does a missing or empty one, on a push and on what the owner wrote.
+Only where GitHub gives a run no secrets (a fork's own CI, a pull request from a
+fork and the reviews of it, a push by Dependabot) do the general patterns run
+alone, and the log says so. After a find in the owner's text the log gives the post's address and the
+command that shows the name on a machine with the list.
+A run of `ci.yml` by hand checks every tracked file too.
 
 `.github/workflows/scorecard.yml` runs [OpenSSF
 Scorecard](https://github.com/ossf/scorecard) on pushes to master and weekly:
@@ -545,11 +698,31 @@ built with `cargo xwin build`; the setup lands at
   used by the uninstaller when the install folder is unwritable.
 
 It is never run on the development machine: an install writes the
-registry and the Start menu. The script is checked by compiling it, and by
+registry and the Start menu. The script is checked by compiling it, by running
+it on a throwaway machine ([below](#installer-cases)), and by
 reading it against Tauri's template; the setup it makes, by the updater's
 own check, which a Windows test exe runs on the file named in
 `LUNA_CHECK_SETUP`
 (`--ignored --exact desktop::updater::tests::the_setup_in_luna_check_setup_passes_for_one`).
+
+### Installer cases
+
+`./scripts/installer-cases.ps1` runs the setup and the uninstaller for real:
+beside other copies of Luna, over data an uninstall kept, and as an update of
+the released setup it pins by digest. `-Build` compiles `installer.nsi` around a
+stand-in for Luna's exe, which starts nothing and notes how it was called, with
+what no release has (`LUNA_CASES`): `/DELETEDATA`, the confirmation page's box for
+a silent uninstall; `/TOKENTYPE=2`, the uninstaller's token taken for the elevated
+half of a split one; and the variable `LUNA_CASES_PLACES`, for a drive that does
+not tell where its folders are. That setup goes by Luna's own names, so it refuses
+to run anywhere but on a GitHub runner. `-Run` uses Luna's own names and registry keys, so it
+refuses to start anywhere but on a GitHub-hosted runner, where it runs the cases
+as a standard user it makes, since Setup refuses administrator rights, then
+that refusal, and the uninstaller with such rights, as the runner's own.
+`.github/workflows/installer.yml` does both when the installer's scripts, the
+cases or the build image change, or when started by hand; `ci-wait.ps1` does not
+wait for it (`gh run list --workflow installer.yml`). A change to what the setup
+or the uninstaller touches adds its case there.
 
 ## Releases
 

@@ -71,6 +71,78 @@ function Get-BaseImages {
     }
 }
 
+# Luna's own build images, one per Dockerfile Build-Image is given: the only
+# ones it ever removes a tag of.
+$LunaBuildImages = 'luna-linuxcheck', 'luna-winbuild', 'luna-linux-core-runtime', 'luna-fuzz'
+
+# Drops the tags older Dockerfiles left behind once no build used them for a
+# week. Every build tags its image anew, so Docker's tag time is when it was
+# last used, and a worktree still on an older Dockerfile keeps that one. Only
+# hash tags of the images above go, never $Keep, and never one a container
+# holds (`docker image rm` refuses without -f).
+function Remove-StaleBuildImages([string]$Keep, [timespan]$Unused = '7.00:00:00') {
+    $pattern = "^($($LunaBuildImages -join '|')):[0-9a-f]{12}$"
+    foreach ($tag in @(docker image ls --format '{{.Repository}}:{{.Tag}}') -cmatch $pattern) {
+        if ($tag -ceq $Keep) { continue }
+        $json = docker image inspect --format '{{json .Metadata.LastTagTime}}' $tag
+        if ($LASTEXITCODE) { continue }
+        $used = [datetimeoffset]::new(($json | ConvertFrom-Json))
+        # Year 1: never tagged here, so nothing says when it was last used.
+        if ($used.Year -lt 2000 -or [datetimeoffset]::UtcNow - $used -lt $Unused) { continue }
+        docker image rm $tag | Out-Null
+        if (-not $LASTEXITCODE) { Write-Host "removed $tag, a build image unused since $($used.ToString('yyyy-MM-dd'))" }
+    }
+    # A tag that would not go fails nothing: callers read this.
+    $global:LASTEXITCODE = 0
+}
+
+# Whether this is one of GitHub's runners rather than a person's PC.
+function Test-GitHubRunner { $env:GITHUB_ACTIONS -ceq 'true' }
+
+# The cargo profile the builds for tests use, which is also the name of the
+# folder it builds into. On a PC, where a build holds everyone's build lock, the
+# `quick` one (Cargo.toml). GitHub's runners build as the release does, and so
+# does a script's -Full, for measuring speed or load. debug_assertions are off
+# in both.
+function Get-TestProfile([switch]$Full) {
+    if ($Full -or (Test-GitHubRunner)) { 'release' } else { 'quick' }
+}
+
+# How many of Docker's processors a container that compiles may use, 0 for all:
+# half of them, so that a build leaves room for the other work on a person's
+# PC. GitHub's runners do nothing else and give all. LUNA_BUILD_CPUS overrides
+# both: a number, or `none` for no limit.
+function Get-BuildCpus {
+    $set = "$env:LUNA_BUILD_CPUS".Trim()
+    if ($set -eq 'none') { return 0 }
+    if ($set) {
+        # A cast reads the point as the decimal sign in any culture.
+        if ($set -match '^\d{1,4}(\.\d{1,2})?$' -and [double]$set) { return [double]$set }
+        throw "LUNA_BUILD_CPUS takes a number of processors above 0, or none, not '$set'"
+    }
+    if (Test-GitHubRunner) { return 0 }
+    # Docker's own count: Docker Desktop's machine may have fewer than the PC.
+    $count = "$(docker info --format '{{.NCPU}}')"
+    if ($LASTEXITCODE -or $count -notmatch '^[1-9]\d*$') { throw "docker info did not say how many processors Docker has (exit $LASTEXITCODE)" }
+    [math]::Max(1, [math]::Floor([int]$count / 2))
+}
+
+# That limit as `docker run` arguments. Cargo and the test harness read
+# the quota it sets and start as many jobs, rounded down. Of two --cpus Docker
+# takes the last, so a caller's own goes after these.
+function Get-BuildCpuArgs {
+    $cpus = Get-BuildCpus
+    if ($cpus) { '--cpus', $cpus.ToString([cultureinfo]::InvariantCulture) }
+}
+
+# The same limit for `docker build`, which counts in microseconds of each
+# 100 ms. A Docker without --resource builds unlimited. The flag is no part of
+# the layer cache's key.
+function Get-ImageCpuArgs {
+    $cpus = Get-BuildCpus
+    if ($cpus -and "$(docker build --help)" -match '--resource\b') { '--resource', "cpu-quota=$([int]($cpus * 100000))" }
+}
+
 # Builds one of the toolchain images in docker/
 # and returns the image to run. The tag is a hash of what the image is built
 # from, the Dockerfile: every checkout on the machine shares Docker, and under a
@@ -82,9 +154,11 @@ function Build-Image([string]$Name, [string]$Dockerfile) {
     $sha = [Security.Cryptography.SHA256]::Create()
     $hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))[0..5] | ForEach-Object { $_.ToString('x2') })
     $image = "${Name}:$hash"
+    $cpus = @(Get-ImageCpuArgs)
     Invoke-Checked "docker build of $image" {
-        docker build -t $image -f $file (Join-Path $RepoRoot 'docker') | Out-Host
+        docker build @cpus -t $image -f $file (Join-Path $RepoRoot 'docker') | Out-Host
     }
+    Remove-StaleBuildImages $image
     $image
 }
 
@@ -103,6 +177,14 @@ function Get-WinBuildVolumes {
         '-v', 'luna-cargo-registry:/usr/local/cargo/registry'
     )
 }
+
+# The workspace members, by name: a plain `cargo fmt` would take the root
+# package alone, and `--all` the vendored crates too (fmt.ps1, gate.ps1).
+$CargoMembers = '-p luna -p luna-window -p luna-docker-proxy'
+$CargoFmt = "cargo fmt $CargoMembers"
+# What a build in the target volume every checkout shares starts with, so that
+# it takes no member as another checkout left it (Invoke-LinuxCargo).
+$CargoClean = "cargo clean --locked $CargoMembers"
 
 # The test flavor's build environment (test-build.ps1, windows-tests.ps1), with
 # a cargo target dir of its own in test-build/, so a test build never overwrites
@@ -137,8 +219,9 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
     $cmd = ConvertTo-BashScript "set -e`n$Script"
     Initialize-HostDirs -Root $Root
     $volumes = Get-WinBuildVolumes
+    $cpus = @(Get-BuildCpuArgs)
     Invoke-Checked $What {
-        docker run --rm `
+        docker run --rm @cpus `
           -e LUNA_BUILD=$Build `
           -e CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C link-arg=/IGNORE:4099" `
           @DockerArgs `
@@ -149,6 +232,11 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
           bash -c $cmd
     }
 }
+
+# The target volume is held to this size (trim-target.sh): the units used longest
+# ago go after a run, and never one used in the last two days. A warm set of
+# checks and shots is some 14 GB.
+$LinuxTargetMaxMiB = 20 * 1024
 
 # Runs a bash script in src-tauri/ in a Linux toolchain image (linux-check.Dockerfile),
 # with the checkout read-only, so it leaves nothing behind there. Call it inside
@@ -162,9 +250,10 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
 #
 # Every checkout shares the target volume under the same /app path, and cargo goes
 # by file times: a checkout whose sources are older than the last build would pass
-# for up to date. So a script that builds the crate starts with
-# `cargo clean -p luna`; its dependencies stay cached. A volume to each checkout
-# would cost a full build and 6 GB apiece.
+# for up to date. So a script that builds the crates starts with $CargoClean,
+# which takes every member; their dependencies stay cached. A volume to each
+# checkout would cost a full build and 6 GB apiece. That clean takes the
+# incremental folders too, so none would ever be read back: CARGO_INCREMENTAL=0.
 #
 # That rebuild and what it makes are one step, under a lock in the volume itself:
 # with another check's build landing between the two, this one would run that
@@ -186,9 +275,12 @@ function Invoke-LinuxCargo([string]$What, [string]$Build, [string]$Image, [strin
 set -e
 exec 9>/target/.linux-check.lock
 flock -n 9 || { echo 'another Linux check is using these volumes; waiting for it' >&2; flock 9; }
+# After the run, so that what it used counts as used; still under the lock.
+trap 'if [ -f /app/scripts/trim-target.sh ]; then bash /app/scripts/trim-target.sh /target $LinuxTargetMaxMiB >&2 || true; fi' EXIT
 cd /app/src-tauri
 $Script
 "@
+    $cpus = @(Get-BuildCpuArgs)
     $volume = if ($Copy) { "luna-checkout-$([guid]::NewGuid().ToString('n'))" }
     $source = if ($volume) { $volume } else { $RepoRoot }
     try {
@@ -200,11 +292,12 @@ $Script
         # --init: the keeper's tests leave orphans to PID 1, and only a real init
         # reaps them; otherwise they stay zombies and look alive to kill(pid, 0).
         Invoke-Checked $What {
-            docker run --rm --init `
+            docker run --rm --init @cpus `
               -e CI `
               -e LUNA_BUILD=$Build `
               -e LUNA_FLAVOR=test `
               -e CARGO_TARGET_DIR=/target `
+              -e CARGO_INCREMENTAL=0 `
               @DockerArgs `
               -v "${source}:/app:ro" `
               -v luna-linux-target:/target `
@@ -215,6 +308,118 @@ $Script
         }
     } finally {
         if ($volume) { docker volume rm $volume | Out-Null }
+    }
+}
+
+# The bash that builds the workspace's tests and runs them, or those whose names
+# contain any of $Filter. Each of those must be in the name of one that runs, not
+# only of ignored ones, or what it was to run would be missed with nothing said. The strings are split at commas:
+# `pwsh -File` hands a list over whole.
+function Get-LinuxTestScript([string[]]$Filter = @()) {
+    $cargo = 'cargo test --locked --workspace --lib --bins --tests'
+    if ($Filter.Count -eq 0) { return $cargo }
+    $filters = @($Filter -split ',' | ForEach-Object { $_.Trim() })
+    # They go into the script as they are.
+    if (@($filters -cnotmatch '^[a-zA-Z0-9_:]+$').Count) { throw '-Filter needs a test name fragment in each position' }
+    @"
+$cargo --no-run
+list() { $cargo -- --list "`$@" 2>/dev/null | sed -n 's/: test`$//p'; }
+ignored=`$(list --ignored)
+names=`$(list | grep -vxF -e "`$ignored" || true)
+for part in $($filters -join ' '); do
+    case "`$names" in
+        *"`$part"*) ;;
+        *) echo "-Filter `$part matches no test that runs"; exit 1 ;;
+    esac
+done
+$cargo -- $($filters -join ' ')
+"@
+}
+
+# The tests behind `#[cfg(debug_assertions)]`, on themselves, their module or
+# their file: Linux's builds and CI's `rust-linux` hold them, and no Windows
+# build for tests does (Get-TestProfile). Read off the sources, so no build is
+# needed to name them: a module is where its file is (no `#[path]`), and an end
+# of one in a file is at its own indent, as rustfmt leaves it. A test that a
+# macro makes is not found. Each as its crate and the name its executable lists.
+function Get-DebugOnlyTests([string]$Workspace = (Join-Path $RepoRoot 'src-tauri')) {
+    $gate = '^\s*#!?\[cfg\((?!.*\bnot\().*\bdebug_assertions\b'
+    foreach ($manifest in Get-Item (Join-Path $Workspace 'Cargo.toml'), (Join-Path $Workspace 'crates/*/Cargo.toml') -ErrorAction SilentlyContinue) {
+        $source = Join-Path $manifest.DirectoryName 'src'
+        if (-not (Test-Path -LiteralPath $source)) { continue }
+        $crate = if ((Get-Content -LiteralPath $manifest.FullName -Raw) -match '(?m)^name\s*=\s*"([^"]+)"') { $Matches[1] }
+        # By module, those with a gate in them; a gated `mod x;` adds x's files.
+        # (PSBase, as a module may be called `keys`.)
+        $files = [Collections.Generic.Dictionary[string, string]]::new()
+        $lib = Test-Path -LiteralPath (Join-Path $source 'lib.rs')
+        foreach ($file in [IO.Directory]::EnumerateFiles($source, '*.rs', 'AllDirectories')) {
+            $module = [IO.Path]::GetRelativePath($source, $file) -replace '\.rs$'
+            # An executable over the library, whose tests are the library's.
+            if ($lib -and $module -match '^(main$|bin\b)') { continue }
+            $module = $module -replace '[\\/]', '::' -replace '(^|::)(lib|main|mod)$'
+            $files[$module] = $file
+        }
+        $todo = [Collections.Generic.Queue[object]]::new()
+        foreach ($module in $files.PSBase.Keys) {
+            if ([IO.File]::ReadAllText($files[$module]).Contains('debug_assertions')) { $todo.Enqueue(@($module, $false)) }
+        }
+        $names = [Collections.Generic.HashSet[string]]::new()
+        while ($todo.Count) {
+            $module, $all = $todo.Dequeue()
+            # The modules open around a line, each with its indent and gate.
+            $in = [Collections.Generic.Stack[object]]::new()
+            $in.Push(@{ Name = $module; Indent = -1; Gated = $all })
+            $gated = $false; $test = $false
+            foreach ($line in [IO.File]::ReadAllLines($files[$module])) {
+                if ($line -match '^\s*#!?\[') {
+                    if ($line -match $gate) { if ($line.TrimStart().StartsWith('#!')) { $in.Peek().Gated = $true } else { $gated = $true } }
+                    elseif ($line -match '^\s*#\[(\w+::)*test\b') { $test = $true }
+                    continue
+                }
+                if ($line -match '^\s*(//|$)') { continue }
+                $here = $in.Peek()
+                if ($line -match '^( *)\}' -and $Matches[1].Length -eq $here.Indent) { [void]$in.Pop() }
+                elseif ($line -match '^( *)(?:pub(?:\([^)]*\))? )?mod (\w+)( \{$|;)') {
+                    $inner = @($here.Name, $Matches[2] -ne '') -join '::'
+                    $gated = $gated -or $here.Gated
+                    if ($Matches[3] -ne ';') { $in.Push(@{ Name = $inner; Indent = $Matches[1].Length; Gated = $gated }) }
+                    elseif ($gated) {
+                        foreach ($child in $files.PSBase.Keys) { if ($child -ceq $inner -or $child.StartsWith("${inner}::")) { $todo.Enqueue(@($child, $true)) } }
+                    }
+                } elseif ($test -and ($gated -or $here.Gated) -and $line -match '^\s*(?:pub(?:\([^)]*\))? )?(?:async )?fn (\w+)') {
+                    [void]$names.Add((@($here.Name, $Matches[1] -ne '') -join '::'))
+                }
+                $gated = $false; $test = $false
+            }
+        }
+        foreach ($name in $names) { [pscustomobject]@{ Crate = $crate; Name = $name } }
+    }
+}
+
+# What windows-tests.ps1 -Filter says of its $Filters, the build holding $Names
+# and lacking $DebugOnly: Refused, why the run cannot be (a fragment that is in
+# no test's name there), or Missing, the tests it leaves out unasked.
+function Get-FilterFaults([string[]]$Filters, [string[]]$Names, [string[]]$DebugOnly, [string]$Dir) {
+    $of = { param($Part, $All) @($All | Where-Object { $_ -and $_.Contains($Part) }) }
+    $some = { param($All) (@($All | Select-Object -First 3) -join ', ') + $(if ($All.Count -gt 3) { ", and $($All.Count - 3) more" }) }
+    $lacking = @($DebugOnly | Where-Object { $_ -cnotin $Names })
+    $refused = foreach ($part in $Filters) {
+        if (& $of $part $Names) { continue }
+        $behind = @(& $of $part $lacking)
+        if (-not $behind) {
+            "-Filter $part matches no test in $Dir (one that a macro makes behind debug_assertions is not told apart: ./scripts/linux-check.ps1 -Filter $part has those)"
+            continue
+        }
+        "-Filter $part names only tests that need debug_assertions, which no Windows build for tests has, in CI either: " +
+        "$(& $some $behind). Run them with ./scripts/linux-check.ps1 -Filter $part, or push and read CI's rust-linux"
+    }
+    $missing = @($lacking | Where-Object { $name = $_; $Filters.Where({ $name.Contains($_) }, 'First') })
+    [pscustomobject]@{
+        Refused = @($refused) -join "`n"
+        Missing = if ($missing) {
+            "NOT RUN: at least $($missing.Count) that -Filter names need debug_assertions, which this build lacks: $(& $some $missing). " +
+            "./scripts/linux-check.ps1 -Filter $($Filters -join ',') runs them, and so does CI's rust-linux"
+        }
     }
 }
 
@@ -250,9 +455,13 @@ function Assert-ToolchainPins {
 # once break each other ("Failed to setup MSVC CRT"). Linux builds have their
 # own volumes but share the machine's CPU and Docker's disk. Off Windows a named
 # mutex reaches only the user's own processes, so the Linux check also locks its
-# volumes.
+# volumes. A test that runs a build script against a fake docker sets
+# $LunaBuildLockName to a name of its own, which the scripts it calls see: it
+# builds nothing, so it does not wait behind a build.
 function Use-BuildLock([scriptblock]$Body) {
-    $lock = [System.Threading.Mutex]::new($false, 'Global\luna-docker-build')
+    # Looked up in place: $Body would see a local of this function's.
+    $lock = [System.Threading.Mutex]::new($false,
+        (Get-Variable LunaBuildLockName -ValueOnly -ErrorAction SilentlyContinue) ?? 'Global\luna-docker-build')
     $held = $false
     try {
         try {
@@ -313,6 +522,10 @@ function Start-ShortcutRemoval([string]$Shortcut, [string]$Exe) {
     Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList '-NoProfile', '-EncodedCommand', $encoded
 }
 
+# The account live-tests.ps1 makes, empties and removes for itself, under each
+# provider's folder of test-build/accounts: test-accounts.ps1 makes none by it.
+$OwnAccountName = 'live-signed-out'
+
 # Whether an account folder holds a login its CLI can start on, by the rule
 # Luna's own spawns go by (agents/spawn/account.rs `signed_in`): Claude Code's
 # OAuth refresh token, not past its refreshTokenExpiresAt, or Codex's ChatGPT
@@ -320,11 +533,15 @@ function Start-ShortcutRemoval([string]$Shortcut, [string]$Exe) {
 # its tokens once a refresh is refused). Under auth_mode chatgptAuthTokens
 # (tokens a host application supplies, which carry an empty refresh token) the
 # access token alone counts: Codex 0.169.0 keeps those in memory and writes no
-# such auth.json, but would load one. $Provider is the accounts folder's name
-# for it, anthropic or openai.
+# such auth.json, but would load one. A file that is there and cannot be read
+# counts as signed in, so that nothing takes a login for absent. $Provider is
+# the accounts folder's name for it, anthropic or openai.
 function Test-AccountSignedIn([string]$Provider, [string]$Path) {
     $file = if ($Provider -eq 'anthropic') { '.credentials.json' } else { 'auth.json' }
-    $json = try { Get-Content -LiteralPath (Join-Path $Path $file) -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable } catch { $null }
+    try { $raw = Get-Content -LiteralPath (Join-Path $Path $file) -Raw -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return $false }
+    catch { return $true }
+    $json = try { $raw | ConvertFrom-Json -AsHashtable } catch { $null }
     if (-not $json) { return $false }
     $text = { param($Value) $Value -is [string] -and $Value.Trim() -ne '' }
     if ($Provider -eq 'anthropic') {

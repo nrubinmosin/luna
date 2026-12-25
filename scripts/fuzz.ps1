@@ -85,8 +85,9 @@ cp ../Cargo.lock Cargo.lock
 cargo fuzz build --sanitizer none --debug-assertions --target-dir /target
 cp $bin/claude_transcript $bin/codex_rollout /run-bin/
 "@
+        $cpus = @(Get-BuildCpuArgs)
         Invoke-Checked 'cargo fuzz build' {
-            docker run --rm -e LUNA_BUILD=$stamp -e LUNA_FLAVOR=test -v "${RepoRoot}:/app:ro" -v "${runBin}:/run-bin" @volumes $images.fuzz bash -c $script
+            docker run --rm @cpus -e LUNA_BUILD=$stamp -e LUNA_FLAVOR=test -v "${RepoRoot}:/app:ro" -v "${runBin}:/run-bin" @volumes $images.fuzz bash -c $script
         }
     }
 

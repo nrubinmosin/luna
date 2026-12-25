@@ -14,8 +14,6 @@ type Tokens = BTreeMap<String, Option<String>>;
 static TOKENS: OnceLock<Mutex<Tokens>> = OnceLock::new();
 static HOOKS: OnceLock<mpsc::SyncSender<(String, HookReceipt)>> = OnceLock::new();
 static EXITS: OnceLock<Mutex<BTreeMap<String, Option<u64>>>> = OnceLock::new();
-#[cfg(target_os = "linux")]
-static GUARD_ASKS: OnceLock<mpsc::SyncSender<Value>> = OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 enum HookReceipt {
@@ -210,65 +208,29 @@ fn helper_reply(parent: &str, provider: Provider, prompt: &str, expected: &str) 
     result.map(|()| child)
 }
 
+/// The starts of a core that runs in an environment: no CLI is given what tells
+/// the core so, in a chat, in a sign-in or in any turn of a helper, whose later
+/// turns each start a process of their own.
 #[cfg(target_os = "linux")]
-fn verify_guard(accounts: &Path, work: &str, asks: &mpsc::Receiver<Value>) -> Result<()> {
-    let environment = std::env::var(crate::environments::GUEST_ENV)?;
-    let ask = |id: &str| -> Result<Value> {
-        let mut frame = asks.recv_timeout(Duration::from_secs(5))?;
-        assert_eq!(frame["session"], id);
-        assert_eq!(frame["environment"].as_str(), Some(environment.as_str()));
-        assert_eq!(frame["command"], "docker guard-fixture");
-        frame.as_object_mut().ok_or("guard ask is not an object")?.remove("reason");
-        frame["allow"] = Value::Bool(true);
-        Ok(frame)
-    };
-    let answer = |args| crate::corecmd::dispatch_as("docker_guard_answer", args, Some(agents::Window::of(std::process::id())), 0, None);
+fn verify_core_markers(accounts: &Path, work: &str) -> Result<()> {
+    let kept = interactive::CORE_MARKERS_KEPT;
     for provider in Provider::ALL {
         let account = accounts.join(provider.accounts_dir()).join("smoke");
-        let account = account.to_str().ok_or("fake guard account path is not UTF-8")?;
+        let account = account.to_str().ok_or("fake account path is not UTF-8")?;
         let pane = chat(provider, account, work, None)?;
         let id = &pane.0;
-        action(id, "guard-inventory", "LUNA-FAKE-GUARD inventory present")?;
-        action(id, "guard-pass", "LUNA-FAKE-GUARD pass guard-pass")?;
-        action(id, "guard-long-pass", "LUNA-FAKE-GUARD pass guard-long-pass")?;
-        action(id, "guard-wrong-chat", "LUNA-FAKE-GUARD deny guard-wrong-chat")?;
-        if provider == Provider::Claude {
-            action(id, "guard-fixture", "LUNA-FAKE-GUARD ask guard-fixture")?;
-            assert!(asks.try_recv().is_err(), "interactive Claude asks in its own CLI");
-        } else {
-            action(id, "guard-long-other", "LUNA-FAKE-GUARD deny guard-long-other")?;
-            assert!(asks.try_recv().is_err(), "an oversized command cannot be recorded as an ask");
-            action(id, "guard-fixture", "LUNA-FAKE-GUARD deny guard-fixture")?;
-            let exact = ask(id)?;
-            let mut other = exact.clone();
-            other["session"] = "fake-wrong-chat".into();
-            assert!(answer(other).is_err());
-            answer(exact.clone())?;
-            action(id, "guard-other", "LUNA-FAKE-GUARD deny guard-other")?;
-            action(id, "guard-retry", "LUNA-FAKE-GUARD pass guard-retry")?;
-            assert!(answer(exact).is_err(), "the used ask cannot be approved again");
-            action(id, "guard-replay", "LUNA-FAKE-GUARD deny guard-replay")?;
-            let _ = ask(id)?;
-        }
-        let helper = spawn_helper(id, provider, "guard-fixture")?;
+        action(id, "core-markers", kept)?;
+        let helper = spawn_helper(id, provider, "core-markers")?;
         let result = (|| -> Result<()> {
-            let finish = |baseline, expected| -> Result<()> {
-                let waited = agents::wait(id, &helper, "turn_done", 20, Some(baseline), None, &crate::mcp::Call::new())?;
-                assert_eq!(waited.outcome, "turn_done");
-                assert_eq!(waited.turns_ended, baseline + 1);
-                assert_eq!(waited.reply.as_deref(), Some(expected));
-                until("the guarded helper process to exit", || (!crate::background::has_work(&helper)).then_some(()))?;
-                Ok(())
-            };
-            finish(0, "LUNA-FAKE-GUARD deny guard-fixture")?;
-            let exact = ask(&helper)?;
-            answer(exact.clone())?;
-            agents::send(id, &helper, "guard-retry", false, None, true)?;
-            finish(1, "LUNA-FAKE-GUARD pass guard-retry")?;
-            assert!(answer(exact).is_err());
-            agents::send(id, &helper, "guard-replay", false, None, true)?;
-            finish(2, "LUNA-FAKE-GUARD deny guard-replay")?;
-            let _ = ask(&helper)?;
+            for turn in 0..3 {
+                if turn > 0 {
+                    agents::send(id, &helper, "core-markers", false, None, true)?;
+                }
+                let waited = agents::wait(id, &helper, "turn_done", 20, Some(turn), None, &crate::mcp::Call::new())?;
+                assert_eq!((waited.outcome, waited.turns_ended), ("turn_done", turn + 1));
+                assert_eq!(waited.reply.as_deref(), Some(kept));
+                until("the helper process to exit", || (!crate::background::has_work(&helper)).then_some(()))?;
+            }
             Ok(())
         })();
         let _ = agents::kill(id, &helper);
@@ -277,11 +239,10 @@ fn verify_guard(accounts: &Path, work: &str, asks: &mpsc::Receiver<Value>) -> Re
         close(&pane)?;
         if provider == Provider::Claude {
             let login = start_pane(provider, account, account, None, true)?;
-            action(&login.0, "guard-inventory", "LUNA-FAKE-GUARD inventory present")?;
-            action(&login.0, "guard-fixture", "LUNA-FAKE-GUARD ask guard-fixture")?;
+            action(&login.0, "core-markers", kept)?;
             close(&login)?;
         }
-        println!("{} fake PTY and helper Docker guard passed", provider.as_str());
+        println!("{} fake PTY and helper got no core markers", provider.as_str());
     }
     Ok(())
 }
@@ -458,19 +419,9 @@ pub(super) fn run() -> Result<()> {
     let _ = EXITS.set(Mutex::new(BTreeMap::new()));
     let (receipts, heard) = mpsc::sync_channel(16);
     let _ = HOOKS.set(receipts);
-    #[cfg(target_os = "linux")]
-    let (guard_sink, guard_asks) = mpsc::sync_channel(16);
-    #[cfg(target_os = "linux")]
-    let _ = GUARD_ASKS.set(guard_sink);
     crate::emit::install_for(
-        |event| event == "pty://exit" || (cfg!(target_os = "linux") && event == "docker-guard://ask"),
-        |event, frame| {
-            #[cfg(target_os = "linux")]
-            if event == "docker-guard://ask" {
-                let _ = GUARD_ASKS.get().unwrap().try_send(frame);
-                return;
-            }
-            let _ = event;
+        |event| event == "pty://exit",
+        |_, frame| {
             if let Some(id) = frame["id"].as_str().filter(|id| id.starts_with("fake-") || id.starts_with("login:claude:fake-")) {
                 EXITS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), frame["code"].as_u64());
             }
@@ -499,7 +450,6 @@ pub(super) fn run() -> Result<()> {
         let probe = pty::manager().probe(id).ok_or("fake CLI is not running")?;
         pty::resize_session(id.clone(), 103, 37, None, None, None)?;
         action(id, "size", "LUNA-FAKE-SIZE 37x103")?;
-        action(id, "guard-inventory", "LUNA-FAKE-GUARD inventory absent")?;
         hook_reaches_hub(id, &heard)?;
         action(id, "mcp", &format!("LUNA-FAKE-MCP {id}"))?;
         helper_turn_finishes_once(id, provider)?;
@@ -577,8 +527,8 @@ pub(super) fn run() -> Result<()> {
         println!("{} fake PTY, resize, hook, MCP, transcript, resume and helper passed", provider.as_str());
     }
     #[cfg(target_os = "linux")]
-    if let Some(work) = crate::environments::guard::configure_fake_volume(stage)? {
-        verify_guard(&accounts, work.to_str().ok_or("guard work path is not UTF-8")?, &guard_asks)?;
+    if std::env::var_os(crate::environments::GUEST_ENV).is_some() {
+        verify_core_markers(&accounts, cwd)?;
     }
     Ok(())
 }

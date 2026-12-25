@@ -55,6 +55,9 @@ pub struct Overview {
     pub source_problem: Option<String>,
     /// That is a write to the library cut short, which another pass may finish.
     pub unfinished_write: bool,
+    /// The settings file does not read now: this goes by what was read of it
+    /// last, and `source_problem` says why.
+    pub settings_unread: bool,
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<InstructionsInfo>,
@@ -113,8 +116,13 @@ pub(super) fn link_is_news(link: &Path) -> bool {
 
 pub(super) fn overview(act: bool) -> Result<Overview, String> {
     // Only a pass that lays out needs the lock file (`lock_to_read`).
-    let _guard = if act { lock()? } else { lock_to_read() };
+    let _guard = if act { lock_to_lay_out()? } else { lock_to_read() };
     overview_locked(act)
+}
+
+/// `lock` for a pass: one it refuses has failed as a whole, and is kept as that.
+pub(super) fn lock_to_lay_out() -> Result<Locked, String> {
+    lock().inspect_err(|why| exchange::passed(Err(why)))
 }
 
 pub(super) fn overview_locked(act: bool) -> Result<Overview, String> {
@@ -141,8 +149,19 @@ pub(super) fn select_source(dirs: &Dirs, save: impl FnOnce() -> Result<(), Strin
 }
 
 pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'_>>) -> Result<Overview, String> {
-    // A pass goes by settings as the file has them now, or not at all.
-    let mut lib = if act { crate::settings::get_checked()?.library } else { crate::settings::get().library };
+    let seen = look_or_lay_out(act, confirmation);
+    if act {
+        exchange::passed(seen.as_ref());
+    }
+    seen
+}
+
+fn look_or_lay_out(act: bool, confirmation: Option<Confirmation<'_>>) -> Result<Overview, String> {
+    let unread = |e: String| format!("Luna's settings cannot be read, so nothing in the library can be changed or laid out. {e}");
+    // A pass goes by settings as the file has them now, or not at all. A look
+    // may go by what was read last, and says so.
+    let (settings, why) = if act { (crate::settings::get_checked()?, None) } else { crate::settings::get_to_show().map_err(unread)? };
+    let mut lib = settings.library;
     let dirs = Dirs::for_source(lib.source.as_deref());
     // Folders listed before they kept their names keep the ones they have
     // gone by, which is what is on disk.
@@ -153,10 +172,12 @@ pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'
     if act {
         exchange::before_layout(&dirs)?;
     }
-    let result = overview_for(&dirs, lib, crate::accounts::list_accounts()?, act, confirmation)?;
-    #[cfg(target_os = "linux")]
-    if act {
-        exchange::guest::remember(&result);
+    let mut result = overview_for(&dirs, lib, crate::accounts::list_accounts()?, act, confirmation)?;
+    if let Some(e) = why {
+        result.source_problem = Some(unread(e));
+        result.settings_unread = true;
+        result.unfinished_write = false;
+        result.removal_confirmation = None;
     }
     Ok(result)
 }
@@ -247,7 +268,7 @@ fn overview_with_stage(
         _ => None,
     };
     let source_changed = selected.is_some();
-    let replaced = root_id.as_deref().and_then(|id| confirm_replacement(dirs, id, ledger.source.as_ref()?));
+    let replaced = root_id.as_deref().and_then(|id| confirm_replacement(dirs, id, &lib, &accounts, &ledger));
     let root_confirmed = replaced.as_ref().is_some_and(|pending| Some(pending.token.as_str()) == token);
     let replacement_pending = replaced.filter(|_| !source_changed && !root_confirmed);
     // An item an interrupted write has set aside is not one that went: nothing
@@ -412,6 +433,7 @@ fn overview_with_stage(
         found,
         source_problem,
         unfinished_write,
+        settings_unread: false,
         settings_problems,
         removal_confirmation,
         instructions: instructions.as_ref().map(|i| i.iter().map(|(name, text)| info(name, text)).collect()).unwrap_or_default(),
@@ -449,6 +471,9 @@ pub(super) fn check_source_identity(dirs: &Dirs, id: &str) -> Result<(), String>
 #[derive(Serialize)]
 pub struct RemovalConfirmation {
     pub(super) token: String,
+    /// What waits, in a line that stands alone (`first_line`), then a line for
+    /// each skill, and for the instructions, with the accounts whose copies
+    /// it is about.
     pub(super) message: String,
     pub(super) replacement: bool,
     #[serde(skip)]
@@ -456,18 +481,107 @@ pub struct RemovalConfirmation {
     pub(super) copies: Vec<String>,
 }
 
-fn confirm_replacement(dirs: &Dirs, id: &str, old: &SourceIdentity) -> Option<RemovalConfirmation> {
+impl RemovalConfirmation {
+    /// What waits, for a log or an answer of one line.
+    pub(super) fn first_line(&self) -> &str {
+        self.message.lines().next().unwrap_or_default()
+    }
+}
+
+/// How many skills and how many places are named before the rest is counted.
+const NAMED_COPIES: usize = 20;
+const NAMED_PLACES: usize = 6;
+
+/// "a", "a and b", "a, b and 3 more": the first `most` by name.
+fn and_more(names: &[String], most: usize) -> String {
+    let mut names = names.to_vec();
+    if names.len() > most {
+        let more = names.split_off(most - 1).len();
+        names.push(format!("{more} more"));
+    }
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+/// The account whose folder a copy is in.
+fn holder(accounts: &[AccountInfo], copy: &Path) -> Option<String> {
+    let holds = accounts.iter().filter(|a| within(copy, Path::new(&a.path))).max_by_key(|a| a.path.len())?;
+    Some(format!("{}/{}", holds.provider.as_str(), holds.name))
+}
+
+/// A copy with its account, for the question on This PC about an
+/// environment's: the path stays last, by which its kind is known there
+/// (exchange/batch.rs `waits`).
+fn copy_in(accounts: &[AccountInfo], copy: &str) -> String {
+    let named = holder(accounts, Path::new(copy)).map(|account| format!("{account}: {copy}"));
+    named.filter(|named| named.len() <= exchange::MAX_PATH).unwrap_or_else(|| copy.to_owned())
+}
+
+/// Copies Luna wrote, as a person knows them: "2 copies in claude/main and
+/// codex/work", and a line for each skill and for the instructions.
+fn copies_said<'a>(
+    dirs: &Dirs,
+    accounts: &[AccountInfo],
+    ledger: &Ledger,
+    copies: impl Iterator<Item = &'a String>,
+) -> (usize, String, Vec<String>) {
+    let place = |path: &Path| match holder(accounts, path) {
+        Some(account) => account,
+        None if within(path, &dirs.data) => "Luna's own folder".to_owned(),
+        None => path.parent().unwrap_or(path).display().to_string(),
+    };
+    let mut count = 0;
+    let mut everywhere = BTreeSet::new();
+    let mut items: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for copy in copies {
+        let path = Path::new(copy);
+        let item = if ledger.written.get(copy).is_some_and(is_file) {
+            "Instructions".to_owned()
+        } else {
+            format!("Skill {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())
+        };
+        let place = place(path);
+        count += 1;
+        everywhere.insert(place.clone());
+        items.entry(item).or_default().insert(place);
+    }
+    let names = |set: BTreeSet<String>| and_more(&set.into_iter().collect::<Vec<_>>(), NAMED_PLACES);
+    let mut lines: Vec<_> = items.into_iter().map(|(item, places)| format!("{item}: {}", names(places))).collect();
+    if lines.len() > NAMED_COPIES {
+        let more = lines.split_off(NAMED_COPIES).len();
+        lines.push(format!("and {more} more"));
+    }
+    let noun = if count == 1 { "copy" } else { "copies" };
+    (count, format!("{count} {noun} in {}", names(everywhere)), lines)
+}
+
+fn confirm_replacement(
+    dirs: &Dirs,
+    id: &str,
+    lib: &LibrarySettings,
+    accounts: &[AccountInfo],
+    ledger: &Ledger,
+) -> Option<RemovalConfirmation> {
+    let old = ledger.source.as_ref()?;
     let path = ident(&dirs.root);
     if source_matches(dirs, id, old) {
         return None;
     }
-    let noted = serde_json::to_vec(&("source replacement", path, ident(Path::new(&old.path)), &old.id, id)).expect("strings serialize");
-    let token = sha256_hex(&noted);
-    let message = format!(
-        "The library folder {} is a different folder than last time. Layout is paused until you confirm the replacement.",
+    let copies = ledger.written.keys().filter(|path| top_of(dirs, accounts, &lib.folders, Path::new(path)).is_some());
+    let (count, said, lines) = copies_said(dirs, accounts, ledger, copies);
+    let mut message = format!(
+        "The Library folder {} is a different folder than last time. Nothing is copied from it until you say yes.",
         dirs.root.display()
     );
-    Some(RemovalConfirmation { token, message, replacement: true, copies: vec![] })
+    if count > 0 {
+        message.push_str(&format!(" It would then replace the {said}, and a copy it has nothing for would go."));
+    }
+    let message = [vec![message], lines].concat().join("\n");
+    let noted =
+        serde_json::to_vec(&("source replacement", path, ident(Path::new(&old.path)), &old.id, id, &message)).expect("strings serialize");
+    Some(RemovalConfirmation { token: sha256_hex(&noted), message, replacement: true, copies: vec![] })
 }
 
 pub(super) fn source_matches(dirs: &Dirs, id: &str, source: &SourceIdentity) -> bool {
@@ -497,10 +611,29 @@ fn confirm_removal(
     if kinds.is_empty() {
         return None;
     }
-    let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, &selection)).expect("string lists serialize");
+    // As a pass has it: a copy whose own file in the library does not read
+    // stays, and so does one in none of its folders.
+    let kept: BTreeSet<_> = units.iter().map(|u| ident(&u.dest)).collect();
+    let go = selection.iter().copied().filter(|path| {
+        let dest = Path::new(path);
+        !kept.contains(&ident(dest)) && !in_library(dirs, dest) && top_of(dirs, accounts, &lib.folders, dest).is_some()
+    });
+    let go: Vec<_> = go.collect();
+    let (count, said, lines) = copies_said(dirs, accounts, ledger, go.iter().copied());
+    let nothing = match kinds[..] {
+        ["skill copies"] => "No account would get a skill from the Library now.",
+        ["instructions copies"] => "No account would get instructions from the Library now.",
+        _ => "No account would get a skill or instructions from the Library now.",
+    };
+    let first = if count > 0 {
+        format!("{nothing} Luna waits for your yes before it takes out the {said}.")
+    } else {
+        format!("{nothing} What is there cannot be read, so its copies stay. Nothing else is copied until you say yes.")
+    };
+    let message = [vec![first], lines].concat().join("\n");
+    let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, &selection, &message)).expect("string lists serialize");
     let token = sha256_hex(&noted);
-    let message = format!("No readable entries would be laid out as {}. Confirm removal of copies no longer wanted.", kinds.join(" and "));
-    Some(RemovalConfirmation { token, message, replacement: false, copies: selection.into_iter().cloned().collect() })
+    Some(RemovalConfirmation { token, message, replacement: false, copies: go.into_iter().map(|copy| copy_in(accounts, copy)).collect() })
 }
 
 /// The kinds a pass would stop on to ask before removing copies ("skill
@@ -616,6 +749,7 @@ impl LayoutCheck {
                                 accounts: Vec::new(),
                                 audience: Audience::EVERY,
                                 runs_on: RunsOn::Both,
+                                runs: Vec::new(),
                             };
                             skills.insert(name.into(), (info, Ok(Files::new())));
                         } else {
@@ -650,13 +784,24 @@ pub(super) fn change(f: impl FnOnce(&mut LibrarySettings)) -> Result<Overview, S
 pub(super) fn change_with<T>(
     f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
 ) -> Result<(T, Result<Overview, String>), String> {
+    change_saying(f, |_| ())
+}
+
+/// `saved` hears of the change before the pass, which can take a while. It
+/// runs under the lock.
+pub(super) fn change_saying<T>(
+    f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
+    saved: impl FnOnce(&T),
+) -> Result<(T, Result<Overview, String>), String> {
     let _guard = lock()?;
     let mut changed = None;
     crate::settings::update_checked(|s| {
         changed = Some(f(s)?);
         Ok(())
     })?;
-    Ok((changed.expect("a saved change"), overview_locked(true)))
+    let changed = changed.expect("a saved change");
+    saved(&changed);
+    Ok((changed, overview_locked(true)))
 }
 
 #[cfg(test)]
@@ -824,7 +969,12 @@ mod tests {
         replace_source(&f, "original");
         let first = run(&f, &lib, false).removal_confirmation.unwrap();
         assert!(first.replacement);
-        assert!(first.message.contains("a different folder than last time"));
+        assert!(first.first_line().contains("a different folder than last time"));
+        assert!(first.first_line().contains("It would then replace the 6 copies in "), "{}", first.message);
+        assert_eq!(
+            first.message.lines().skip(1).map(|l| l.split(':').next().unwrap()).collect::<Vec<_>>(),
+            ["Skill notes", "Skill review"]
+        );
         let o = run(&f, &lib, true);
         assert_eq!(o.removal_confirmation.unwrap().token, first.token);
         assert!(o.written.is_empty() && o.removed.is_empty());
@@ -921,7 +1071,7 @@ mod tests {
         assert!(o.removed.is_empty());
         assert_eq!(Ledger::load(&f.dirs).source.unwrap().id, Dir::open_followed(&f.dirs.root).unwrap().id().unwrap());
         let removal = o.removal_confirmation.unwrap();
-        assert!(removal.message.contains("removal of copies"));
+        assert!(removal.first_line().contains("before it takes out the "), "{}", removal.message);
         assert_ne!(removal.token, replace.token);
         assert_eq!(confirm(&removal.token).removed.len(), 3);
     }
@@ -1186,8 +1336,24 @@ mod tests {
         assert!(f.account(0).join("skills/review").exists());
         assert!(f.account(1).join("AGENTS.md").exists());
         let pending = o.removal_confirmation.unwrap();
-        assert!(pending.message.contains("skill copies and instructions copies"));
+        assert!(pending.first_line().starts_with("No account would get a skill or instructions from the Library now."));
+        assert!(pending.first_line().contains("takes out the 6 copies in "), "{}", pending.message);
+        let each = |a: &AccountInfo| format!("{}/{}", a.provider.as_str(), a.name);
+        let named: Vec<_> = pending.message.lines().skip(1).collect();
+        assert!(named.len() == 2 && named[0].starts_with("Instructions: ") && named[1].starts_with("Skill review: "), "{named:?}");
+        assert!(named.iter().all(|line| f.accounts.iter().all(|a| line.contains(&each(a)))), "{named:?}");
         assert!(!pending.replacement);
+        // Each with its account, and none of one that stays: Luna wrote it to a
+        // place that is no longer of an account or a folder.
+        assert!(pending.copies.len() == 6 && pending.copies.iter().all(|c| f.accounts.iter().any(|a| c.starts_with(&each(a)))));
+        let stray = f.base.join("elsewhere").join("skills").join("review");
+        let mut ledger = Ledger::load(&f.dirs);
+        let hashes = ledger.written.values().find(|h| !is_file(h)).unwrap().clone();
+        ledger.written.insert(stray.to_string_lossy().into_owned(), hashes);
+        ledger.save(&f.dirs).unwrap();
+        let more = run(&f, &lib, true).removal_confirmation.unwrap();
+        assert_eq!(more.copies, pending.copies);
+        let pending = more;
         let confirmed =
             |token: &str| overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, Some(Confirmation::Token(token))).unwrap();
         assert!(confirmed("another source").removed.is_empty());
@@ -1250,7 +1416,10 @@ mod tests {
         fs::remove_file(f.dirs.skills().join("notes").join(SKILL_FILE)).unwrap();
 
         let o = run(&f, &lib, true);
-        assert!(o.removal_confirmation.unwrap().message.contains("skill copies"));
+        // The copies of the one that does not read stay, and are not said to go.
+        let message = o.removal_confirmation.unwrap().message;
+        assert!(message.contains("takes out the 3 copies in ") && message.contains("\nSkill review: "), "{message}");
+        assert!(!message.contains("notes"), "{message}");
         assert!(o.written.is_empty() && o.removed.is_empty());
         assert!(f.read(1, "skills/review/SKILL.md").contains("Review it."));
         assert!(f.read(1, "skills/notes/SKILL.md").contains("Write notes."));

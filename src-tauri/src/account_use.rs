@@ -14,10 +14,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Default)]
 struct Table {
-    running: HashMap<String, usize>,
+    /// When each process on the account was counted.
+    running: HashMap<String, Vec<SystemTime>>,
     held: HashSet<String>,
 }
 
@@ -41,14 +43,23 @@ fn name(account_path: &str) -> &str {
 
 /// One process on an account; dropped once it has exited.
 #[must_use]
-pub struct Running(String);
+pub struct Running(String, SystemTime);
+
+impl Running {
+    /// Whether this is the one process on its account.
+    pub fn alone(&self) -> bool {
+        locked().running.get(&self.0).is_some_and(|since| since.len() == 1)
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
         let mut t = locked();
-        if let Some(n) = t.running.get_mut(&self.0) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(since) = t.running.get_mut(&self.0) {
+            if let Some(at) = since.iter().position(|at| *at == self.1) {
+                since.swap_remove(at);
+            }
+            if since.is_empty() {
                 t.running.remove(&self.0);
             }
         }
@@ -65,13 +76,19 @@ pub fn running_on(account_path: &str) -> Running {
     while t.held.contains(&k) {
         t = table().1.wait(t).unwrap_or_else(|e| e.into_inner());
     }
-    *t.running.entry(k.clone()).or_default() += 1;
-    Running(k)
+    let now = SystemTime::now();
+    t.running.entry(k.clone()).or_default().push(now);
+    Running(k, now)
 }
 
 /// Whether a process of Luna's is on the account, one on its way out included.
 pub fn running(account_path: &str) -> bool {
     locked().running.contains_key(&key(account_path))
+}
+
+/// When the process that has been on the account the longest was counted.
+pub fn running_since(account_path: &str) -> Option<SystemTime> {
+    locked().running.get(&key(account_path))?.iter().min().copied()
 }
 
 /// Accounts no process of Luna's may start on until this is dropped.
@@ -93,10 +110,24 @@ impl Drop for Held {
 /// Holds all the accounts or none: an error naming the one a process is on.
 /// Taken all at once, so two holds cannot wait on each other.
 pub fn hold(account_paths: &[String]) -> Result<Held, String> {
+    hold_until(account_paths, None)
+}
+
+/// `hold` that waits for another one for so long at the most.
+#[cfg(any(test, target_os = "linux"))]
+pub fn hold_within(account_paths: &[String], wait: std::time::Duration) -> Result<Held, String> {
+    hold_until(account_paths, Some(std::time::Instant::now() + wait))
+}
+
+fn hold_until(account_paths: &[String], until: Option<std::time::Instant>) -> Result<Held, String> {
     let keys: Vec<String> = account_paths.iter().map(|p| key(p)).collect();
     let mut t = locked();
     while keys.iter().any(|k| t.held.contains(k)) {
-        t = table().1.wait(t).unwrap_or_else(|e| e.into_inner());
+        t = match until.map(|until| until.saturating_duration_since(std::time::Instant::now())) {
+            None => table().1.wait(t).unwrap_or_else(|e| e.into_inner()),
+            Some(left) if left.is_zero() => return Err("another change of the account is under way".into()),
+            Some(left) => table().1.wait_timeout(t, left).unwrap_or_else(|e| e.into_inner()).0,
+        };
     }
     if let Some(at) = keys.iter().position(|k| t.running.contains_key(k)) {
         return Err(format!("{} is in use: a CLI is still running on it", name(&account_paths[at])));

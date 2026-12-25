@@ -1,6 +1,7 @@
 //! An account's own hooks as the core lists them for the window, and the
 //! changes the window asks for. Shared by both, on This PC and in an
 //! environment.
+use crate::kit::text::visible;
 use serde::{Deserialize, Serialize};
 
 /// Characters of one text a listing carries. A longer one is cut, and its
@@ -130,6 +131,10 @@ pub struct Hook {
     pub timeout: Option<String>,
     /// The handler's other fields, each with its value where that is short.
     pub fields: Vec<String>,
+    /// A digest of what this listing leaves out or cuts of the hook, for two to be
+    /// told apart by; None where it says all of it, or from an older core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<String>,
     /// A command whose event, matcher, command and timeout the form can hold.
     pub editable: bool,
     /// A handler in its place, rather than something the file has instead.
@@ -137,6 +142,9 @@ pub struct Hook {
     /// The script the command names, where that is known not to exist.
     pub missing: Option<String>,
     pub review: Option<Review>,
+    /// The Library's hook whose entry this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,6 +156,9 @@ pub struct FileHooks {
     pub hooks: Vec<Hook>,
     /// Why the file's hooks cannot be listed.
     pub error: Option<String>,
+    /// The CLI exits on the file as it is, so nothing of the account runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops_cli: bool,
     /// The file has more hooks than a listing carries.
     pub cut: bool,
     /// What makes Codex load no hook of this file at all.
@@ -215,6 +226,80 @@ pub enum Outlook {
     Conflict { revision: Option<String> },
 }
 
+/// A command without the files its output goes to or its input comes from:
+/// they are not what it runs.
+fn without_targets(runs: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut chars = runs.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if matches!(c, '>' | '<') => {
+                while chars.next_if(|c| matches!(c, '>' | '<' | '&') || c.is_whitespace()).is_some() {}
+                let end = chars.next_if(|c| matches!(c, '"' | '\''));
+                while chars.next_if(|c| end.map_or(!c.is_whitespace() && !matches!(c, ';' | '&' | '|'), |end| *c != end)).is_some() {}
+                chars.next_if(|c| Some(*c) == end);
+                out.push(' ');
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A short name for what a hook runs.
+pub fn name_of(kind: &str, runs: &str) -> String {
+    let first = |text: &str| text.split_whitespace().next().unwrap_or(kind).to_owned();
+    let name = if kind == "http" {
+        let host = runs.split_once("://").map_or(runs, |(_, rest)| rest);
+        host.split(['/', '?', '#']).next().unwrap_or(host).to_owned()
+    } else {
+        let script = |word: &str| {
+            let leaf = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            let (stem, end) = leaf.rsplit_once('.')?;
+            let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            (plain(stem) && plain(end) && end.len() <= 5 && end.chars().any(char::is_alphabetic) && !leaf.ends_with(".exe"))
+                .then(|| leaf.to_owned())
+        };
+        let runs = &without_targets(runs);
+        // The last is the mark `shortened` leaves on either side of a name.
+        let mut words = runs.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ';' | '&' | '|' | '>' | '<' | '…'));
+        words.find_map(script).unwrap_or_else(|| {
+            let word = first(runs.trim_start_matches(['"', '\'']));
+            let word = word.trim_end_matches(['"', '\'']);
+            word.rsplit(['/', '\\']).next().unwrap_or(word).to_owned()
+        })
+    };
+    let name = visible(if name.is_empty() { kind } else { &name });
+    match name.char_indices().nth(60) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name,
+    }
+}
+
+/// `text` whole, or one of more than `max` characters by its start and its
+/// end, with `name` between them where neither has it.
+pub fn shortened(text: &str, name: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.into();
+    }
+    let ends = |room: usize| {
+        let head = room / 3;
+        (chars[..head].iter().collect::<String>(), chars[chars.len() - (room - head)..].iter().collect::<String>())
+    };
+    let (head, tail) = ends(max.saturating_sub(1));
+    if head.contains(name) || tail.contains(name) {
+        return format!("{head}…{tail}");
+    }
+    let (head, tail) = ends(max.saturating_sub(name.chars().count() + 2));
+    format!("{head}…{name}…{tail}")
+}
+
 pub fn valid_outlook(value: &serde_json::Value) -> bool {
     Outlook::deserialize(value).is_ok_and(|outlook| match outlook {
         Outlook::Effects { effects } => {
@@ -238,7 +323,10 @@ pub fn valid_listing(value: &serde_json::Value) -> bool {
                     && [&f.error, &f.not_loaded].into_iter().flatten().all(|s| short(s))
                     && f.hooks.iter().all(|h| {
                         [&h.at.event, &h.kind, &h.runs].into_iter().all(|s| short(s))
-                            && [&h.matcher, &h.timeout, &h.missing, &h.runs_key].into_iter().flatten().all(|s| short(s))
+                            && [&h.matcher, &h.timeout, &h.missing, &h.runs_key, &h.others, &h.library]
+                                .into_iter()
+                                .flatten()
+                                .all(|s| short(s))
                             && h.fields.len() <= MAX_FIELDS
                             && h.fields.iter().all(|s| short(s))
                     })

@@ -3,7 +3,7 @@
 //! drains the inbox (`deliver`). Views observe the models they show, so a
 //! change re-renders only them; nothing polls.
 
-use crate::dto::{CoreState, LinkState, ThemePref};
+use crate::dto::{CoreState, LinkState, SettingsUnread, ThemePref};
 use crate::host::{Host, Message, cmd, event};
 use crate::status::Vitals;
 use crate::term::TermPane;
@@ -31,9 +31,17 @@ pub struct CoreLink {
     last_up: Option<(u32, u64)>,
     /// A state other than `up` was taken since that one.
     left: bool,
-    pub(crate) environment_work: std::collections::HashMap<String, crate::settings::EnvironmentWork>,
-    pub(crate) coordinator_work: Option<Vec<crate::settings::CoordinatorWork>>,
-    pub(crate) environment_outcomes: crate::settings::EnvironmentOutcomes,
+    /// The core cannot read Luna's settings, and starts nothing.
+    unread: Option<SettingsUnread>,
+    /// Counts what was heard of that, so an answer asked before is dropped.
+    unread_heard: u64,
+    /// Try again was pressed, and they still do not read.
+    unread_tried: bool,
+    /// The settings file did not open: why, with the unread file it was for.
+    open_failed: Option<(SettingsUnread, String)>,
+    pub(crate) environment_work: std::collections::HashMap<String, crate::environments::EnvironmentWork>,
+    pub(crate) coordinator_work: Option<Vec<crate::environments::CoordinatorWork>>,
+    pub(crate) environment_outcomes: crate::environments::EnvironmentOutcomes,
     pub(crate) environment_watch: Option<gpui::Task<()>>,
     pub(crate) expected_shutdown: Option<&'static str>,
 }
@@ -55,6 +63,41 @@ impl CoreLink {
     /// events are stamped with (`status::event::stamp`).
     pub fn up_revision(&self) -> Option<u64> {
         self.last_up.map(|(_, revision)| revision)
+    }
+
+    pub fn settings_unread(&self) -> Option<&SettingsUnread> {
+        self.unread.as_ref()
+    }
+
+    pub fn settings_tried(&self) -> bool {
+        self.unread_tried
+    }
+
+    /// Why Open the file did nothing, while the file it was for is still unread.
+    pub fn settings_open_failed(&self) -> Option<&str> {
+        self.open_failed.as_ref().filter(|(of, _)| self.unread.as_ref() == Some(of)).map(|(_, why)| why.as_str())
+    }
+
+    fn take_settings(&mut self, unread: Option<SettingsUnread>, tried: bool, cx: &mut Context<Self>) {
+        self.unread_heard += 1;
+        let tried = unread.is_some() && (tried || self.unread_tried);
+        if (&unread, tried) != (&self.unread, self.unread_tried) {
+            self.unread = unread;
+            self.unread_tried = tried;
+            cx.notify();
+        }
+    }
+
+    /// `settings://unread`. None is told once, by a core that starts work
+    /// again: a new epoch, so the panes it refused start and whatever it could
+    /// not answer is asked for again.
+    fn on_settings(&mut self, unread: Option<SettingsUnread>, cx: &mut Context<Self>) {
+        let read = unread.is_none();
+        self.take_settings(unread, false, cx);
+        if read {
+            self.epoch += 1;
+            cx.emit(NewEpoch);
+        }
     }
 
     /// Takes a state the host reported, from a `core://state` event or as
@@ -119,6 +162,13 @@ pub(crate) struct DeliveryChanged {
     pub error: Option<String>,
 }
 impl EventEmitter<DeliveryChanged> for CoreLink {}
+
+/// The library was laid out in the environment this core is in.
+pub(crate) struct LaidOut;
+impl EventEmitter<LaidOut> for CoreLink {}
+/// An environment said how the Library's hooks stand there.
+pub(crate) struct HooksTold;
+impl EventEmitter<HooksTold> for CoreLink {}
 
 /// The window's own furniture: for now the theme.
 pub struct Shell {
@@ -219,6 +269,10 @@ impl Models {
             epoch: 0,
             last_up: None,
             left: false,
+            unread: None,
+            unread_heard: 0,
+            unread_tried: false,
+            open_failed: None,
             environment_work: Default::default(),
             coordinator_work: None,
             environment_outcomes: Default::default(),
@@ -234,7 +288,26 @@ impl Models {
         let models = Models { host, core, shell, workspace, status, viewer, home, panes };
         // The work is This PC's core's: an environment's link refuses the question.
         if models.host.offers_environments() && !models.host.session_paths().is_guest() {
-            crate::settings::watch_environment_work(&models, cx);
+            crate::environments::watch_environment_work(&models, cx);
+        }
+        // An environment's CLIs hear light or dark from the terminal itself.
+        // A chat that starts before its core is told is put right once it is.
+        if !models.host.session_paths().is_guest() {
+            let tells = models.clone();
+            cx.subscribe(&models.core, move |_, _: &NewEpoch, cx| tells.tell_theme(cx)).detach();
+            let (tells, mut dark) = (models.clone(), models.shell.read(cx).dark());
+            cx.observe(&models.shell, move |shell, cx| {
+                let now = shell.read(cx).dark();
+                if std::mem::replace(&mut dark, now) != now {
+                    tells.tell_theme(cx);
+                }
+            })
+            .detach();
+        }
+        // An environment's core does not come up without its settings.
+        if !models.host.session_paths().is_guest() {
+            let asks = models.clone();
+            cx.subscribe(&models.core, move |_, _: &NewEpoch, cx| asks.ask_settings_unread(false, cx)).detach();
         }
         models
     }
@@ -266,12 +339,68 @@ impl Models {
         .detach();
     }
 
+    /// Asks the core whether it could read Luna's settings, which it looks
+    /// at again to answer: as each epoch begins, and on Try again (`tried`).
+    pub fn ask_settings_unread(&self, tried: bool, cx: &mut App) {
+        let answer = self.host.call(cmd::SETTINGS_UNREAD, json!({}));
+        let core = self.core.clone();
+        let heard = core.read(cx).unread_heard;
+        cx.spawn(async move |cx| {
+            match answer.await.and_then(|v| serde_json::from_value::<Option<SettingsUnread>>(v).map_err(|e| e.to_string())) {
+                Ok(unread) => core.update(cx, |c, cx| {
+                    if c.unread_heard == heard {
+                        c.take_settings(unread, tried, cx);
+                    }
+                }),
+                Err(e) => log::warn!("settings_unread: {e}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Opens Luna's settings file, which does not read, in the editor the file
+    /// viewer uses. Whatever says that it does not read says why it did not open.
+    pub(crate) fn open_unread_settings(&self, cx: &mut App) {
+        let Some(unread) = self.core.read(cx).unread.clone().filter(|unread| !unread.gone) else { return };
+        self.forget_open_failed(cx);
+        let answer = self.host.call(cmd::OPEN_TEXT_FILE_EDITOR, json!({ "path": unread.path }));
+        let core = self.core.clone();
+        cx.spawn(async move |cx| {
+            if let Err(why) = answer.await {
+                core.update(cx, |c, cx| {
+                    c.open_failed = Some((unread, why));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn forget_open_failed(&self, cx: &mut App) {
+        self.core.update(cx, |c, cx| {
+            if c.open_failed.take().is_some() {
+                cx.notify();
+            }
+        });
+    }
+
     /// The theme button: the next theme, kept by the host for the next start.
     /// Sent, so the host has the choices in the order they were made.
     pub fn cycle_theme(&self, cx: &mut App) {
         let pref = self.shell.update(cx, |s, cx| s.cycle(cx));
         if let Err(e) = self.host.send(cmd::SET_WINDOW_THEME, json!({ "theme": pref.name() })) {
             log::warn!("set_window_theme: {e}");
+        }
+    }
+
+    /// Tells the core whether the window is dark (`cmd::FOLLOW_THEME`). One
+    /// that is not up is told as it comes up.
+    fn tell_theme(&self, cx: &App) {
+        if self.core.read(cx).link().state != LinkState::Up {
+            return;
+        }
+        if let Err(e) = self.host.send(cmd::FOLLOW_THEME, json!({ "dark": self.shell.read(cx).dark() })) {
+            log::warn!("follow_theme: {e}");
         }
     }
 
@@ -284,7 +413,12 @@ impl Models {
         if self.status.read(cx).core_held() {
             return log::warn!("core_restart: not while an update is being installed");
         }
-        let revision = self.core.read(cx).link.revision;
+        self.restart_core_at(self.core.read(cx).link.revision, cx);
+    }
+
+    /// The same for the state at `revision`, which a question named: the
+    /// host leaves the core alone where that is not the state any more.
+    pub fn restart_core_at(&self, revision: u64, cx: &mut App) {
         let answer = self.host.call(cmd::CORE_RESTART, json!({ "revision": revision }));
         cx.background_spawn(async move {
             if let Err(e) = answer.await {
@@ -292,6 +426,21 @@ impl Models {
             }
         })
         .detach();
+    }
+}
+
+/// Whether the core a start was for runs, of this build or of another: then
+/// the start did its work, and what is in the way of the window is the link's
+/// to say. A core of this build that cannot be used (it refused, or is
+/// another environment's) leaves the start's own error standing.
+pub(crate) fn reached(link: &CoreState, cx: &App) -> bool {
+    let ours = || crate::target_models(&crate::identity::Target::ThisPc, cx)?.core.read(cx).link().core.clone();
+    match link.state {
+        LinkState::Up => true,
+        LinkState::Mismatch => {
+            link.core.as_ref().zip(ours()).is_none_or(|(it, us)| (&it.version, &it.fingerprint) != (&us.version, &us.fingerprint))
+        }
+        _ => false,
     }
 }
 
@@ -313,8 +462,6 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
             {
                 if name == event::DOCKER_HELD {
                     crate::dialogs::held::event(payload, scope, cx);
-                } else if name == event::DOCKER_GUARD_ASK {
-                    crate::dialogs::docker_ask(payload, scope, cx);
                 } else if name == event::HELPER_APPROVAL {
                     crate::dialogs::approval::event(payload, scope, cx);
                 } else {
@@ -387,19 +534,31 @@ pub(crate) struct InputRefused {
 pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
         event::DOCKER_HELD => crate::dialogs::held::event(payload, crate::host::Attachment::capture(&models.host), cx),
-        event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, crate::host::Attachment::capture(&models.host), cx),
         event::HELPER_APPROVAL => crate::dialogs::approval::event(payload, crate::host::Attachment::capture(&models.host), cx),
         event::LIBRARY_INCOMING if !models.host.session_paths().is_guest() => {
             crate::panels::incoming(payload["request"].as_str(), payload["pending"].as_u64().map(|n| n as usize), cx)
         }
+        event::SETTINGS_CHANGED if !models.host.session_paths().is_guest() => {
+            models.status.update(cx, |status, cx| status.read_blocked(cx));
+            crate::panels::settings_changed(cx)
+        }
+        event::SETTINGS_NOT_MADE if !models.host.session_paths().is_guest() => models.workspace.update(cx, |w, cx| w.changes_not_made(cx)),
         event::ENVIRONMENT_DELIVERY => match serde_json::from_value::<DeliveryChanged>(payload) {
             Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),
             Err(e) => log::warn!("{name}: {e}"),
         },
+        event::LIBRARY_HOOKS_TOLD if !models.host.session_paths().is_guest() => models.core.update(cx, |_, cx| cx.emit(HooksTold)),
+        event::LIBRARY_LAID_OUT => models.core.update(cx, |_, cx| cx.emit(LaidOut)),
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),
         },
+        event::SETTINGS_UNREAD if !models.host.session_paths().is_guest() => {
+            match serde_json::from_value::<Option<SettingsUnread>>(payload) {
+                Ok(unread) => models.core.update(cx, |c, cx| c.on_settings(unread, cx)),
+                Err(e) => log::warn!("{name}: {e}"),
+            }
+        }
         event::PTY_EXIT => match serde_json::from_value::<PtyExit>(payload) {
             Ok(exit) => {
                 let panes = models.panes_of(&exit.id, cx);
@@ -472,7 +631,9 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
         }
         event::NOTIFY if models.host.binding().target != crate::identity::Target::ThisPc => {}
         event::NOTIFY => match serde_json::from_value::<CoreNotice>(payload) {
-            Ok(n) => models.workspace.update(cx, |w, cx| w.on_notice(n.title, n.body, n.chat_id, cx)),
+            Ok(n) => models.workspace.update(cx, |w, cx| {
+                w.on_notice(n.title, n.body, n.chat_id, cx);
+            }),
             Err(e) => log::warn!("{name}: {e}"),
         },
         // `cli://status` is the panels' too (their Settings shows each CLI's

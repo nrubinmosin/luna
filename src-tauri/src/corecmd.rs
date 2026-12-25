@@ -21,6 +21,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 mod folders;
+mod guest_file;
 
 pub(crate) const ATTACHMENT_NEEDS_GUEST_UI: &str = "Attachments require a guest UI connection.";
 
@@ -29,7 +30,8 @@ pub(crate) const ATTACHMENT_NEEDS_GUEST_UI: &str = "Attachments require a guest 
 pub enum Lane {
     /// `request`: answered, and waited on.
     Call,
-    /// `core_send`: keystrokes and resizes, written in order, never answered.
+    /// `core_send`: keystrokes, resizes and the window's light or dark,
+    /// written in order, never answered.
     Send,
 }
 
@@ -46,6 +48,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("ensure_codex_session", Lane::Call),
     ("write_session", Lane::Send),
     ("resize_session", Lane::Send),
+    ("follow_theme", Lane::Send),
     ("kill_session", Lane::Call),
     ("delete_session", Lane::Call),
     (luna_window::guest_attachment::COMMAND, Lane::Call),
@@ -55,6 +58,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("kill_orphan", Lane::Call),
     ("orphan_live", Lane::Call),
     ("sessions_meta", Lane::Call),
+    ("clear_question", Lane::Call),
     ("session_modes", Lane::Call),
     ("session_properties", Lane::Call),
     ("background_helpers", Lane::Call),
@@ -64,7 +68,6 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("background_kill", Lane::Call),
     ("background_delete", Lane::Call),
     ("background_at_stake", Lane::Call),
-    ("docker_guard_answer", Lane::Call),
     ("helper_approval_answer", Lane::Call),
     ("background_transcript", Lane::Call),
     ("chat_names", Lane::Call),
@@ -97,11 +100,26 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("library_new_instructions", Lane::Call),
     ("library_rename_instructions", Lane::Call),
     ("library_delete_instructions", Lane::Call),
+    ("library_hooks", Lane::Call),
+    ("library_hook_view", Lane::Call),
+    ("library_hook_approve", Lane::Call),
+    ("library_hook_accounts", Lane::Call),
+    ("library_hook_settle", Lane::Call),
+    ("library_hook_look", Lane::Call),
+    ("library_hook_put_back", Lane::Call),
+    ("library_hook_rename", Lane::Call),
+    ("library_hook_reach", Lane::Call),
+    ("library_hook_delete", Lane::Call),
+    ("library_hook_script", Lane::Call),
+    ("library_hook_share", Lane::Call),
+    ("settings_unread", Lane::Call),
+    ("settings_defaults", Lane::Call),
     ("get_accounts_root", Lane::Call),
     ("set_accounts_root", Lane::Call),
     ("helper_settings", Lane::Call),
     ("set_max_helpers", Lane::Call),
     ("set_delegate_auto_compact_tokens", Lane::Call),
+    ("set_agent_settings", Lane::Call),
     ("agent_blocked_accounts", Lane::Call),
     ("set_agent_account", Lane::Call),
     ("codex_trusted_roots", Lane::Call),
@@ -110,6 +128,8 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("set_trust_codex_hooks", Lane::Call),
     ("copy_on_select", Lane::Call),
     ("set_copy_on_select", Lane::Call),
+    ("waiting_texts", Lane::Call),
+    ("set_waiting_texts", Lane::Call),
     ("cli_status", Lane::Call),
     ("cli_versions", Lane::Call),
     ("cli_update_now", Lane::Call),
@@ -140,14 +160,18 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("codex_models", Lane::Call),
     ("chat_folder_check", Lane::Call),
     ("claude_folder_trusted", Lane::Call),
+    ("claude_trusted_folders", Lane::Call),
     ("list_accounts", Lane::Call),
     ("folder_children", Lane::Call),
     ("project_folder_create", Lane::Call),
+    ("read_guest_text_file", Lane::Call),
+    ("guest_text_file_modified", Lane::Call),
     ("saved_title", Lane::Call),
     ("sync_settings_now", Lane::Call),
     ("save_account_config", Lane::Call),
     ("codex_folder_trusted", Lane::Call),
     ("claude_trust_folder", Lane::Call),
+    ("claude_untrust_folder", Lane::Call),
 ];
 
 /// The lane `cmd` comes on, or None for a command the window may not pass on.
@@ -171,6 +195,18 @@ pub(crate) fn shared_account_command(cmd: &str) -> bool {
             | "library_choose_instructions"
             | "library_set_instructions"
             | "library_set_accounts"
+            | "library_hooks"
+            | "library_hook_view"
+            | "library_hook_approve"
+            | "library_hook_accounts"
+            | "library_hook_settle"
+            | "library_hook_look"
+            | "library_hook_put_back"
+            | "library_hook_rename"
+            | "library_hook_reach"
+            | "library_hook_delete"
+            | "library_hook_script"
+            | "library_hook_share"
     )
 }
 
@@ -237,7 +273,7 @@ macro_rules! call {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Args { $($name: $ty),* }
-        let a: Args = serde_json::from_value($args).map_err(|e| format!("bad arguments: {e}"))?;
+        let a: Args = serde_json::from_value($args).map_err(bad_arguments)?;
         a
     }};
     (ok $args:expr, $f:path $(, $name:ident : $ty:ty)*) => {{
@@ -284,7 +320,8 @@ pub fn dispatch_as(
     guest_ui: Option<crate::pty::GuestUi>,
 ) -> Result<Value, String> {
     use crate::{account_settings, accounts, agents, power, pty};
-    use luna_window::account_hooks::{Change, Effects, HookFile};
+    use luna_window::account_hooks::{Change, Effects, HookFile, Place};
+    use luna_window::shared_hooks::{Choice, Covered, Form, Replaced};
     let _maintenance = crate::environments::update::guest_command()?;
     if lane(cmd).is_none() {
         return Err(format!("the core has no command {cmd}"));
@@ -317,6 +354,7 @@ pub fn dispatch_as(
             call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
                 reattach: Option<[u64; 2]>)
         }
+        "follow_theme" => call!(ok args, crate::claude::theme::follow_theme, dark: bool),
         "kill_session" => call!(wait res args, pty::kill_session; guest_ui, id: String),
         "kill_orphan" => call!(wait res args, pty::kill_orphan, id: String, start: pty::Start),
         "orphan_live" => call!(ok args, pty::orphan_live, id: String, start: pty::Start),
@@ -330,6 +368,7 @@ pub fn dispatch_as(
         "orphan_sessions" => call!(wait res args, pty::orphan_sessions, known: Vec<String>),
         // Each chat's account path is checked there, once a path a call.
         "sessions_meta" => call!(ok args, pty::sessions_meta, chats: Vec<pty::MetaAsk>),
+        "clear_question" => call!(ok args, agents::clear_question, id: String, key: String),
         "session_modes" => call!(ok args, pty::session_modes, id: String),
         "session_properties" => call!(res args, agents::session_properties, id: String),
         "background_helpers" => call!(ok args, crate::background::background_helpers),
@@ -341,14 +380,6 @@ pub fn dispatch_as(
         "background_delete" => call!(res args, crate::background::background_delete,
             id: String, stop_working: Option<bool>, of_chat: Option<String>),
         "background_at_stake" => call!(ok args, crate::background::background_at_stake, ids: Vec<String>),
-        "docker_guard_answer" => {
-            let answer = serde_json::from_value(args).map_err(|_| "bad arguments for Docker approval")?;
-            if asker.is_none() {
-                return Err("The Docker approval must come from a window connection.".into());
-            }
-            crate::environments::guard::answer(answer)?;
-            Ok(Value::Null)
-        }
         "helper_approval_answer" => {
             let a = call!(@args args, id: String, allow: bool);
             if asker.is_none() {
@@ -413,6 +444,25 @@ pub fn dispatch_as(
         "library_new_instructions" => call!(library args, lib::library_new_instructions, name: String),
         "library_rename_instructions" => call!(library args, lib::library_rename_instructions, from: String, to: String),
         "library_delete_instructions" => call!(library args, lib::library_delete_instructions, name: String),
+        "library_hooks" => call!(res args, lib::library_hooks),
+        "library_hook_view" => call!(res args, lib::library_hook_view, name: String, form: Form, accounts: Vec<String>,
+            replaces: Option<Replaced>),
+        "library_hook_approve" => call!(res args, lib::library_hook_approve, name: String, form: Form, digest: String,
+            program: String, accounts: Vec<String>, replaces: Option<Replaced>, new: bool, covers: Vec<Covered>),
+        "library_hook_accounts" => {
+            call!(res args, lib::library_hook_accounts, name: String, tick: Vec<String>, untick: Vec<String>, environment: Option<String>)
+        }
+        "library_hook_settle" => call!(res args, lib::library_hook_settle, name: String, account: String, choice: Choice),
+        "library_hook_look" => call!(res args, lib::library_hook_look, name: String),
+        "library_hook_put_back" => call!(res args, lib::library_hook_put_back, name: String),
+        "library_hook_rename" => call!(res args, lib::library_hook_rename, name: String, to: String),
+        "library_hook_reach" => call!(res args, lib::library_hook_reach, name: String),
+        "library_hook_delete" => call!(res args, lib::library_hook_delete, name: String, covers: Vec<Covered>),
+        "library_hook_script" => call!(res args, lib::library_hook_script, path: AbsPath),
+        "library_hook_share" => call!(res args, lib::library_hook_share, provider: Provider, name: String, account_id: String,
+            file: HookFile, at: Place),
+        "settings_unread" => call!(ok args, crate::settings::settings_unread),
+        "settings_defaults" => call!(res args, crate::settings::start_with_defaults),
         "get_accounts_root" => call!(res args, crate::settings::get_accounts_root),
         "set_accounts_root" => {
             #[derive(Deserialize)]
@@ -429,6 +479,7 @@ pub fn dispatch_as(
         "helper_settings" => call!(ok args, agents::spawn::helper_settings),
         "set_max_helpers" => call!(res args, agents::spawn::set_max_helpers, n: u32),
         "set_delegate_auto_compact_tokens" => call!(res args, agents::spawn::set_delegate_auto_compact_tokens, tokens: u32),
+        "set_agent_settings" => call!(res args, agents::spawn::set_agent_settings, on: bool),
         "agent_blocked_accounts" => call!(ok args, agents::spawn::account::agent_blocked_accounts),
         "set_agent_account" => {
             call!(res args, agents::spawn::account::set_agent_account, provider: Provider, name: String, allowed: bool)
@@ -448,6 +499,8 @@ pub fn dispatch_as(
         "set_trust_codex_hooks" => call!(res args, crate::settings::set_trust_codex_hooks, on: bool),
         "copy_on_select" => call!(ok args, crate::settings::copy_on_select),
         "set_copy_on_select" => call!(res args, crate::settings::set_copy_on_select, value: crate::settings::CopyOnSelect),
+        "waiting_texts" => call!(res args, crate::settings::waiting_texts),
+        "set_waiting_texts" => call!(res args, crate::settings::set_waiting_texts, value: luna_window::dto::WaitingTexts),
         "cli_status" => call!(ok args, crate::cli::cli_status, provider: Provider),
         "cli_versions" => call!(ok args, crate::cli::cli_versions, provider: Provider),
         "cli_update_now" => call!(ok args, crate::cli::cli_update_now, provider: Provider),
@@ -591,6 +644,9 @@ pub fn dispatch_as(
         "folder_children" => folders::children(args),
         "project_folder_create" if guest_ui.is_some() => folders::create(args),
         "project_folder_create" => Err("Creating project folders requires an environment window connection".into()),
+        "read_guest_text_file" if guest_ui.is_some() => guest_file::read(args),
+        "guest_text_file_modified" if guest_ui.is_some() => guest_file::modified(args),
+        "read_guest_text_file" | "guest_text_file_modified" => Err(guest_file::NEEDS_GUEST_UI.into()),
         "saved_title" => saved_title(args),
         "sync_settings_now" => call!(res args, account_settings::sync_settings_now, provider: Provider),
         "save_account_config" => call!(
@@ -599,12 +655,28 @@ pub fn dispatch_as(
         ),
         "codex_folder_trusted" => call!(res args, crate::codex::trust::codex_folder_trusted, account_path: AccountPath, folder: AbsPath),
         "claude_trust_folder" => call!(res args, crate::claude::trust::claude_trust_folder, account_path: AccountPath, folder: AbsPath),
+        "claude_trusted_folders" => call!(res args, crate::claude::trust::claude_trusted_folders, account_path: AccountPath),
+        "claude_untrust_folder" => {
+            call!(res args, crate::claude::trust::claude_untrust_folder, account_path: AccountPath, folder: String)
+        }
         other => Err(format!("the core has no command {other}")),
     }
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
-    serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))
+    serde_json::from_value(args).map_err(bad_arguments)
+}
+
+/// An account's folder is checked against the accounts root as the arguments
+/// are read, which settings never read leave unknown: said as that, since
+/// nothing is wrong with the arguments.
+fn bad_arguments(e: serde_json::Error) -> String {
+    let said = e.to_string();
+    if said.starts_with(crate::settings::UNREAD) {
+        said
+    } else {
+        format!("bad arguments: {said}")
+    }
 }
 
 fn answer<T: Serialize>(value: T) -> Result<Value, String> {
@@ -623,7 +695,7 @@ fn saved_title(args: Value) -> Result<Value, String> {
         account_path: OrEmpty<AccountPath>,
         session_id: String,
     }
-    let Args { provider, account_path, session_id } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    let Args { provider, account_path, session_id } = serde_json::from_value(args).map_err(bad_arguments)?;
     serde_json::to_value(crate::pty::saved_title(provider, account_path, &session_id)).map_err(|e| e.to_string())
 }
 
@@ -644,7 +716,7 @@ fn limits<T: Serialize>(a: Value, fetch: fn(&str, bool) -> Result<T, String>) ->
 /// Calls answered on the connection's own thread, one after another, in the
 /// order they came: what the window asks them for depends on that order (a
 /// reattach reads the modes after the session it ensured), and each takes no
-/// time. Keystrokes and resizes, sent unanswered, run there too.
+/// time. Keystrokes, resizes and the theme, sent unanswered, run there too.
 pub fn in_order(cmd: &str) -> bool {
     matches!(cmd, "session_modes" | "chat_names" | "account_usage" | "power_state")
 }
@@ -652,6 +724,28 @@ pub fn in_order(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command about an account says that the settings do not read, not that
+    /// something is wrong with the arguments.
+    #[test]
+    fn a_command_refused_over_unread_settings_says_so() {
+        use crate::settings::{OwnSettings, UNREAD};
+        let own = OwnSettings::new("commands", Some(OwnSettings::CUT));
+        let account = own.dir.join("accounts/anthropic/open");
+        for (cmd, args) in
+            [("list_accounts", json!({})), ("saved_title", json!({ "provider": "claude", "accountPath": account, "sessionId": "s" }))]
+        {
+            let why = dispatch(cmd, args).unwrap_err();
+            assert!(why.starts_with(UNREAD) && why.contains("settings.json"), "{cmd}: {why}");
+        }
+        let said = dispatch("settings_unread", json!({})).unwrap();
+        assert_eq!((&said["path"], &said["gone"]), (&json!(own.path()), &json!(false)));
+        assert!(dispatch("settings_defaults", json!({})).unwrap_err().contains("there again"));
+        own.remove();
+        assert_eq!(dispatch("settings_unread", json!({})).unwrap()["gone"], json!(true));
+        dispatch("settings_defaults", json!({})).unwrap();
+        assert_eq!(dispatch("settings_unread", json!({})).unwrap(), Value::Null);
+    }
 
     #[test]
     fn guest_defaults_validate_on_guest() {
@@ -772,6 +866,7 @@ mod tests {
                 ("claude_defaults", json!({ "accountPath": account, "folder": "" })),
                 ("claude_default_model", json!({ "accountPath": account, "folder": "" })),
                 ("claude_folder_trusted", json!({ "accountPath": account, "folder": elsewhere })),
+                ("claude_trusted_folders", json!({ "accountPath": account })),
                 ("account_limits", json!({ "accountPath": account, "force": true })),
                 ("codex_limits", json!({ "accountPath": account, "force": true })),
                 ("saved_title", json!({ "provider": "claude", "accountPath": account, "sessionId": "x" })),
@@ -781,7 +876,7 @@ mod tests {
             }
             // The core's, which the window passes on as they are: their
             // arguments are read where they land (corecmd.rs).
-            for cmd in ["codex_folder_trusted", "claude_trust_folder"] {
+            for cmd in ["codex_folder_trusted", "claude_trust_folder", "claude_untrust_folder"] {
                 assert_eq!(lane(cmd), Some(Lane::Call));
                 let r = dispatch(cmd, json!({ "accountPath": account, "folder": elsewhere }));
                 assert!(r.as_ref().is_err_and(|e| e.starts_with("bad arguments")), "{cmd} {account}: {r:?}");
@@ -868,9 +963,10 @@ mod tests {
     /// of its own: neither the window nor the core's connection waits on them.
     #[test]
     fn writes_that_may_wait_on_a_model_ask_run_off_every_shared_thread() {
-        let cmd = "claude_trust_folder";
-        assert!(COMMANDS.iter().any(|(c, lane)| *c == cmd && matches!(lane, Lane::Call)), "{cmd} is a core call");
-        assert!(!in_order(cmd), "{cmd} is not answered on the connection's thread");
+        for cmd in ["claude_trust_folder", "claude_untrust_folder"] {
+            assert!(COMMANDS.iter().any(|(c, lane)| *c == cmd && matches!(lane, Lane::Call)), "{cmd} is a core call");
+            assert!(!in_order(cmd), "{cmd} is not answered on the connection's thread");
+        }
     }
 
     #[test]
@@ -889,7 +985,8 @@ mod tests {
         // Arguments of the wrong shape must be refused. An attachment has
         // a connection-specific dispatcher and refuses this entry point.
         for (cmd, _) in COMMANDS {
-            let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
+            let guest_only = matches!(*cmd, "project_folder_create" | "read_guest_text_file" | "guest_text_file_modified");
+            let guest_ui = guest_only.then(crate::pty::GuestUi::default);
             let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
             if *cmd == luna_window::guest_attachment::COMMAND {
                 assert_eq!(err, ATTACHMENT_NEEDS_GUEST_UI);
@@ -911,15 +1008,6 @@ mod tests {
             dispatch("library_move_folder_rules", json!({"from":"review","to":"audit"})),
             Err("Environment folder rules require a guest core.".into())
         );
-    }
-
-    #[test]
-    fn a_docker_approval_requires_the_window_role() {
-        let answer = json!({
-            "nonce":"nonce", "environment":"env", "session":"chat", "launch":"launch",
-            "cwd":"/work", "command":"docker stop foreign", "allow":true,
-        });
-        assert!(dispatch("docker_guard_answer", answer).unwrap_err().contains("window connection"));
     }
 
     #[test]
@@ -949,6 +1037,8 @@ mod tests {
             ("codex_folder_trusted", json!({ "accountPath": elsewhere, "folder": elsewhere })),
             ("codex_folder_trusted", json!({ "accountPath": up, "folder": elsewhere })),
             ("claude_trust_folder", json!({ "accountPath": elsewhere, "folder": elsewhere })),
+            ("claude_untrust_folder", json!({ "accountPath": elsewhere, "folder": elsewhere })),
+            ("claude_trusted_folders", json!({ "accountPath": up })),
             ("chat_folder_check", json!({ "folder": up, "worktree": true })),
             ("set_accounts_root", json!({ "path": up })),
             ("edit_codex_trusted_root", json!({ "root": up, "add": true })),

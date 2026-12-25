@@ -31,6 +31,48 @@ pub(super) fn reaches(reach: &[String], a: &AccountInfo) -> bool {
     closeness(reach, a).is_some()
 }
 
+/// Whom a reach takes in, as `moves` counts them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// `provider/name`.
+    Account(String),
+    /// Every account of the provider's that is not named.
+    Others(Provider),
+    /// Those of a CLI there is none of yet.
+    Later,
+}
+
+/// Whom `new` takes in that `old` does not, and the other way about: of
+/// `accounts` and those either names, by name, and all others of a provider as
+/// one: those an environment has of its own, and the ones added later. Of two
+/// reaches that `tidy_reach` lets through: an entry it refuses could stand
+/// for an account there is not.
+pub(crate) fn moves(old: &[String], new: &[String], accounts: &[AccountInfo]) -> (Vec<Who>, Vec<Who>) {
+    let (mut gets, mut loses) = (Vec::new(), Vec::new());
+    let mut say = |before: bool, after: bool, who: Who| match (before, after) {
+        (false, true) => gets.push(who),
+        (true, false) => loses.push(who),
+        _ => {}
+    };
+    let named = |p: Provider| {
+        let entries = old.iter().chain(new).filter_map(|r| r.strip_prefix('!').unwrap_or(r).split_once('/'));
+        entries.filter(move |(q, _)| *q == p.as_str()).map(|(_, name)| name)
+    };
+    for p in Provider::ALL {
+        let known = accounts.iter().filter(|a| a.provider == p).map(|a| a.name.as_str());
+        for name in known.chain(named(p)).collect::<BTreeSet<_>>() {
+            let a = stand_in(p, name);
+            say(reaches(old, &a), reaches(new, &a), Who::Account(format!("{}/{name}", p.as_str())));
+        }
+        // No name, which no entry has, stands for all the others.
+        let other = stand_in(p, "");
+        say(reaches(old, &other), reaches(new, &other), Who::Others(p));
+    }
+    let all = |reach: &[String]| reach.iter().any(|r| r == ALL);
+    say(all(old), all(new), Who::Later);
+    (gets, loses)
+}
+
 /// Each entry `all`, a provider or `provider/account`, with exclusions
 /// allowed for providers and named accounts.
 pub(super) fn check_reach(reach: &[String], allow_exclusions: bool) -> Result<(), String> {
@@ -76,7 +118,7 @@ pub(super) fn frozen_instructions(lib: &LibrarySettings, account: &AccountInfo) 
 
 /// Collapse redundant includes in positive-only reaches. With exclusions,
 /// keep narrower includes since they can restore reach.
-pub(super) fn tidy_reach(mut reach: Vec<String>) -> Result<Reach, String> {
+pub(crate) fn tidy_reach(mut reach: Vec<String>) -> Result<Reach, String> {
     check_reach(&reach, true)?;
     if reach.iter().any(|r| r.starts_with('!')) {
         let mut seen = BTreeSet::new();
@@ -375,6 +417,8 @@ fn carry_rename(
     settings: impl FnOnce(CarryAlong) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let (before, mut ledger) = ledger_as_it_is(dirs)?;
+    // Before the folder moves: said then, nothing has to be moved back.
+    index_reads(dirs)?;
     let dest = move_folder()?;
     let moves = [(from.to_path_buf(), dest.clone())];
     for (a, b) in &moves {
@@ -382,9 +426,14 @@ fn carry_rename(
     }
     let (old_key, new_key) = (format!("{}/{name}", provider.as_str()), format!("{}/{to}", provider.as_str()));
     let carry = |lib: &mut LibrarySettings| rename_account(lib, &old_key, Some(&new_key));
-    match ledger.save(dirs).and_then(|()| settings(&carry)) {
+    let mut hooks = None;
+    let saved = ledger.save(dirs).and_then(|()| {
+        hooks = follow_account(dirs, provider, name, Some(to))?;
+        settings(&carry)
+    });
+    match saved {
         Ok(()) => Ok(dest),
-        Err(e) => Err(match put_back(dirs, before.as_deref(), &moves) {
+        Err(e) => Err(match put_back(dirs, before.as_deref(), &moves).and(hooks.map_or(Ok(()), |hooks| hooks.put_back())) {
             Ok(()) => e,
             Err(left) => format!("{e}. Not all of it could be put back: {left}"),
         }),
@@ -475,9 +524,12 @@ fn carry_delete(
     settings: impl FnOnce(CarryAlong) -> Result<(), String>,
 ) -> Result<(), String> {
     let (_, mut ledger) = ledger_as_it_is(dirs)?;
+    // Unreadable, it would leave the next account of this name the ticks.
+    index_reads(dirs)?;
     remove()?;
     let key = format!("{}/{name}", provider.as_str());
     settings(&|lib| rename_account(lib, &key, None))?;
+    follow_account(dirs, provider, name, None)?;
     if ledger.dropped(dir) {
         ledger.save(dirs)?;
     }
@@ -487,6 +539,49 @@ fn carry_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reach_widens_by_the_accounts_it_takes_in_and_not_by_its_entries() {
+        let widens = |old: &[&str], new: &[&str]| !moves(&reach(old), &reach(new), &[]).0.is_empty();
+        for (old, new) in [
+            (&["claude"][..], &["claude/work"][..]),
+            (&["all"], &["claude", "codex/home"]),
+            (&["claude"], &["claude", "!claude/work"]),
+            (&["claude", "claude/work"], &["claude"]),
+            (&["all", "!claude"], &["codex"]),
+            (&["claude/work"], &[]),
+            (&[], &["!claude"]),
+        ] {
+            assert!(!widens(old, new), "{old:?} to {new:?} gives nobody more");
+        }
+        for (old, new) in [
+            (&[][..], &["claude/work"][..]),
+            (&["claude/work"], &["claude"]),
+            (&["claude/work"], &["claude/home"]),
+            // Gives one and takes the other.
+            (&["claude/work", "claude/home"], &["claude/work", "codex/home"]),
+            // An entry less, and an account more.
+            (&["claude", "!claude/work"], &["claude"]),
+            (&["all", "!codex"], &["all"]),
+            // An account named takes itself out of its provider's exclusion.
+            (&["all", "!claude"], &["all", "!claude", "claude/work"]),
+            // The accounts there are now are the same: a provider Luna learns
+            // later is not.
+            (&["claude", "codex"], &["all"]),
+        ] {
+            assert!(widens(old, new), "{old:?} to {new:?} gives somebody more");
+        }
+        let there = [stand_in(Provider::Claude, "home"), stand_in(Provider::Claude, "work"), stand_in(Provider::Codex, "main")];
+        let moves = |old: &[&str], new: &[&str]| moves(&reach(old), &reach(new), &there);
+        let account = |name: &str| Who::Account(name.into());
+        let others = Who::Others(Provider::Claude);
+        assert_eq!(moves(&["claude/work"], &["claude"]).0, [account("claude/home"), others.clone()]);
+        assert_eq!(
+            moves(&["claude", "!claude/work"], &["codex/main", "claude/work"]),
+            (vec![account("claude/work"), account("codex/main")], vec![account("claude/home"), others])
+        );
+        assert_eq!(moves(&["claude", "codex"], &["all"]).0, [Who::Later]);
+    }
 
     #[test]
     fn a_reach_takes_in_all_a_provider_or_one_account() {

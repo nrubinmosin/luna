@@ -20,6 +20,8 @@
 //! Nothing is measured and no process is looked at: a process its CLI does not
 //! name (one a command detached, the CLI's own) is none of a chat's work. A
 //! turn no CLI has spoken of is not known, and not known counts as active.
+//! Before its first turn a CLI says nothing of the prompts it starts with, nor
+//! Codex that it is ready: its screen does (`AtStart`).
 //!
 //! This module holds the records and their views. The rest is split by where a
 //! signal comes from:
@@ -30,6 +32,7 @@
 //!   the board power/ follows.
 
 use crate::provider::Provider;
+use crate::pty::AtStart;
 use crate::throttle::now_ms;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -129,6 +132,14 @@ struct Track {
     /// Codex: an approval dialog on its screen while its rollout says a turn
     /// runs.
     dialog: bool,
+    /// Before anything the CLI writes or posts speaks for this process: what
+    /// its screen showed at the last read that could tell.
+    start: AtStart,
+    /// Its composer has stood on the screen (`COMPOSER_STANDS_MS`): a dialog
+    /// from then on is one the person opened, not one the CLI starts with.
+    opened: bool,
+    /// The first of the reads in a row that found the composer.
+    composer_ms: Option<u64>,
     /// What the inputs were at the last read, by hash: a change is activity
     /// (`State::last_activity`).
     signature: u64,
@@ -168,6 +179,32 @@ struct Track {
     life: Life,
 }
 
+impl Track {
+    /// Nothing but the screen speaks for this process yet: no hook, no prompt
+    /// sent, no turn ended, no registry entry (Claude Code), no turn in a
+    /// rollout that reads (Codex; a resumed thread's holds the turns before).
+    fn unheard(&self) -> bool {
+        let heard = self.hook.is_some() || self.asked.is_some() || self.prompt_ms > 0 || self.end_seen_ms > 0 || self.exited_ms > 0;
+        let disk = match (&self.rollout, self.codex) {
+            (Some(r), true) => r.unreadable || r.working || r.completed > 0,
+            (None, true) => false,
+            (_, false) => self.disk.is_some(),
+        };
+        !heard && !disk
+    }
+
+    /// The CLI holds its screen on a prompt it starts with.
+    fn held(&self) -> bool {
+        self.start == AtStart::Held && self.unheard()
+    }
+
+    /// Codex stands at its composer and has begun no turn. A resumed thread's
+    /// rollout says as much itself.
+    fn at_prompt(&self) -> bool {
+        self.codex && self.start == AtStart::Prompt && self.unheard() && !self.rollout.as_ref().is_some_and(|r| r.seen_turn)
+    }
+}
+
 /// What an agent's `wait`/`read` asks about a session, off its record.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnState {
@@ -189,6 +226,40 @@ impl TurnState {
             children_busy: life.background.any(),
         }
     }
+}
+
+/// Whether the session's CLI holds its screen on a prompt of its own before
+/// its first turn (`Track::held`): no turn of its asks, and no permission.
+pub fn held_at_start(chat_id: &str) -> bool {
+    state().lock().unwrap_or_else(|e| e.into_inner()).tracks.get(chat_id).is_some_and(Track::held)
+}
+
+/// While nothing but the screen speaks for the process a chat's CLI was
+/// started as at `spawned_at_ms` (`Track::unheard`), also before the first read
+/// of it: whether the last read found it on a prompt it starts with. None once
+/// the CLI has spoken or its composer has stood.
+pub(crate) fn unheard(chat_id: &str, spawned_at_ms: u128) -> Option<bool> {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    match st.tracks.get(chat_id) {
+        Some(t) if t.spawned_at_ms == 0 || t.spawned_at_ms == spawned_at_ms => (t.unheard() && !t.opened).then(|| t.held()),
+        // Not read yet, or as the process before it.
+        _ => Some(false),
+    }
+}
+
+/// Whether nothing but the screen speaks for the process a chat's CLI was
+/// started as at `spawned_at_ms`, its composer having stood or not: a track
+/// still of the process before it says nothing of this one but by a hook come
+/// since.
+pub(crate) fn nothing_heard(chat_id: &str, spawned_at_ms: u128) -> bool {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.tracks.get(chat_id).is_none_or(|t| {
+        if t.spawned_at_ms == 0 || t.spawned_at_ms == spawned_at_ms {
+            t.unheard()
+        } else {
+            u128::from(t.hook_at_ms.max(t.prompt_ms)) < spawned_at_ms
+        }
+    })
 }
 
 /// A session's record: a helper's from its own (background/), else a
@@ -407,6 +478,17 @@ pub(crate) fn between_turns_for_test(chat_id: &str) {
     refold(t, now_ms());
 }
 
+/// A chat whose CLI, started at `spawned_at_ms` and not heard from, a read has
+/// found on `start`, for the tests of what may be typed into it.
+#[cfg(test)]
+pub(crate) fn started_for_test(chat_id: &str, spawned_at_ms: u128, start: AtStart) {
+    let codex = crate::pty::manager().provider(chat_id) == Some(Provider::Codex);
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = Track { codex, spawned_at_ms, start, ..Default::default() };
+    refold(&mut t, now_ms());
+    st.tracks.insert(chat_id.to_string(), t);
+}
+
 /// Drops the tracks of sessions that are no longer live, keeping their counts.
 fn drop_gone(tracks: &mut HashMap<String, Track>, ended: &mut HashMap<String, u32>, live: &[&str]) {
     tracks.retain(|id, t| {
@@ -574,6 +656,12 @@ fn refold(t: &mut Track, now: u64) {
         let turn = fold_claude(t, now);
         claude_phase(turn, t.failed, t.api_error)
     };
+    // Neither CLI says a word of the prompts it starts with (folder trust, a
+    // review of hooks, a sign-in): only its screen does. They wait for a person.
+    let held = t.held();
+    if held {
+        phase = Phase::Asking;
+    }
     // A subagent on a prompt of its own waits for a person as a turn on one does.
     if t.agents.values().any(|asks| *asks) && phase != Phase::Running {
         phase = Phase::Asking;
@@ -600,6 +688,8 @@ fn refold(t: &mut Track, now: u64) {
         unlisted: busy_unsaid,
     };
     match phase {
+        // No turn is on yet.
+        _ if held => t.turn_started_ms = None,
         Phase::Running | Phase::Asking => {
             t.turn_started_ms.get_or_insert(now);
         }
@@ -613,6 +703,7 @@ fn refold(t: &mut Track, now: u64) {
         turn_started_ms: t.turn_started_ms,
         background,
         turns_ended: t.turns_ended,
+        at_prompt: phase == Phase::Unknown && t.at_prompt(),
     };
 }
 
@@ -726,6 +817,9 @@ mod tests {
             read(Life { phase: Phase::Ended, outcome: Some(Outcome::UsageLimit), error: Some("a usage limit".into()), ..Life::default() });
         assert!(!limited.busy);
         assert_eq!(limited.doing(), "stopped on a usage limit");
+        let unused = read(Life { at_prompt: true, ..Life::default() });
+        assert_eq!((unused.status(), unused.busy), (Some("idle"), true), "a Codex chat before its first turn");
+        assert_eq!(unused.doing(), "not used yet");
     }
 
     use super::*;

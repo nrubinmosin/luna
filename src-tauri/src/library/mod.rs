@@ -52,6 +52,8 @@
 //! - `pass`: one pass over every copy the library wants, laying it out or
 //!   only looking.
 //! - `overview`: what the window is shown of the library and its copies.
+//! - `hooks`: the hooks a person approved, in the accounts' own settings. They
+//!   follow none of the rules above: nothing the library holds runs unasked.
 //! - `commands`: the window's commands.
 //! - `system`: the system skills, text Luna serves at its own trigger and
 //!   never lays out, and the one override of each the library may hold.
@@ -71,12 +73,14 @@ pub(crate) mod exchange;
 mod files;
 mod folder_scope;
 mod folders;
+mod hooks;
 mod overview;
 mod pass;
 mod reach;
 mod role;
 mod runs_on;
 mod session_plugin;
+mod skill_runs;
 mod skills;
 mod system;
 #[cfg(test)]
@@ -88,6 +92,7 @@ pub(crate) use audience::*;
 pub(crate) use commands::*;
 use files::*;
 pub(crate) use folders::*;
+pub(crate) use hooks::*;
 pub(crate) use overview::*;
 pub(crate) use pass::*;
 pub(crate) use reach::*;
@@ -156,6 +161,25 @@ pub(crate) fn test_data_dir() -> Option<PathBuf> {
     DATA_AT.with(|p| p.borrow().clone())
 }
 
+/// This test's thread has a data folder of its own until dropped.
+#[cfg(test)]
+pub(crate) struct TestData;
+
+#[cfg(test)]
+impl TestData {
+    pub(crate) fn at(dir: &Path) -> TestData {
+        DATA_AT.with(|p| *p.borrow_mut() = Some(dir.to_owned()));
+        TestData
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestData {
+    fn drop(&mut self) {
+        DATA_AT.with(|p| *p.borrow_mut() = None);
+    }
+}
+
 fn lock_path() -> PathBuf {
     #[cfg(test)]
     if let Some(path) = LOCK_AT.with(|p| p.borrow().clone()) {
@@ -195,7 +219,12 @@ fn lock() -> Result<Locked, String> {
 }
 
 /// `lock`, its refusal opening with what was not done.
+/// Refused too while the settings were never read: where the library is, and who
+/// gets what of it, is not known, and the default folder is not the person's.
 fn lock_or(refused: &str) -> Result<Locked, String> {
+    if let Some(why) = crate::settings::unread() {
+        return Err(format!("{}. {refused}: {why}", crate::settings::UNREAD));
+    }
     let threads = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = lock_path();
     match lock_file(&path) {
@@ -250,6 +279,7 @@ fn instructions_name(provider: Provider) -> &'static str {
 }
 
 /// The library's own folders and files, and Luna's notes beside it.
+#[derive(Clone)]
 struct Dirs {
     root: PathBuf,
     is_default: bool,
@@ -280,6 +310,15 @@ impl Dirs {
         let source = if crate::core_volume::root().is_some() { None } else { source };
         let root = source.map(PathBuf::from).unwrap_or_else(|| crate::core_volume::root().unwrap_or(&data).join("library"));
         Dirs { root, data, is_default: source.is_none() }
+    }
+    /// Makes the library's folder, which must not be there: Luna's own in its
+    /// data folder private as it is made; one the person chose is theirs.
+    fn make_root(&self) -> std::io::Result<()> {
+        if self.is_default {
+            crate::secret::make_own_dir(&self.root)
+        } else {
+            std::fs::create_dir(&self.root)
+        }
     }
     fn instructions(&self) -> PathBuf {
         self.root.join(INSTRUCTIONS_DIR)

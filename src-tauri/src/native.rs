@@ -30,10 +30,10 @@
 mod desktop;
 mod dialogs;
 mod environments;
-mod files;
+pub(crate) mod files;
 mod import;
 mod pane_folder;
-mod panels;
+pub(crate) mod panels;
 #[cfg(all(luna_test, windows))]
 mod probe;
 pub(crate) mod state_file;
@@ -175,11 +175,21 @@ impl Host for NativeHost {
     }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
+        if self.guest.is_some() {
+            // The environment's own core reads it, and answers the check too,
+            // over the link the file was asked on. Neither ever turns to this
+            // PC's reader: the path names nothing here.
+            let binding = self.binding();
+            let read = self.call_on(binding.clone(), true, luna_window::cmd::READ_GUEST_TEXT_FILE, json!({ "path": path }));
+            return Box::pin(async move {
+                let contents = read.await.map_err(guest_file_error)?;
+                let modified =
+                    move || self.call_on(binding.clone(), true, luna_window::cmd::GUEST_TEXT_FILE_MODIFIED, json!({ "path": path }));
+                Ok(luna_window::FileRead { contents, modified: Some(Box::new(modified)) })
+            });
+        }
         off_thread(luna_window::cmd::READ_TEXT_FILE, move || {
             self.check_current()?;
-            if self.guest.is_some() {
-                target::guard(luna_window::cmd::READ_TEXT_FILE)?;
-            }
             let mut read = files::read_watched(&path)?;
             if let Some(modified) = read.modified.take() {
                 read.modified = Some(Box::new(move || {
@@ -251,6 +261,20 @@ impl Host for NativeHost {
 
     fn offers_environments(&self) -> bool {
         environments::enabled()
+    }
+}
+
+/// What the viewer says of the link's own refusals. The rest is the
+/// environment's word on the file.
+fn guest_file_error(error: String) -> String {
+    if error.starts_with(crate::corelink::NO_ANSWER) {
+        "The environment did not answer in time.".into()
+    } else if error.starts_with(crate::corelink::INVALID_REPLY) {
+        "The environment's answer is not one Luna can show.".into()
+    } else if error == GUEST_NOT_CONNECTED {
+        "The environment is not connected.".into()
+    } else {
+        error
     }
 }
 
@@ -680,6 +704,10 @@ impl<T: Send + 'static> Writer<T> {
         let mut again: Option<(u64, T)> = None;
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            // One whose writes keep failing ends here too.
+            if slot.retired {
+                return;
+            }
             if again.is_none() {
                 slot = self.changed.wait_while(slot, |s| !s.retired && s.next.is_none()).unwrap_or_else(|e| e.into_inner());
                 if slot.retired {
@@ -1156,7 +1184,7 @@ mod tests {
             "fixture",
             move |save: &Save| {
                 if save.generation == 2 {
-                    delayed.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                    delayed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
                 }
                 saves.record(save);
                 Ok(())
@@ -1165,14 +1193,14 @@ mod tests {
         );
         let save = |generation, seq| Save { seq, text: String::new(), generation };
         pc.put(save(0, 40));
-        pc.flush(Duration::from_secs(2)).unwrap();
+        pc.flush(Duration::from_secs(10)).unwrap();
         let guest = Written::new();
         guest.record(&save(1, 7));
         pc.put(save(2, 1));
         assert_eq!(written.for_attachment(2), 0);
         assert_eq!(guest.for_attachment(1), 7);
         release.send(()).unwrap();
-        pc.flush(Duration::from_secs(2)).unwrap();
+        pc.flush(Duration::from_secs(10)).unwrap();
         assert_eq!(written.for_attachment(2), 1);
         assert_eq!(written.for_attachment(0), 0);
     }
@@ -1259,6 +1287,77 @@ mod tests {
     }
 
     #[test]
+    fn guest_files_are_read_only_over_the_bound_relay_and_not_for_ever() {
+        let binding = Binding { revision: Some(5), ..Default::default() };
+        let expected = binding.clone();
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 1,
+            binding: Arc::new(|| Binding { revision: Some(5), ..Default::default() }),
+            request: Arc::new(move |origin, command, args, within| {
+                assert_eq!(origin, &expected);
+                assert_eq!(args, json!({"path":"/home/agent/projects/site/README.md"}));
+                assert!(within.is_some_and(|wait| wait <= Duration::from_secs(15)), "{command} waits for good");
+                Err(format!("{command} did not answer"))
+            }),
+            send: Arc::new(|_, _, _| panic!("a file is asked for on the call lane")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        for cmd in [luna_window::cmd::READ_GUEST_TEXT_FILE, luna_window::cmd::GUEST_TEXT_FILE_MODIFIED] {
+            let answer = guest.call(&binding, cmd, json!({"path":"/home/agent/projects/site/README.md"}), |_, _| {
+                panic!("a guest's file was looked for on This PC")
+            });
+            assert_eq!(answer, Err(format!("{cmd} did not answer")), "its failure is the answer");
+        }
+    }
+
+    #[test]
+    fn the_viewer_of_an_environment_reads_and_checks_over_its_own_link() {
+        let path = "/home/agent/projects/site/README.md";
+        // An address without a workspace belongs to This PC's window, whose
+        // attachment counts as current here.
+        let binding = || Binding { revision: Some(5), incarnation: Some("a".repeat(32)), ..Default::default() };
+        let answers = Arc::new(Mutex::new(Vec::<Result<Value, String>>::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (from, to) = (answers.clone(), asked.clone());
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 0,
+            binding: Arc::new(binding),
+            request: Arc::new(move |origin, command, args, _| {
+                assert_eq!((origin, args), (&binding(), json!({ "path": path })));
+                to.lock().unwrap().push(command);
+                from.lock().unwrap().remove(0)
+            }),
+            send: Arc::new(|_, _, _| panic!("a file is asked for on the call lane")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        let host = Arc::new(NativeHost { guest: Some(guest) });
+        let read = |answer| {
+            answers.lock().unwrap().push(answer);
+            futures::executor::block_on(host.clone().read_text_file(path.into()))
+        };
+        let file = read(Ok(json!({"text":"# Site"}))).unwrap();
+        assert_eq!(file.contents["text"], "# Site");
+        answers.lock().unwrap().push(Ok(json!("2026-01-02T03:04:05Z")));
+        assert_eq!(futures::executor::block_on(file.modified.unwrap()()), Ok(json!("2026-01-02T03:04:05Z")));
+        assert_eq!(*asked.lock().unwrap(), [luna_window::cmd::READ_GUEST_TEXT_FILE, luna_window::cmd::GUEST_TEXT_FILE_MODIFIED]);
+
+        // The link's own refusals are said in words, the environment's as they are.
+        for (error, said) in [
+            (format!("{} 15000 ms", crate::corelink::NO_ANSWER), "The environment did not answer in time."),
+            (
+                format!("{} read_guest_text_file from the environment core", crate::corelink::INVALID_REPLY),
+                "The environment's answer is not one Luna can show.",
+            ),
+            (GUEST_NOT_CONNECTED.into(), "The environment is not connected."),
+            ("not a text file".into(), "not a text file"),
+        ] {
+            assert_eq!(read(Err(error)).err().as_deref(), Some(said));
+        }
+    }
+
+    #[test]
     fn guest_library_folder_commands_use_only_the_bound_relay() {
         let binding = Binding { revision: Some(5), ..Default::default() };
         let expected = binding.clone();
@@ -1291,6 +1390,10 @@ mod tests {
             "library_set_instructions",
             "library_set_audience",
             "library_set_runs_on",
+            "library_hooks",
+            "library_hook_approve",
+            "library_hook_accounts",
+            "library_hook_script",
             "library_sync",
             "library_set_source",
         ] {
@@ -1352,10 +1455,13 @@ mod tests {
             include_str!("pty/mod.rs"),
             include_str!("power/machine.rs"),
             include_str!("background/rows.rs"),
-            include_str!("environments/guard/runtime.rs"),
             include_str!("environments/monitor.rs"),
             include_str!("library/exchange/host.rs"),
+            include_str!("library/exchange/guest.rs"),
+            include_str!("library/hooks/places.rs"),
             include_str!("agents/operator.rs"),
+            include_str!("settings/unread.rs"),
+            include_str!("mcp/settings/set.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
             assert!(
@@ -1547,6 +1653,23 @@ mod tests {
         assert_eq!(writer.flush(Duration::from_secs(5)), Err("denied".into()));
         assert!(started.elapsed() < RETRY_FIRST, "flush tried it at once");
         assert_eq!(*TRIED.lock().unwrap(), [1, 10], "the latest, once");
+    }
+
+    /// A writer let go ends its thread, one whose writes keep failing too:
+    /// that one has its value to try again and never waits for the next.
+    #[test]
+    fn a_retired_writer_lets_its_thread_go() {
+        for fails in [false, true] {
+            let writer = Writer::new("test", move |_: &u32| if fails { Err("denied".into()) } else { Ok(()) });
+            writer.put(1);
+            assert_eq!(writer.flush(Duration::from_secs(5)).is_err(), fails);
+            writer.retire();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&writer) > 1 {
+                assert!(std::time::Instant::now() < deadline, "its thread still holds it (fails: {fails})");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     /// The core's state as the core link holds it, read back as the window

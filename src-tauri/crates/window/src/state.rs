@@ -106,6 +106,10 @@ pub struct Chat {
     /// already waiting.
     #[serde(default)]
     pub status: Status,
+    /// The report its person was last told of (`Question::tell`): kept, so
+    /// that a window started again does not tell of it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_told: Option<String>,
     pub provider: Provider,
     /// The account's name; the provider says whose.
     pub account: String,
@@ -1118,8 +1122,9 @@ impl WindowState {
         }
         // A peek of the chat moved (by itself, or by the pane it leaves
         // empty), or of the pane it goes to, has nothing of its own left
-        // to hold up: it closes.
-        let held = self.peeked_chat() == Some(chat) || self.peek == Some(Peek::Pane(pane));
+        // to hold up: it closes. So does a target's empty sheet, as in
+        // `auto_place`: under it the chat would take no key.
+        let held = self.peeked_chat() == Some(chat) || matches!(&self.peek, Some(Peek::Vacant(_))) || self.peek == Some(Peek::Pane(pane));
         let slots = self.current_mut().live_mut();
         for s in slots.iter_mut() {
             if s.as_ref() == Some(chat) {
@@ -1319,11 +1324,11 @@ impl WindowState {
     }
 
     /// Ctrl+Shift+W: the next chat waiting for the person, round the list;
-    /// its board, its pane if it has one, else up over the board. `status`
-    /// is the one each chat shows (`Workspace::shown_status`), which the
-    /// Waiting count goes by too: the chat's own is a round behind it.
-    pub fn waiting(&self, target: &crate::identity::Target, status: impl Fn(&Chat) -> Status) -> Vec<(Place, usize)> {
-        self.chats().filter(|c| status(c) == Status::Waiting).map(|c| (Place::new(target, &c.id), c.board)).collect()
+    /// its board, its pane if it has one, else up over the board. `waits`
+    /// goes by what each chat shows (`Workspace::shown_status`), which the
+    /// Waiting count goes by too: the chat's own status is a round behind it.
+    pub fn waiting(&self, target: &crate::identity::Target, waits: impl Fn(&Chat) -> bool) -> Vec<(Place, usize)> {
+        self.chats().filter(|c| waits(c)).map(|c| (Place::new(target, &c.id), c.board)).collect()
     }
 
     pub fn next_waiting(&mut self, waiting: &[(Place, usize)]) -> Option<Place> {
@@ -1462,6 +1467,7 @@ mod tests {
             name: format!("chat {id}"),
             name_source: None,
             status: Status::Resting,
+            question_told: None,
             provider: Provider::Claude,
             account: "work".into(),
             board,
@@ -1724,7 +1730,7 @@ mod tests {
         s.find_mut("b").unwrap().status = Status::Waiting;
         s.find_mut("c").unwrap().status = Status::Waiting;
         s.find_mut("c").unwrap().board = 2;
-        let own = |c: &Chat| c.status;
+        let own = |c: &Chat| c.status == Status::Waiting;
         assert_eq!(s.next_waiting(&s.waiting(&Default::default(), own)).map(|p| p.id().to_owned()).as_deref(), Some("b"));
         assert_eq!(s.board, 0);
         assert_eq!(s.peek, Some(Peek::Chat("b".into())));
@@ -1744,9 +1750,9 @@ mod tests {
         let mut s = with(&["a", "b", "c"]);
         s.find_mut("b").unwrap().status = Status::Waiting;
         let shown = |c: &Chat| match c.id.as_str() {
-            "a" => Status::Waiting,
-            "b" => Status::Working,
-            _ => c.status,
+            "a" => true,
+            "b" => false,
+            _ => c.status == Status::Waiting,
         };
         assert_eq!(s.next_waiting(&s.waiting(&Default::default(), shown)).map(|p| p.id().to_owned()).as_deref(), Some("a"));
         assert_eq!(

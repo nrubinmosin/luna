@@ -4,7 +4,7 @@
 use super::args::arguments_fit;
 use super::guide::guide_text_as;
 use super::tools::{names_as, REMOVED};
-use super::{content, Call};
+use super::{content, size, Call};
 use crate::agents;
 use crate::boundary::AbsPath;
 use serde_json::{json, Map, Value};
@@ -96,6 +96,7 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
         "drain",
         "topic",
         "file",
+        "names",
     ];
     let set: Vec<String> = STEERING.iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| format!("{k}={v}"))).collect();
     if !set.is_empty() {
@@ -134,8 +135,8 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
     out
 }
 
-fn failure(text: String) -> Value {
-    json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+fn failure(caller: &str, text: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": size::error(agents::Reader(caller), text) }], "isError": true })
 }
 
 /// A call of a tool there is not, with the tools the caller is offered.
@@ -151,16 +152,19 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
     let name = params["name"].as_str().unwrap_or("");
     let a = &params["arguments"];
     if !agents::has_tools(caller) {
-        return failure(format!("{name} is not one of this session's tools"));
+        return failure(caller, format!("{name} is not one of this session's tools"));
     }
     if !super::tools::available(name, guest) {
-        return failure("unknown tool".into());
+        return failure(caller, "unknown tool".into());
     }
     if REMOVED.contains(&name) {
-        return failure(format!(
-            "{name} is gone since Luna 0.11; the tools now: {}. luna_guide_get says which does what.",
-            names_as(agents::is_persons_chat(caller)).join(", ")
-        ));
+        return failure(
+            caller,
+            format!(
+                "{name} is gone since Luna 0.11; the tools now: {}. luna_guide_get says which does what.",
+                names_as(agents::is_persons_chat(caller)).join(", ")
+            ),
+        );
     }
     // Old callers can still send these retired spawn options. Drop them
     // before validation and request-key matching.
@@ -176,15 +180,15 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
         a
     };
     if let Err(e) = arguments_fit(name, a, agents::is_persons_chat(caller)) {
-        return failure(e);
+        return failure(caller, e);
     }
     let key = a["requestKey"].as_str().filter(|k| !k.is_empty() && KEYED.contains(&name));
     let Some(key) = key else { return act(caller, name, a, this) };
     if key.chars().count() > KEY_CHARS {
-        return failure(format!("a requestKey is at most {KEY_CHARS} characters"));
+        return failure(caller, format!("a requestKey is at most {KEY_CHARS} characters"));
     }
     let Some(owner) = key_owner(caller) else {
-        return failure("this session's token is no longer valid: it was handed over or started again".into());
+        return failure(caller, "this session's token is no longer valid: it was handed over or started again".into());
     };
     let slot = (owner, name.to_string(), key.to_string());
     let status = keyed(&slot, fingerprint(a));
@@ -198,12 +202,12 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
             let done = json!({ "replayed": true, "id": made, "note": "the first call's result was too large to keep" });
             json!({ "content": content(done) })
         }
-        Keyed::Done(Kept::Outcome(None), _) => failure(format!(
+        Keyed::Done(Kept::Outcome(None), _) => failure(caller, format!(
             "the {name} with requestKey {key:?} was made and succeeded; its result was too large to keep, so it is not given again (nor made again)"
         )),
-        Keyed::Running => failure(format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
-        Keyed::Full => failure(format!("{KEYS_PER_CALLER} keyed calls of yours are under way; retry once one has its result")),
-        Keyed::Other => failure(format!(
+        Keyed::Running => failure(caller, format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
+        Keyed::Full => failure(caller, format!("{KEYS_PER_CALLER} keyed calls of yours are under way; retry once one has its result")),
+        Keyed::Other => failure(caller, format!(
             "requestKey {key:?} was given to a {name} with other arguments; a key stands for one call, so a new call takes a new key"
         )),
         Keyed::New => {
@@ -368,7 +372,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
                 }
                 resolved
             }
-            Err(e) => return failure(e),
+            Err(e) => return failure(caller, e),
         },
         None => id.to_owned(),
     };
@@ -422,7 +426,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             })
             .map(|mut w| {
                 if reply_mode(a) == "report" {
-                    agents::report_reply(&id, &mut w);
+                    agents::report_reply(&mut w);
                 }
                 let report = w.report.clone();
                 let mut v = json!(w);
@@ -449,7 +453,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         "luna_report_get" => agents::in_scope(caller, &id, scope, "read")
             .and_then(|()| agents::report_get(caller, &id, a["since"].as_u64(), a["ack"].as_bool().unwrap_or(false), this))
             .map(|r| json!(r)),
-        "luna_account_list" => Ok(json!({ "accounts": agents::account_list(a["provider"].as_str()) })),
+        "luna_account_list" => agents::account_list(a["provider"].as_str()).map(|accounts| json!({ "accounts": accounts })),
         "luna_account_get" => folder_arg(a)
             .and_then(|folder| agents::account_get(caller, a["name"].as_str().unwrap_or(""), a["provider"].as_str(), folder))
             .map(|r| json!(r)),
@@ -458,7 +462,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             // Plain text, not a JSON value spelled out.
             return match guide_text_as(a["topic"].as_str(), agents::is_persons_chat(caller)) {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
-                Err(e) => failure(e),
+                Err(e) => failure(caller, e),
             };
         }
         "luna_library_list" => crate::library::exchange::list(),
@@ -476,11 +480,15 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         "luna_power_set" => persons_chat_only(caller, name).and_then(|()| {
             crate::power::arm_for_agent(caller, a["action"].as_str().unwrap_or(""), a["quietSec"].as_u64(), a["drain"].as_bool())
         }),
+        "luna_settings_get" => persons_chat_only(caller, name).and_then(|()| super::settings::get(&strings(&a["names"]))),
+        "luna_setting_set" => {
+            persons_chat_only(caller, name).and_then(|()| super::settings::set(caller, &a["changes"], &|| this.canceled()))
+        }
         _ => Err(unknown_tool(caller, name)),
     };
     match out {
-        Ok(v) => json!({ "content": content(v) }),
-        Err(e) => failure(e),
+        Ok(v) => json!({ "content": size::answered(agents::Reader(caller), if id.is_empty() { "answer" } else { &id }, v) }),
+        Err(e) => failure(caller, e),
     }
 }
 
@@ -498,16 +506,16 @@ fn folder_arg(a: &Value) -> Result<Option<AbsPath>, String> {
     }
 }
 
-/// The tools that reach the person or the PC itself go only from a person's
-/// chat: a helper's word reaches the person through the chat above it, which
-/// decides what they hear (`agents::is_persons_chat`).
+/// The tools that reach the person, the PC itself or Luna's settings go only
+/// from a person's chat: a helper's word reaches the person through the chat
+/// above it, which decides what they hear (`agents::is_persons_chat`).
 fn persons_chat_only(caller: &str, tool: &str) -> Result<(), String> {
     if agents::is_persons_chat(caller) {
         return Ok(());
     }
     Err(format!(
-        "{tool} is for a person's chats: a helper does not notify the person or turn the PC off. Say what they should hear in \
-         your reply to the session that spawned you"
+        "{tool} is for a person's chats: a helper does not notify the person, turn the PC off, or read or change Luna's settings. \
+         Say what they should hear in your reply to the session that spawned you"
     ))
 }
 
@@ -531,9 +539,9 @@ fn reply_mode(a: &Value) -> &str {
 }
 
 /// A wait's result as its `reply` and `screen` ask, its reply already its
-/// report where that is asked (`agents::report_reply`, held to the limit
-/// there): with it, `rest` (how many more messages there are) and `file`
-/// (all of them); no reply with `none`; the screen only with `screen: true`.
+/// report where that is asked (`agents::report_reply`): with it, `rest` (how
+/// many more messages there are) and `file` (all of them); no reply with
+/// `none`; the screen only with `screen: true`.
 /// `report` is the agent layer's report part of this result, taken off it
 /// before it was turned into JSON.
 pub(super) fn as_asked(v: &mut Value, report: Option<agents::ReportPart>, a: &Value) {
@@ -592,7 +600,7 @@ fn wait_several(caller: &str, a: &Value, this: &Call) -> Result<Value, String> {
         this,
     )?;
     if reply_mode(a) == "report" {
-        agents::report_replies(&mut w.results);
+        w.results.iter_mut().for_each(|r| agents::report_reply(&mut r.waited));
     }
     let reports: Vec<Option<agents::ReportPart>> = w.results.iter().map(|r| r.waited.report.clone()).collect();
     let mut v = json!(w);
@@ -914,7 +922,7 @@ mod tests {
         let caller = "guest-library-tools";
         let token = agents::register(caller, crate::provider::Provider::Claude, "", "", None, true, json!({})).unwrap();
         let _presenting = agents::presenting(caller, &token);
-        for name in super::super::tools::NATIVE {
+        for name in ["luna_library_incoming_list", "luna_library_incoming_decide", "luna_settings_get", "luna_setting_set"] {
             for args in [json!({}), json!({"id":"1","decision":"accept","scope":"all"})] {
                 let got = run_on(caller, &json!({"name":name,"arguments":args}), &Call::new(), true);
                 assert_eq!(got["isError"], true);

@@ -40,6 +40,21 @@ fn stamp() -> String {
     jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
+/// `message` with nothing in it that ends the line, or that a terminal the file
+/// is read in would act on: part of it can be what a chat sent.
+fn one_line(message: &str) -> String {
+    let mut line = String::with_capacity(message.len());
+    for c in message.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => line.push_str(" ⏎ "),
+            '\t' => line.push(c),
+            c if c.is_control() => line.extend(c.escape_default()),
+            c => line.push(c),
+        }
+    }
+    line
+}
+
 /// Appends one line. Never returns an error: logging must not be able to break
 /// the thing it is logging. The file exists for post-mortems, so INFO goes in
 /// too: a session's start, exit and deletion, each MCP call, the awake hold —
@@ -85,7 +100,7 @@ fn append(at: &str, level: &str, source: &str, message: &str) -> std::io::Result
         // One write for each line: appends from two processes interleave
         // between writes, never inside one.
         let mut put = |at: &str, level: &str, source: &str, message: &str| {
-            let one_line = message.replace('\n', " ⏎ ");
+            let one_line = one_line(message);
             let source = match ROLE.get() {
                 Some(role) => format!("{role}/{source}"),
                 None => source.to_string(),
@@ -131,4 +146,16 @@ pub fn install_panic_hook() {
         crate::lifecycle::note_panic(&text);
         previous(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_stays_on_its_line_and_moves_no_cursor() {
+        assert_eq!(one_line("a\nb\r\nc\rd\u{2028}e"), "a ⏎ b ⏎ c ⏎ d ⏎ e");
+        assert_eq!(one_line("x\u{1b}[2Ky\u{8}\u{9b}\tz"), "x\\u{1b}[2Ky\\u{8}\\u{9b}\tz");
+        assert_eq!(one_line("café → [\"b\"]"), "café → [\"b\"]");
+    }
 }

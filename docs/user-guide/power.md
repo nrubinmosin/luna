@@ -12,7 +12,7 @@ Guests cannot arm or disarm a PC power rule.
 If Luna loses contact, cannot check Docker or detects a different guest
 build, it shows the reason and waits. If a newer Luna manages your
 environments, reopen Luna with that version or later. Restore the connection or use
-**Update** or **Refresh** when the environment is idle. A stopped container or an
+**Update** when the environment is idle. A stopped container or an
 orderly guest exit clears the hold once Luna verifies it.
 
 At the end of the countdown Luna checks all targets again and briefly
@@ -43,7 +43,8 @@ A session is active while any of these holds, as its CLI itself says:
   or an unused server keeps it active until you stop it. The power panel names
   it.
 - **Luna cannot tell**: a session just started; a Codex chat before its first
-  turn (Codex writes nothing Luna reads until then), or one whose conversation
+  turn (Codex writes nothing Luna reads until then; the chat list shows it as
+  idle once it is ready for a prompt), or one whose conversation
   file cannot be found or read; a Claude Code chat whose session file cannot
   be told from another chat's in the same folder, or one that calls itself busy
   after its turn ended; a background helper whose turn may have outlived a
@@ -145,6 +146,10 @@ window is waited out again from the wake.
   never refused.
 - Arming the rule while a session waits for your answer brings a notification
   naming it, and the chip reads `· N waiting for you` while that holds the rule.
+- A chat whose turn is over counts as done, also when its report
+  [asks you something](window.md#chats-that-ask-you-something): the panel says
+  so under **Arm**. Only a question the CLI itself waits on, with the turn
+  still open, holds it.
 - While the rule is armed and something holds it up, `luna.log` says which
   session and why, so a morning with the PC still on can be read back.
 - An agent asked to turn the PC off when done arms this same rule with

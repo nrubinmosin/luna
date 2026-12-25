@@ -18,6 +18,8 @@ its modules) and the fit test (`fit_tests.rs`) run in the Rust gate:
 ```powershell
 ./scripts/gate.ps1 -Group rust
 pwsh -File scripts/check-text.ps1      # US English, on the host
+./scripts/fmt.ps1                      # rustfmt, writing; takes no build lock
+./scripts/windows-tests.ps1 -Check -Package luna-window    # tests type-checked as CI builds them
 ```
 
 The fit test needs a debug build (selectors are recorded only there), so it
@@ -37,8 +39,8 @@ other window, so it is the safe way to see the UI.
 
 - Pick the scenes the change shows up in: `-Scenes` keeps those whose name
   *contains* the string (`dialog-new-chat` also shoots
-  `dialog-new-chat-codex`, `-models`, ...). It takes one string: for
-  several, run again with `-NoBuild`. Every scene comes in both themes.
+  `dialog-new-chat-codex`, `-models`, ...), or any of several split by
+  commas (`-Scenes peek,title`). Every scene comes in both themes.
 - **A new screen or popup gets a scene** in the demo, in the same change: a
   panel or dialog as driver lines in its module's `demo::scenes` (the same
   lines the test build's driver takes, below). A popup (a panel, dialog,
@@ -70,9 +72,9 @@ other window, so it is the safe way to see the UI.
   (`Get-FileHash`), then open both images of every changed pair yourself
   and look. Report what differs and whether each difference is the one
   intended; a scene that should have changed and did not is a finding too.
-- Keep `-Out` under `test-build/` (its default, `test-build/shots/gpui`):
-  `docs/screenshots/` changes only when retaking the README's pictures is
-  the task (below).
+- Keep `-Out` under `test-build/shots/` (its default is `gpui` there), where
+  `./scripts/clean.ps1` finds sets left for 14 days: `docs/screenshots/`
+  changes only when retaking the README's pictures is the task (below).
 
 ## 3. Fit on small screens
 
@@ -128,7 +130,9 @@ its own:
   (lines starting `drive:`); read them there.
 - **The test clipboard**: `LUNA_TEST_CLIPBOARD` names a JSON file standing
   in for the clipboard, so a paste never reads the real one
-  (docs/development.md, "Native window shots").
+  (docs/development.md, "Native window shots"). It stands in for the window's
+  clipboard only: never send a CLI mouse or copy keys on Windows, as the CLI
+  writes the person's real one; use a Linux container for that.
 - **The tray's test hook**: `WM_APP + 0x4C` to the test build's own tray
   window, lParam the number in `test-build/test-hook.secret`
   (architecture/native-window.md, "Desktop services").
@@ -142,6 +146,9 @@ nothing aimed at a window that is not the test build's, and never the Luna
 in use (`E:\Programs\Luna`). How the window looks is the shots' job, not a
 screen capture of the test build. If a check cannot be done without
 crossing these lines, stop and report what is left unchecked.
+
+Docker mounts only folders inside the worktree: any other puts a question on
+that person's screen.
 
 Accounts the test build writes into are throwaway ones under
 `test-build/accounts` (the `live-test` skill makes them). When done, stop

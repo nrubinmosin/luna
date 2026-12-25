@@ -497,6 +497,58 @@ fn native_launcher_ignores_inherited_guest_markers() {
     relay.wait();
 }
 
+/// Whatever part of an environment's setup is missing, no core comes up: one
+/// that did would run as This PC's, or give its sessions an unfiltered socket.
+#[test]
+fn a_core_in_a_badly_set_up_environment_refuses_to_start() {
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    const ID: (&str, &str) = ("LUNA_DOCKER_ENVIRONMENT", "0123456789abcdef0123456789abcdef");
+    const PROXY: (&str, &str) = ("LUNA_DOCKER_PROXY", "2");
+    let refused = |guest: &Guest, envs: &[(&str, &str)]| {
+        let log = guest.dir.join("luna.log");
+        let mut core = guest
+            .command(&guest.dir.join("luna"))
+            .env_remove(PROXY.0)
+            .envs(envs.iter().copied())
+            .arg("--core")
+            .arg("--data-dir")
+            .arg(&guest.dir)
+            .arg("--log")
+            .arg(&log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while core.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = core.kill();
+                let _ = core.wait();
+                panic!("a core started with only {envs:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let said = fs::read_to_string(&log).unwrap_or_default();
+        assert!(said.contains("Docker environment startup needs its identity, volumes, and proxy"), "{envs:?}: {said}");
+        assert!(guest.discovery().is_none(), "{envs:?}");
+    };
+    for envs in [&[ID][..], &[PROXY], &[ID, PROXY], &[ID, ("LUNA_DOCKER_PROXY", "1")]] {
+        refused(&Guest::new(), envs);
+    }
+    // The volumes are taken only where the build container's fixture folder is.
+    // SAFETY: geteuid has no preconditions.
+    if !Path::new("/.dockerenv").is_file() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let base = Path::new("/var/lib/docker/volumes");
+    fs::create_dir_all(base).unwrap();
+    for rest in [&[][..], &[ID], &[PROXY], &[ID, ("LUNA_DOCKER_PROXY", "1")]] {
+        let guest = Guest::at(base, true);
+        let volume = guest.volume.as_ref().unwrap().to_str().unwrap().to_owned();
+        let mut envs = vec![("LUNA_ENVIRONMENT_VOLUME", volume.as_str())];
+        envs.extend_from_slice(rest);
+        refused(&guest, &envs);
+    }
+}
+
 #[test]
 fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -817,7 +869,7 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
 
     // Refuse the launch through this very exec, before a helper, account
     // synchronization or even a discoverable endpoint could run.
-    for (field, reason) in [("version", "needs Update or Refresh"), ("payload", "incomplete or invalid")] {
+    for (field, reason) in [("version", "needs an update"), ("payload", "incomplete or invalid")] {
         let mut invalid = seed();
         invalid["snapshot"][field] = if field == "version" { json!(99) } else { json!("sensitive") };
         let mut cmd = guest.command(&guest.dir.join("luna"));

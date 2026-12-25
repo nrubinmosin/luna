@@ -16,13 +16,14 @@ pub(crate) mod approval;
 pub(crate) mod choice;
 mod crash;
 pub(crate) mod create;
+pub(crate) mod defaults;
 mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
-mod docker_guard;
-pub(crate) mod environment_remove;
+pub(crate) mod environment;
 pub mod held;
 pub(crate) mod helpers;
+pub(crate) mod keys;
 mod new_chat;
 pub mod rows;
 
@@ -72,7 +73,6 @@ pub mod cmd {
     pub const BACKGROUND_PROMOTED: &str = "background_promoted";
     pub const BACKGROUND_TRANSCRIPT: &str = "background_transcript";
     pub const HELD_ANSWER: &str = "environment_held_answer";
-    pub const DOCKER_GUARD_ANSWER: &str = "docker_guard_answer";
     /// `{ id, allow }`: the person's answer to a core's request about a helper.
     pub const HELPER_APPROVAL_ANSWER: &str = "helper_approval_answer";
     /// `{}`: what the record of the run before says of how it ended, or null
@@ -100,7 +100,6 @@ pub mod cmd {
         BACKGROUND_PROMOTE,
         BACKGROUND_PROMOTED,
         BACKGROUND_TRANSCRIPT,
-        DOCKER_GUARD_ANSWER,
         HELPER_APPROVAL_ANSWER,
         HELD_ANSWER,
         CRASH_REPORT,
@@ -112,11 +111,24 @@ actions!(luna_dialog, [Close, Confirm]);
 
 /// The key context every dialog's frame sets.
 pub(crate) const CONTEXT: &str = "LunaDialog";
+/// The layer's while New chat, a helper's request or a Docker request is up:
+/// that one and theirs.
+const ROUND_KEYS: &str = "LunaDialog LunaRound";
+pub(crate) const ROUND_CONTEXT: &str = "LunaRound";
 
 /// Esc closes the dialog up; Enter does what its main button does. With a
-/// drop-down list open in it, either closes the list alone.
+/// drop-down list open in it, either closes the list alone. Enter is the
+/// control's that the keyboard is on in the new-chat dialog (new_chat/keys.rs)
+/// and in a request, which has no main button (keys.rs).
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Close, Some(CONTEXT)), KeyBinding::new("enter", Confirm, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", Close, Some(CONTEXT)),
+        KeyBinding::new("enter", Confirm, Some(CONTEXT)),
+        // The component root's own Tab would walk out into the window below;
+        // these go round their own controls (new_chat/keys.rs, keys.rs).
+        KeyBinding::new("tab", gpui::NoAction, Some(ROUND_CONTEXT)),
+        KeyBinding::new("shift-tab", gpui::NoAction, Some(ROUND_CONTEXT)),
+    ]);
 }
 
 /// The dialog up, its view.
@@ -126,10 +138,11 @@ pub(crate) enum Dialog {
     Delete(Entity<DeleteChat>),
     Helpers(Entity<HelpersView>),
     Crash(Entity<CrashView>),
-    EnvironmentRemove(Entity<environment_remove::View>),
+    Environment(Entity<environment::View>),
+    NewEnvironment(Entity<environment::New>),
     Held(Entity<held::View>),
-    DockerGuard(Entity<docker_guard::View>),
     HelperApproval(Entity<approval::View>),
+    Defaults(Entity<defaults::View>),
 }
 
 impl Dialog {
@@ -139,10 +152,11 @@ impl Dialog {
             Dialog::Delete(v) => v.clone().into(),
             Dialog::Helpers(v) => v.clone().into(),
             Dialog::Crash(v) => v.clone().into(),
-            Dialog::EnvironmentRemove(v) => v.clone().into(),
+            Dialog::Environment(v) => v.clone().into(),
+            Dialog::NewEnvironment(v) => v.clone().into(),
             Dialog::Held(v) => v.clone().into(),
-            Dialog::DockerGuard(v) => v.clone().into(),
             Dialog::HelperApproval(v) => v.clone().into(),
+            Dialog::Defaults(v) => v.clone().into(),
         }
     }
 
@@ -152,10 +166,11 @@ impl Dialog {
             Dialog::Delete(_) => "delete",
             Dialog::Helpers(_) => "helpers",
             Dialog::Crash(_) => "crash",
-            Dialog::EnvironmentRemove(_) => "environment-remove",
+            Dialog::Environment(_) => "environment-ask",
+            Dialog::NewEnvironment(_) => "environment-new",
             Dialog::Held(_) => "docker-held",
-            Dialog::DockerGuard(_) => "docker-guard",
             Dialog::HelperApproval(_) => "helper-approval",
+            Dialog::Defaults(_) => "defaults-ask",
         }
     }
 
@@ -172,7 +187,7 @@ impl Dialog {
     /// Whether the person may answer a helper's request first and come back to
     /// it. Not so a question with a time limit of its own.
     fn may_wait(&self) -> bool {
-        !matches!(self, Dialog::Held(_) | Dialog::DockerGuard(_) | Dialog::HelperApproval(_))
+        !matches!(self, Dialog::Held(_) | Dialog::HelperApproval(_))
     }
 }
 
@@ -188,13 +203,18 @@ pub struct DialogLayer {
     /// What had the keyboard before the dialog came up: a Delete let go of
     /// gives it back (a peek's frame, where Esc still closes the peek).
     before: Option<WeakFocusHandle>,
+    /// What of the dialog had the keyboard as last looked (`keep_keyboard`).
+    inside: Option<WeakFocusHandle>,
     deleting: Deleting,
     /// The dialog a helper's request was put over, up again after it.
     under: Option<(Dialog, Deleting)>,
+    /// New chat while the panel it led to is up; back as that goes.
+    parked: Option<Entity<NewChat>>,
     window: gpui::AnyWindowHandle,
     held: std::collections::VecDeque<held::Pending>,
     approvals: std::collections::VecDeque<approval::Pending>,
-    docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask, crate::host::Attachment)>,
+    /// When a chat's list of changes went from under the person's eyes.
+    list_gone: Option<std::time::Instant>,
 }
 
 /// The window's layer, for whoever opens a dialog from outside its views.
@@ -202,11 +222,41 @@ struct Layer(gpui::WeakEntity<DialogLayer>);
 
 impl gpui::Global for Layer {}
 
+/// No panel is up any more: New chat, where it led to the last, comes back.
+pub(crate) fn panel_gone(cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()).filter(|l| l.read(cx).parked.is_some()) else { return };
+    let window = layer.read(cx).window;
+    // After what took the panel down, which may bring up another.
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            if !crate::panels::any_up(cx) {
+                layer.update(cx, |l, cx| l.unpark(window, cx));
+            }
+        });
+    });
+}
+
 impl DialogLayer {
     /// Plugs the dialogs into the window's seams, and asks the host whether
     /// the run before crashed.
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> DialogLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
+        // A link that goes as it is clicked takes the keyboard with it, and
+        // Esc would no longer reach the dialog.
+        cx.on_focus_lost(window, |l, window, cx| {
+            if l.open.is_some() {
+                l.focus.focus(window, cx);
+            }
+        })
+        .detach();
+        // A key that comes before the next draw has looked (`render`).
+        let (this, own) = (cx.weak_entity(), window.window_handle());
+        cx.intercept_keystrokes(move |_, window, cx| {
+            if window.window_handle() == own && !this.update(cx, |l, cx| l.keep_keyboard(window, cx)).unwrap_or(true) {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         let layer = Layer(cx.weak_entity());
         cx.set_global(layer);
         Self::bind(&models, cx);
@@ -222,12 +272,14 @@ impl DialogLayer {
             open: None,
             focus: cx.focus_handle(),
             before: None,
+            inside: None,
             deleting: None,
             under: None,
+            parked: None,
             window: window.window_handle(),
             held: Default::default(),
             approvals: Default::default(),
-            docker_asks: Default::default(),
+            list_gone: None,
         }
     }
 
@@ -267,8 +319,42 @@ impl DialogLayer {
         self.models = models;
     }
 
+    /// The dialog's frame, for the keyboard, while one is up.
+    pub(crate) fn keyboard(&self) -> Option<FocusHandle> {
+        self.open.as_ref().map(|_| self.focus.clone())
+    }
+
     pub fn shown(&self) -> Option<&'static str> {
         self.open.as_ref().map(Dialog::name)
+    }
+
+    /// The one guard of the keyboard of what is up. A panel or the board can
+    /// take the focus late, as a reply comes or a timer ends: under a dialog it
+    /// gives it back at once, and has it when the dialog has gone. True: the
+    /// focus was in the dialog, as the window was last drawn, or none is up. The
+    /// menu of a dialog's text field is drawn over the window, not in the layer,
+    /// where the system has none of its own (Linux): it is the dialog's.
+    fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.open.is_none() {
+            self.inside = None;
+            return true;
+        }
+        let now = window.focused(cx);
+        if let Some(now) = now.as_ref().filter(|now| self.focus.contains(now, window)) {
+            self.inside = Some(now.downgrade());
+            return true;
+        }
+        if window.context_stack().iter().any(|context| context.contains("PopupMenu")) {
+            return true;
+        }
+        // The window's own frame, which a click on the title bar gives it to,
+        // asks for nothing.
+        if let Some(took) = now.filter(|now| *now != self.models.home) {
+            self.before = Some(took.downgrade());
+        }
+        let back = self.inside.take().and_then(|f| f.upgrade()).filter(|f| self.focus.contains(f, window));
+        back.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+        false
     }
 
     fn show(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,9 +374,17 @@ impl DialogLayer {
                     return;
                 }
             },
+            // It comes once the dialog has said how the save went.
+            Some(Dialog::Held(v)) if v.read(cx).saving() => {
+                self.under = Some((dialog, deleting));
+                return;
+            }
             Some(_) => {}
         }
         self.under = None;
+        if matches!(dialog, Dialog::NewChat(_)) {
+            self.parked = None;
+        }
         let gives_way = dialog.gives_way();
         self.put_up(dialog, deleting, window, cx);
         // One that waited behind the dialog before comes up over this one,
@@ -386,7 +480,7 @@ impl DialogLayer {
 
     /// The next question that waits for the person: those with the least time
     /// to answer first.
-    fn next_docker_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn next_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.as_ref().is_none_or(Dialog::gives_way) && self.raise_approval(window, cx) {
             return;
         }
@@ -395,24 +489,13 @@ impl DialogLayer {
             cx.notify();
             return;
         }
-        if self.next_held(window, cx) {
-            return;
-        }
-        while let Some((at, ask, scope)) = self.docker_asks.pop_front() {
-            if scope.ensure_current().is_ok() && at.elapsed() < std::time::Duration::from_secs(90) {
-                let Some(models) = crate::target_models(scope.target(), cx) else { continue };
-                let layer = cx.weak_entity();
-                let view = cx.new(|_| docker_guard::View::new(models, layer, ask, scope));
-                self.show(Dialog::DockerGuard(view), window, cx);
-                break;
-            }
-        }
+        self.next_held(window, cx);
     }
 
     /// Takes the dialog down, at once: what asks first has asked already. The
-    /// keyboard goes back to the terminal it belongs in; from a Delete whose
-    /// chat is still listed (Esc, Cancel), back where it was before, while
-    /// that is still there.
+    /// keyboard goes back to the panel under it, else to the terminal it
+    /// belongs in; from a Delete whose chat is still listed (Esc, Cancel),
+    /// back where it was before, while that is still there.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Held(v)) = &self.open {
             v.update(cx, |v, cx| v.answer(false, cx));
@@ -425,14 +508,18 @@ impl DialogLayer {
         }
         if let Some((dialog, deleting)) = self.under.take() {
             self.put_up(dialog, deleting, window, cx);
-            self.next_docker_ask(window, cx);
+            self.next_question(window, cx);
             return;
         }
         let before = self.before.take().and_then(|f| f.upgrade());
         // Read here, not from the dialog: its own Cancel and Delete close it
         // while it is being updated.
         let kept = self.deleting.take().is_some_and(|(workspace, id)| workspace.read(cx).state.find(&id).is_some());
-        match before.filter(|_| kept) {
+        let back = match &before {
+            Some(before) if kept => Some(before.clone()),
+            before => crate::panels::keyboard(before.as_ref(), window, cx),
+        };
+        match back {
             Some(before) => window.focus(&before, cx),
             None => {
                 window.focus(&self.models.home, cx);
@@ -443,7 +530,7 @@ impl DialogLayer {
             }
         }
         cx.notify();
-        self.next_docker_ask(window, cx);
+        self.next_question(window, cx);
     }
 
     /// Takes down the dialog `id`, which is done, and none that has come over
@@ -456,10 +543,31 @@ impl DialogLayer {
         }
     }
 
+    /// Takes New chat down for a panel it leads to, with what is picked in it.
+    fn park(&mut self, chat: Entity<NewChat>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_some_and(|open| open.is(chat.entity_id())) {
+            self.close(window, cx);
+            self.parked = Some(chat);
+        }
+    }
+
+    /// Puts the New chat that led to a panel up again.
+    fn unpark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.parked.take() else { return };
+        let dialog = Dialog::NewChat(chat);
+        if self.open.is_none() {
+            self.show(dialog, window, cx);
+        } else if self.under.is_none() {
+            // It comes up after what is asked now.
+            self.under = Some((dialog, None));
+        }
+    }
+
     /// Whether the dialog `id` is up, or comes up again after the request over
-    /// it.
+    /// it or the panel it led to.
     fn keeps(&self, id: gpui::EntityId) -> bool {
-        self.open.iter().chain(self.under.iter().map(|(d, _)| d)).any(|d| d.is(id))
+        self.parked.as_ref().is_some_and(|parked| parked.entity_id() == id)
+            || self.open.iter().chain(self.under.iter().map(|(d, _)| d)).any(|d| d.is(id))
     }
 
     /// Puts `next` where the dialog `id` is kept, if it still is.
@@ -468,25 +576,48 @@ impl DialogLayer {
             return;
         }
         let next = next(cx);
+        if let Some(parked) = self.parked.as_mut().filter(|parked| parked.entity_id() == id) {
+            if let Dialog::NewChat(next) = next {
+                *parked = next;
+            }
+            return;
+        }
         if let Some(kept) = self.open.iter_mut().chain(self.under.iter_mut().map(|(d, _)| d)).find(|d| d.is(id)) {
             *kept = next;
             cx.notify();
         }
     }
 
+    /// A yes is on its way, whose dialog has yet to say whether it worked.
+    fn settling(&self, cx: &App) -> bool {
+        match &self.open {
+            Some(Dialog::HelperApproval(v)) => v.read(cx).allowing(),
+            Some(Dialog::Held(v)) => v.read(cx).saving(),
+            _ => false,
+        }
+    }
+
+    /// The person's no to a request, or the end of one that failed.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settling(cx) {
+            self.close(window, cx);
+        }
+    }
+
     /// Esc: the dialog says whether it may go (a list open, a chat being made).
     fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let go = match &self.open {
-            Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+            Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(
                 Dialog::Delete(_)
                 | Dialog::Crash(_)
-                | Dialog::DockerGuard(_)
                 | Dialog::Held(_)
                 | Dialog::HelperApproval(_)
-                | Dialog::EnvironmentRemove(_),
-            ) => true,
+                | Dialog::Environment(_)
+                | Dialog::NewEnvironment(_)
+                | Dialog::Defaults(_),
+            ) => !self.settling(cx),
             None => false,
         };
         if go {
@@ -497,34 +628,16 @@ impl DialogLayer {
     /// Enter.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.open.clone() {
-            Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.confirm(window, cx)),
+            Some(Dialog::NewChat(v)) => {
+                let home = self.focus.clone();
+                v.update(cx, |v, cx| v.confirm(&home, window, cx));
+            }
             Some(Dialog::Delete(v)) if v.update(cx, |v, cx| v.confirm(cx)) => self.close(window, cx),
+            // For the button the keyboard is on.
+            Some(Dialog::HelperApproval(_) | Dialog::Held(_)) => cx.propagate(),
             _ => {}
         }
     }
-}
-
-pub(crate) fn valid_docker_ask(payload: &serde_json::Value) -> bool {
-    <docker_guard::Ask as serde::Deserialize>::deserialize(payload).is_ok_and(|ask| ask.valid_wire())
-}
-
-pub(crate) fn docker_ask(payload: serde_json::Value, scope: crate::host::Attachment, cx: &mut App) {
-    let Ok(ask) = serde_json::from_value::<docker_guard::Ask>(payload) else { return };
-    if !ask.bounded() {
-        return;
-    }
-    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
-    let handle = layer.read(cx).window;
-    let _ = handle.update(cx, |_, window, cx| {
-        layer.update(cx, |l, cx| {
-            l.docker_asks.retain(|(at, _, owner)| at.elapsed() < std::time::Duration::from_secs(90) && owner.ensure_current().is_ok());
-            let pending = l.docker_asks.iter().filter(|(_, _, owner)| owner.target() == scope.target()).count();
-            if pending < 32 && scope.ensure_current().is_ok() {
-                l.docker_asks.push_back((std::time::Instant::now(), ask, scope));
-                l.next_docker_ask(window, cx);
-            }
-        });
-    });
 }
 
 pub(crate) fn showing(cx: &App) -> bool {
@@ -615,6 +728,15 @@ pub fn openers_of(owner: &'static str, cx: &mut App) {
 }
 
 /// Whether an opener is noted as `name` at all, there or not, for the tests.
+/// What the question before the defaults says, while it is up.
+#[cfg(test)]
+pub(crate) fn defaults_say(cx: &App) -> Option<&'static [&'static str]> {
+    match &cx.try_global::<Layer>()?.0.upgrade()?.read(cx).open {
+        Some(Dialog::Defaults(v)) => Some(v.read(cx).says(cx)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn opener_noted(name: &str) -> bool {
     OPENERS.with(|o| o.borrow().contains_key(name))
@@ -676,15 +798,27 @@ fn new_chat_draft(models: Models, folder: Option<String>, window: &mut Window, c
 }
 
 impl Render for DialogLayer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderDialog);
         let Some(open) = &self.open else { return div().id("dialogs").into_any_element() };
+        // Each change of the focus draws the window, and only once drawn is it
+        // known where it is. One that has moved on since draws it again.
+        let drawn = window.focused(cx);
+        cx.defer_in(window, move |l, window, cx| {
+            if window.focused(cx) == drawn {
+                l.keep_keyboard(window, cx);
+            }
+        });
         let p = self.models.shell.read(cx).palette();
         let popover = matches!(open, Dialog::Helpers(_));
         let layer = div()
             .id("dialogs")
             .selector(|| "dialogs".into())
-            .key_context(CONTEXT)
+            .key_context(if matches!(open, Dialog::NewChat(_) | Dialog::HelperApproval(_) | Dialog::Held(_)) {
+                ROUND_KEYS
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Close, window, cx| this.ask_close(window, cx)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
@@ -697,10 +831,34 @@ impl Render for DialogLayer {
             .p(u(16.))
             // Nothing under it takes a click or a hover while a dialog is up.
             .occlude();
+        let layer = match open {
+            Dialog::NewChat(v) => {
+                let (keys, mouse, home) = (v.clone(), v.clone(), self.focus.clone());
+                layer
+                    .tab_group()
+                    .capture_key_down(move |e, window, cx| keys.update(cx, |v, cx| v.key_down(&home, e, window, cx)))
+                    .capture_any_mouse_down(move |_, _, cx| mouse.update(cx, |v, _| v.mouse_used()))
+            }
+            Dialog::HelperApproval(v) => {
+                let (view, this) = (v.clone(), cx.entity());
+                keys::under(layer, &v.read(cx).keys, move |stop, window, cx| match stop.gives() {
+                    true => view.update(cx, |v, cx| v.allow(window, cx)),
+                    false => this.update(cx, |l, cx| l.dismiss(window, cx)),
+                })
+            }
+            Dialog::Held(v) => {
+                let (view, this) = (v.clone(), cx.entity());
+                keys::under(layer, &v.read(cx).keys, move |stop, window, cx| match stop {
+                    keys::Stop::Remember => view.update(cx, |v, cx| v.remember(true, window, cx)),
+                    _ => this.update(cx, |l, cx| l.decide_held(stop.gives(), window, cx)),
+                })
+            }
+            _ => layer,
+        };
         // The popover hangs from what opened it (helpers.rs `place`) over a
         // scrim that hardly shows, in the bottom right corner where no such
         // control is known; a dialog is in the middle. Crash notices, held
-        // chats, and Docker guard questions appear right away.
+        // Docker requests and helpers' requests appear right away.
         let layer = if popover {
             layer.items_end().justify_end().bg(crate::kit::scrim(&p).opacity(0.2)).child(open.view())
         } else if let Some(banner) = self.waiting_banner(&p, open.may_wait(), cx) {
@@ -711,12 +869,20 @@ impl Render for DialogLayer {
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::DockerGuard(_) | Dialog::HelperApproval(_)) {
+        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::HelperApproval(_)) {
             layer.into_any_element()
         } else {
             crate::motion::fade_in(open.name(), layer)
         }
     }
+}
+
+/// A key pressed and let go of, each as the platform hands it over: a button
+/// here takes a press only as the key comes up (keys.rs).
+#[cfg(any(test, luna_test, feature = "shots"))]
+pub(crate) fn strike(key: gpui::Keystroke, window: &mut Window, cx: &mut App) {
+    window.dispatch_keystroke(key.clone(), cx);
+    window.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: key }), cx);
 }
 
 /// What is up, for the driver's `dialogs` line.
@@ -728,7 +894,7 @@ pub(crate) fn describe(cx: &App) -> String {
         Some(Dialog::NewChat(v)) => {
             let v = v.read(cx);
             format!(
-                "new-chat up, folder {:?}, account {:?}, worktree {}, tools {}, can create {}, creating {}, error {:?}, target {}",
+                "new-chat up, folder {:?}, account {:?}, worktree {}, tools {}, can create {}, creating {}, error {:?}, target {}, says {:?}",
                 v.folder,
                 v.account.as_ref().map(|a| &a.name),
                 v.worktree,
@@ -736,19 +902,19 @@ pub(crate) fn describe(cx: &App) -> String {
                 v.can_create(),
                 v.creating,
                 v.error,
-                v.target_description(cx)
+                v.target_description(cx),
+                v.said(cx).map(|(text, _)| text).unwrap_or_default()
             )
         }
-        Some(Dialog::DockerGuard(v)) if v.read(cx).settled() => "docker-guard up, answered".into(),
         Some(d) => format!("{} up", d.name()),
     }
 }
 
 /// The driver's lines for the dialogs (drive.rs, and the shots' scenes):
 /// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>|<chat>|all
-/// [<opener>]]|crash|none` (the nth chat of the list, as `row` counts; the
-/// popover hung from the control noted as `opener`), `newchat target <name>|folder <path>|account
-/// <n>|worktree|tools|trust|model <label>|effort <level>|menu account|menu model|create`,
+/// [<opener>]]|crash|defaults|none` (the nth chat of the list, as `row` counts; the
+/// popover hung from the control noted as `opener`), `newchat target <name>|start|folder <path>|account
+/// <n>|worktree|tools|trust|model <label>|effort <level>|menu <setting>|create`,
 /// `deletechat helpers|stop|yes`, `helpers tab
 /// working|idle`, `helpers watch|stop|delete|open|yes|task <id>`: each doing
 /// what its click does. True when the line was one of these.
@@ -796,33 +962,30 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         cx,
                     )
                 }),
+                "defaults" => defaults::ask(|_| {}, window, cx),
                 "docker-held" => layer.update(cx, |l, cx| {
                     l.held.push_back(held::example(crate::host::Attachment::capture(&l.models.host)));
-                    l.next_docker_ask(window, cx);
+                    l.next_question(window, cx);
                 }),
                 "docker-network-join" => layer.update(cx, |l, cx| {
                     l.held.push_back(held::network_example(crate::host::Attachment::capture(&l.models.host)));
-                    l.next_docker_ask(window, cx);
+                    l.next_question(window, cx);
                 }),
                 "helper-approval" => layer.update(cx, |l, cx| {
+                    l.list_gone = (arg == "settings-after").then(std::time::Instant::now);
                     l.approvals.push_back(approval::example(arg, crate::host::Attachment::capture(&l.models.host)));
-                    l.next_docker_ask(window, cx);
-                }),
-                "docker-guard" => layer.update(cx, |l, cx| {
-                    l.docker_asks.push_back((
-                        std::time::Instant::now(),
-                        docker_guard::sample(),
-                        crate::host::Attachment::capture(&l.models.host),
-                    ));
-                    l.next_docker_ask(window, cx);
+                    l.next_question(window, cx);
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),
             }
             true
         }
-        #[cfg(any(test, luna_test))]
-        ("guard-deny", Some(Dialog::DockerGuard(v))) => {
-            v.update(cx, |v, cx| v.deny_probe(rest, cx));
+        // As the driver's own `keys` (drive.rs), for a scene.
+        #[cfg(any(test, feature = "shots"))]
+        ("keys", Some(_)) => {
+            for key in rest.split_whitespace().filter_map(|k| gpui::Keystroke::parse_with_os(k, gpui::OperatingSystem::Linux).ok()) {
+                strike(key, window, cx);
+            }
             true
         }
         ("approval-show", Some(_)) => {
@@ -836,11 +999,15 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             }
             true
         }
-        ("held-answer", Some(Dialog::Held(_))) if matches!(rest, "yes" | "no") => {
+        ("held-answer", Some(Dialog::Held(v))) if matches!(rest, "yes" | "no") => {
+            // For a person who has read it.
+            if rest == "yes" {
+                v.update(cx, |v, _| v.arm());
+            }
             layer.update(cx, |l, cx| l.decide_held(rest == "yes", window, cx));
             true
         }
-        ("environment-confirm", Some(Dialog::EnvironmentRemove(v))) if rest == "yes" => {
+        ("environment-confirm", Some(Dialog::Environment(v))) if rest == "yes" => {
             v.update(cx, |v, cx| v.submit(window, cx));
             true
         }
@@ -853,6 +1020,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         v.choose_target(models, window, cx);
                     }
                 }
+                "start" => v.start_place(cx),
                 "folder" => v.picked(arg, cx),
                 "browse" => v.pick_folder(window, cx),
                 "new-folder" => {
@@ -891,7 +1059,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 "model" | "effort" | "perm" | "approval" | "reviewer" | "sandbox" => v.pick(what, (!arg.is_empty()).then_some(arg), cx),
                 "network" => v.pick_network(arg != "off", cx),
                 "menu" => {
-                    v.menu = ["account", "model"].into_iter().find(|m| *m == arg);
+                    v.menu = ["target", "model", "perm", "sandbox", "approval", "reviewer"].into_iter().find(|m| *m == arg);
+                    if let Some(menu) = v.menu {
+                        v.scroll_to_part(new_chat::spot_of(menu));
+                    }
                     cx.notify();
                 }
                 "create" => v.create(window, cx),

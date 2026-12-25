@@ -21,13 +21,57 @@ See [docs/development.md](docs/development.md).
 ```powershell
 git config core.hooksPath .githooks     # once per clone
 ./scripts/gate.ps1                      # script checks, Rust formatting, lints and Linux tests
-./scripts/gate.ps1 -Windows             # plus clippy over the Windows build
+./scripts/gate.ps1 -Windows             # plus CI's Windows lints and release check
 ./scripts/linux-check.ps1               # Unix code and its tests
 ./scripts/test-build.ps1 -Run -Background   # try it on the isolated test build
 ```
 
 Test only on the test build, and only on throwaway accounts under
 `test-build/accounts`.
+
+## Nothing private
+
+The repository and everything on its GitHub is public, and stays so: a commit
+that was pushed or a comment that was edited can still be read. So nothing real
+of a person goes into a file, a picture, a commit message, a branch name, an
+issue, a pull request, a comment or a release note:
+
+- names of accounts, projects, chats, environments, computers and people;
+- email addresses, and paths with a user's name in them;
+- transcripts, logs and screenshots of a Luna in use.
+
+Write examples, demo scenes, fixtures and mockups with invented names:
+`you@example.com`, `C:\Users\me`, `/home/agent`. Record a CLI on a throwaway
+account in a throwaway folder, or clean the recording before you commit it. A
+reviewer reads the diff for this and looks at every picture in it. Something
+already published goes to the maintainer at once, privately if it is sensitive
+([SECURITY.md](SECURITY.md)); editing it away hides it from the one who has to
+act on it. The maintainer's GitHub login, git's author field and the
+repository's address are public on purpose.
+
+`scripts/check-private.sh` looks for two things: general patterns (an email
+address outside example domains, a home folder of a user outside the invented
+names) and, where there is one, a list of real names. It runs:
+
+| Where | Over |
+| --- | --- |
+| the pre-commit and commit-msg hooks | the staged lines and new paths; the message |
+| the pre-push hook | the commits the remote does not have, the branch's or tag's name, a tag's message |
+| before an agent's `gh` command | the text and files it would send |
+| CI | the pushed commits; a pull request's title, body, branch name and commits; what the maintainer's account wrote in issues, comments, reviews, discussions and releases |
+| `gate.ps1 -Group scripts` | every tracked file |
+
+A line of a file that has to keep an address or a path the general patterns
+find says `private-check: allow` on that line. Nothing excuses a listed name.
+
+The list is never in the tree, and you need none: the hooks then say so and run
+the general patterns. To keep names of your own out, put them in
+`info/private-names` in the git folder (`git rev-parse --git-common-dir`), which
+all worktrees share: one extended regular expression (`grep -E`) a line, matched
+without regard to case, `#` for a comment. A refusal on your machine names the
+line of the file that matched; CI's log is public and names only the place. An
+expression that does not parse stops the check, and so does a list with none in
+it or one that is not UTF-8 text.
 
 ## Commits
 
@@ -92,7 +136,8 @@ Record notable changes in a [changelog fragment](changes/README.md). Product
 changes that need no release note still need a fragment with `### None` and
 a line explaining why.
 
-CI runs the PowerShell checks, the commit-message check, the Linux Rust gate,
+CI runs the PowerShell checks, the commit-message check, the check for
+[anything private](#nothing-private), the Linux Rust gate,
 the Windows build and the Windows unit tests. Before you open it, check:
 
 - `./scripts/gate.ps1` passes (`-Windows` for Windows-only code, and

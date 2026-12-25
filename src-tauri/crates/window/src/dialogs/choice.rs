@@ -22,8 +22,8 @@ pub type Values = &'static [(&'static str, &'static str)];
 
 /// Claude Code's `permissions.defaultMode`, which `--permission-mode` takes.
 pub const CLAUDE_MODES: Values = &[
-    ("default", "asks before edits and commands"),
-    ("acceptEdits", "edits files, asks before commands"),
+    ("default", "asks before edits and commands that do more than read"),
+    ("acceptEdits", "changes files, asks before commands that do more"),
     ("plan", "reads and plans, changes nothing"),
     ("auto", "Claude Code reviews risky actions itself"),
     ("dontAsk", "never asks: what is not allowed already is refused"),
@@ -68,6 +68,8 @@ pub struct ClaudeDefaults {
     pub permission_mode: Option<Setting>,
     /// By full id.
     pub effort_by_model: HashMap<String, Setting>,
+    /// A rule lets something go unasked. None from a core that does not say.
+    pub allow_rules: Option<bool>,
     /// A file Luna could not read, so what it sets is not here.
     pub unread: Option<String>,
 }
@@ -82,7 +84,24 @@ pub struct CodexDefaults {
     pub reviewer: Option<Setting>,
     pub sandbox: Option<Setting>,
     pub own_sandbox: crate::dto::CodexOwnSandbox,
+    /// None from a core that does not say.
+    pub workspace_write: Option<WorkspaceWrite>,
+    /// A command rule lets something go unasked and outside the sandbox. None
+    /// from a core that does not say.
+    pub allow_rules: Option<bool>,
+    /// Codex has yet to ask whether the folder is trusted.
+    pub trust_open: bool,
     pub unread: Option<String>,
+}
+
+/// What Codex's `[sandbox_workspace_write]` adds to the `workspace-write`
+/// sandbox.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceWrite {
+    /// More folders its commands write in.
+    pub folders: usize,
+    pub network: bool,
 }
 
 impl ClaudeDefaults {
@@ -131,7 +150,7 @@ pub struct ClaudeModel {
     /// Empty for a model that takes no effort.
     pub efforts: Vec<String>,
     pub effort_hints: HashMap<String, String>,
-    /// Listed under "More…" (`MORE`): not a family's main model.
+    /// Listed under "Older" (`MORE`): not a family's main model.
     pub more: bool,
 }
 
@@ -157,10 +176,12 @@ pub struct CodexModel {
     pub default_effort: Option<String>,
     pub efforts: Vec<String>,
     pub effort_hints: HashMap<String, String>,
+    /// Its successor, which Codex may ask to go to as a session starts.
+    pub upgrade: Option<String>,
 }
 
 /// The heading the older Claude models are listed under, after the main ones.
-pub const MORE: &str = "More…";
+pub const MORE: &str = "Older";
 /// What the line that passes no model reads as where no file names one: the
 /// CLI's own default, with its name once the CLI has said it.
 pub const DEFAULT: &str = "Default";
@@ -194,7 +215,7 @@ fn model_entries(said: Option<&Setting>, unset: &str, listed: Vec<ModelEntry>, p
 }
 
 /// The Claude models' drop-down: the main models, then the rest under
-/// "More…".
+/// "Older".
 pub fn claude_model_entries(list: &[ClaudeModel], picked: Option<&str>, said: Option<&Setting>, unset: &str) -> Vec<ModelEntry> {
     let entry =
         |m: &ClaudeModel| ModelEntry { value: Some(m.id().to_owned()), label: m.display_name.clone(), group: m.more.then_some(MORE) };
@@ -235,6 +256,66 @@ pub fn said_line(provider: Provider, s: &Setting, offered: bool) -> String {
         (None, true) => from,
         (None, false) => format!("{}, {from}", s.value),
     }
+}
+
+/// The CLI's own key for a setting the dialog has a control for.
+pub fn key_of(provider: Provider, field: &str) -> &'static str {
+    match (provider, field) {
+        (_, "model") => "model",
+        (Provider::Claude, "effort") => "effortLevel",
+        (Provider::Claude, _) => "permissions.defaultMode",
+        (Provider::Codex, "effort") => "model_reasoning_effort",
+        (Provider::Codex, "approval") => "approval_policy",
+        (Provider::Codex, "reviewer") => "approvals_reviewer",
+        (Provider::Codex, _) => "sandbox_mode",
+    }
+}
+
+/// `said_line` for the end of a control's row: the key and the file's own
+/// name. None for a level that is the model's own, which no file names.
+pub fn said_short(provider: Provider, field: &str, s: &Setting, offered: bool) -> Option<String> {
+    let file = match (provider, s.source.as_str()) {
+        (Provider::Claude, "account") => "settings.json",
+        (Provider::Claude, "project") => ".claude/settings.json",
+        (Provider::Claude, "project-local") => ".claude/settings.local.json",
+        (Provider::Claude, "managed") => "managed settings",
+        (Provider::Codex, "account") => "config.toml",
+        (Provider::Codex, "project") => ".codex/config.toml",
+        (Provider::Codex, "system") => "this machine's config.toml",
+        (Provider::Codex, "managed") => "managed config",
+        (Provider::Claude, "model") | (Provider::Codex, CODEX_ITSELF) => return None,
+        (_, other) => other,
+    };
+    let key = s.key.as_deref().unwrap_or_else(|| key_of(provider, field));
+    Some(if offered { format!("{key} in {file}") } else { format!("{key} = {} in {file}", s.value) })
+}
+
+/// The model of the list a full id names, with the long context or without
+/// (`[1m]`), and by either spelling: `claude-haiku-4-5` is the listed
+/// `claude-haiku-4-5-20251001`.
+pub fn listed_claude<'a>(model: &str, list: &'a [ClaudeModel]) -> Option<&'a ClaudeModel> {
+    let id = model.trim_end_matches("[1m]");
+    let dated = |m: &&ClaudeModel| undated(m.id()) == Some(id) || undated(id) == Some(m.id());
+    list.iter().find(|m| m.id() == id || m.id() == model).or_else(|| list.iter().find(dated))
+}
+
+/// A full id without the date of its snapshot, where it has one.
+fn undated(id: &str) -> Option<&str> {
+    id.rsplit_once('-').filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).map(|(name, _)| name)
+}
+
+/// Whether `model` is not among the models the CLI lists for the account, so
+/// that the CLI may put another in its place: a full id, since what an alias
+/// (`opus`) stands for the CLI says. False until the list has come, and for
+/// one with an alias in it that does not say its model: the core's stand-in
+/// for a list the CLI did not give is aliases alone (claude/models.rs).
+pub fn unlisted_claude(model: &str, list: &[ClaudeModel]) -> bool {
+    let whole = !list.is_empty() && list.iter().all(|m| m.id().contains('-'));
+    model.starts_with("claude-") && whole && listed_claude(model, list).is_none()
+}
+
+pub fn unlisted_codex(model: &str, list: &[CodexModel]) -> bool {
+    !list.is_empty() && !list.iter().any(|m| m.slug == model)
 }
 
 /// A chat's settings, the Claude Code way: what the person picked, in the
@@ -318,7 +399,7 @@ mod tests {
     }
 
     /// The first line passes nothing and reads as the files have it; the
-    /// others pass a full id, the older ones under "More…".
+    /// others pass a full id, the older ones under "Older".
     #[test]
     fn claude_models_are_passed_by_full_id_and_the_files_own_is_first() {
         let list = [
@@ -333,7 +414,7 @@ mod tests {
         // An alias a file names stays an alias.
         let said = set("opus", "account");
         assert_eq!(lines(&claude_model_entries(&list, None, Some(&said), DEFAULT))[0], (None, "opus · as set", None));
-        // One picked that the list does not know keeps a line, outside "More…".
+        // One picked that the list does not know keeps a line, outside "Older".
         let e = claude_model_entries(&list, Some("claude-opus-4-1"), Some(&said), DEFAULT);
         assert_eq!(lines(&e)[3..], [(Some("claude-opus-4-1"), "claude-opus-4-1", None), older]);
         // Before the list has come there is no model to name.
@@ -389,7 +470,42 @@ mod tests {
         assert_eq!(named.effort_on(Some("gpt-6"), &list), Some(set("high", "account")));
     }
 
-    /// A value the dialog has no radio for is shown as the file spells it,
+    /// A model the CLI does not list is told from one it does, and from a name
+    /// only the CLI can read.
+    #[test]
+    fn a_model_the_cli_does_not_list_is_known_as_one() {
+        let list = [model("claude-opus-5-6", "Opus 5.6", &[], false)];
+        assert!(unlisted_claude("claude-opus-4-1", &list) && unlisted_claude("claude-opus-4-1[1m]", &list));
+        for listed in ["claude-opus-5-6", "claude-opus-5-6[1m]", "opus", "opusplan", "us.anthropic.claude-opus-4-1"] {
+            assert!(!unlisted_claude(listed, &list), "{listed}");
+        }
+        let codex = [CodexModel { slug: "gpt-6".into(), ..CodexModel::default() }];
+        assert!(unlisted_codex("gpt-5.4", &codex) && !unlisted_codex("gpt-6", &codex));
+        assert!(!unlisted_claude("claude-opus-4-1", &[]) && !unlisted_codex("gpt-5.4", &[]), "no list, no word");
+        // Aliases alone are what the core has without the CLI's list.
+        let alias = |slug: &str| ClaudeModel { slug: slug.into(), display_name: slug.into(), ..ClaudeModel::default() };
+        assert!(!unlisted_claude("claude-opus-4-1", &[alias("opus"), alias("sonnet")]));
+        // The date of a snapshot is said by one side or the other, or by both.
+        let dated = [model("claude-haiku-4-5-20251001", "Haiku 4.5", &[], false)];
+        assert!(!unlisted_claude("claude-haiku-4-5", &dated) && !unlisted_claude("claude-haiku-4-5[1m]", &dated));
+        assert!(!unlisted_claude("claude-opus-5-6-20261201", &list));
+        assert!(unlisted_claude("claude-haiku-4-5-20250101", &dated), "another snapshot");
+    }
+
+    #[test]
+    fn a_row_names_the_key_and_the_file() {
+        let short = |p, field, s: &Setting, offered| said_short(p, field, s, offered);
+        let effort = short(Provider::Claude, "effort", &set("high", "account"), true);
+        assert_eq!(effort.as_deref(), Some("effortLevel in settings.json"));
+        assert_eq!(short(Provider::Claude, "effort", &set("high", "model"), true), None, "the model's own");
+        let granular = short(Provider::Codex, "approval", &set("granular", "project"), false);
+        assert_eq!(granular.as_deref(), Some("approval_policy = granular in .codex/config.toml"));
+        let profile = Setting { key: Some("default_permissions".into()), ..set("locked-down", "managed") };
+        let profile = short(Provider::Codex, "sandbox", &profile, false);
+        assert_eq!(profile.as_deref(), Some("default_permissions = locked-down in managed config"));
+    }
+
+    /// A value the dialog has no line for is shown as the file spells it,
     /// under its own key where that is another.
     #[test]
     fn a_setting_is_said_with_its_file_and_its_own_word() {
