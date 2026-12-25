@@ -447,8 +447,10 @@ foreground and background keep their colors.
 
 When Luna turns from light to dark or back, a running Claude Code chat in an
 environment, or on This PC under Linux or macOS, changes its own colors with
-it, if its theme (`/theme`) is set to auto. On Windows, a Claude Code chat on This PC cannot tell: auto is dark
-there. Codex takes its colors as it starts and keeps them.
+it, if its theme (`/theme`) is set to auto. On Windows, a Claude Code chat on
+This PC cannot see Luna's colors for itself, so with the theme at auto, or at
+**Luna**, Luna keeps a small theme file in the account for it ([what Luna writes](accounts.md#what-luna-passes-at-every-start)).
+Codex takes its colors as it starts and keeps them.
 
 - **Ctrl+Backspace** deletes the word before the cursor, on This PC and in a
   Docker environment alike.

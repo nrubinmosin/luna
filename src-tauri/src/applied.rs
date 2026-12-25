@@ -79,6 +79,8 @@ items! {
         "The Git worktree box: the CLI works in a checkout of its own.";
     Fullscreen = "claude.fullscreen", Runtime,
         "Claude Code draws on the alternate screen with its own scrollback, as Luna's terminal wants, whatever the account's settings say: asked for at every start, nothing written into the account.";
+    ClaudeTheme = "claude.theme", Runtime,
+        "On Windows the terminal cannot tell Claude Code whether Luna is light or dark, so with the account's theme at auto, or at Luna's own, Luna gives the chat a theme of its own that follows Luna's, kept in one small file in the account. Any other theme you pick with /theme goes before it.";
     TuiSettings = "codex.tui-settings", Runtime,
         "Codex's TUI is told, at every start and nothing written into the account, to raise no desktop notification (Luna says when a chat waits).";
     CopyOnSelect = "copy-on-select", UserAction,

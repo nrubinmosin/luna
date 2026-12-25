@@ -1611,8 +1611,8 @@ fn passes(cmd: &str, on: corecmd::Lane) -> Result<(), String> {
     }
 }
 
-/// Keystrokes and resizes: handed to the connection's writer in the order
-/// they come, and not waited on, written or answered. Sync, so the window's
+/// Keystrokes, resizes and the window's light or dark: handed to the
+/// connection's writer in the order they come, and not waited on, written or answered. Sync, so the window's
 /// sends keep their order; the write is the writer's (`Conn`).
 pub fn core_send(cmd: String, args: Value) -> Result<(), String> {
     passes(&cmd, corecmd::Lane::Send)?;

@@ -42,7 +42,7 @@ const CONFIG_MAX: u64 = 32 << 20;
 /// as a settings file is (`boundary::read_settings_file`): a plain file
 /// within `CONFIG_MAX`, so a FIFO there cannot hold a chat's start, and the
 /// locks with it.
-fn read_for_write(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+pub(super) fn read_for_write(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {

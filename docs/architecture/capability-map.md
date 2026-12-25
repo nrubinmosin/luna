@@ -63,6 +63,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `ensure_codex_session` | Starts a Codex chat or sign-in, or attaches to it | **New chat** and the other controls of `ensure_claude_session` | `luna_session_spawn` (starts helpers only: a chat is the person's, threat model §3) | both |
 | `write_session` | Sends input to a session's terminal | typing and pasting in a chat's **terminal** | `luna_session_send`, `luna_session_answer` | both |
 | `resize_session` | Resizes a session's terminal | none: automatic with the pane's size (window crate `term/`) | none: it sizes the window's own pane (window crate `term/`) | both |
+| `follow_theme` | Tells the core whether the window is light or dark, for Claude Code's theme file on Windows | none: automatic as a core comes up and as the theme changes (window crate `models.rs`) | none: it says what the window itself shows (window crate `models.rs`) | This PC |
 | `kill_session` | Stops a session's CLI and keeps the chat | closing the **Sign in** window (window crate `accounts/login.rs`); a chat has **Close chat**, which deletes it | `luna_session_stop` (a helper's turn only: threat model §3) | both |
 | `delete_session` | Stops a chat and removes it | **Close chat** (✕) or **Delete…** in a pane's or the sidebar's menu, then **Delete** | `luna_session_delete` (helpers only: threat model §3) | both |
 | `guest_attachment` | Copies pasted or dropped files into an environment chat | an environment chat's **terminal**: paste or drop a file on it | none: it carries the person's own paste or drop (window crate `term/attachment.rs`) | environments |
@@ -300,5 +301,6 @@ a start.
 | The Library's hooks | Codex | an entry in `config.toml` or `hooks.json`, whose script Luna keeps; its trust is passed at each start, by `trustCodexHooks` | Library → **Hooks**, a shared hook's page | none: no session sees or changes them (ADR-0049) |
 | Account settings | Claude Code | `settings.json` | Accounts → **Edit settings**, **Paste from...**, **Sync now** | gap |
 | Account settings | Codex | `config.toml` (login, trusted projects and hook trust stay each account's) | Accounts → **Edit settings**, **Paste from...**, **Sync now** | gap |
+| Theme | Claude Code, on Windows | `themes/luna.json`, written before a chat starts and as Luna's theme changes, where the account's theme is `auto` or `custom:luna` | the title bar's **Theme:** button; any other pick of `/theme` in a chat goes before it | gap |
 | Copy on select | Claude Code | `.claude.json`, written before a chat starts | Settings → New chats → **Copy text as you select it** | gap |
 | Copy on select | Codex | a `-c` override at each start, the file untouched | Settings → New chats → **Copy text as you select it** | gap |

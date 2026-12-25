@@ -158,7 +158,7 @@ pub(crate) fn read_settings(path: &Path) -> Option<Value> {
     read_settings_checked(path).ok().flatten()
 }
 
-fn read_settings_checked(path: &Path) -> Result<Option<Value>, ()> {
+pub(super) fn read_settings_checked(path: &Path) -> Result<Option<Value>, ()> {
     let Some(raw) = crate::boundary::read_settings_file(path, crate::boundary::SETTINGS_MAX).map_err(|_| ())? else {
         return absent(path);
     };

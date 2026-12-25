@@ -5,8 +5,9 @@
 //!
 //! Luna writes no setting into an account for its own sake: what a CLI needs
 //! inside Luna is passed at every launch (claude/launch.rs, codex/launch.rs).
-//! Claude Code's copy-on-select (claude/config.rs) is a separate choice that
-//! no launch can pass. The editor saves the person's settings as written.
+//! Two things no launch can pass are written: Claude Code's copy-on-select
+//! (claude/config.rs), and on Windows a theme file of Luna's own
+//! (claude/theme.rs). The editor saves the person's settings as written.
 //!
 //! This module holds the lock every change of those files goes under. The
 //! rest is split by what it does:

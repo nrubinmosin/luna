@@ -23,6 +23,7 @@
 //! - `close`: the window closes, as its close button would.
 //! - `quit`: the app is asked to quit, as the host's `Request::Quit` asks
 //!   (workspace.rs `quit`), without the tray's stop of the core.
+//! - `theme`: the title bar's theme button pressed.
 //! - `notices`: the notices above the board, each key with its text, into
 //!   Luna's log.
 //! - `notice save retry`: a notice's button pressed (`retry`, `ok`, or
@@ -283,6 +284,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     log::warn!("drive: {verb} {rest} present {found}");
                 }
             }
+            "theme" => view.read(cx).models().clone().cycle_theme(cx),
             "close" => window.remove_window(),
             "panels" => log::warn!("drive: {}", crate::panels::describe(cx)),
             "dialogs" => log::warn!("drive: {}", crate::dialogs::describe(cx)),

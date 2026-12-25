@@ -283,6 +283,29 @@ fn nothing_redraws_while_nothing_happens(cx: &mut TestAppContext) {
     assert_eq!(f.renders(), before);
 }
 
+/// The core hears what the window shows as it comes up, and at each change of
+/// light and dark, not of the choice alone; a core that is down hears it once
+/// it is up.
+#[gpui::test]
+fn the_core_is_told_light_or_dark(cx: &mut TestAppContext) {
+    let mut f = open(cx, ThemePref::System, state(LinkState::Up));
+    let told = |f: &Fixture| f.host.sends_of(cmd::FOLLOW_THEME).iter().map(|a| a["dark"].as_bool().unwrap()).collect::<Vec<_>>();
+    let cycle = |f: &mut Fixture| {
+        f.cx.update(|_, cx| f.models.cycle_theme(cx));
+        f.cx.run_until_parked();
+    };
+    assert_eq!(told(&f), [false]);
+    cycle(&mut f); // Light, as the system is.
+    assert_eq!(told(&f), [false]);
+    cycle(&mut f); // Dark.
+    assert_eq!(told(&f), [false, true]);
+    f.tell(state(LinkState::Down));
+    cycle(&mut f); // The system's light again.
+    assert_eq!(told(&f), [false, true]);
+    f.tell(state(LinkState::Up));
+    assert_eq!(told(&f), [false, true, false]);
+}
+
 #[gpui::test]
 fn the_theme_button_goes_round_and_the_host_keeps_each_choice(cx: &mut TestAppContext) {
     let mut f = open(cx, ThemePref::System, state(LinkState::Up));
@@ -492,7 +515,7 @@ fn the_host_contract_lists_what_the_window_names() {
     for c in [cmd::ENSURE_CLAUDE_SESSION, cmd::ENSURE_CODEX_SESSION, cmd::KILL_SESSION, cmd::SESSION_MODES] {
         assert!(cmd::ALL.contains(&c), "{c}");
     }
-    assert_eq!(cmd::SENT, [cmd::SET_WINDOW_THEME, cmd::WRITE_SESSION, cmd::RESIZE_SESSION, cmd::SAVE_WINDOW_STATE]);
+    assert_eq!(cmd::SENT, [cmd::SET_WINDOW_THEME, cmd::FOLLOW_THEME, cmd::WRITE_SESSION, cmd::RESIZE_SESSION, cmd::SAVE_WINDOW_STATE]);
     for c in [cmd::WINDOW_STATE, cmd::LIST_ACCOUNTS, cmd::SESSIONS_META, cmd::SAVED_TITLE] {
         assert!(cmd::ALL.contains(&c), "{c}");
     }

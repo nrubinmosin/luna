@@ -236,8 +236,8 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
         Box::pin(async move { Ok(FileRead { contents: answer.await?, modified: None }) })
     }
 
-    /// Keystrokes, resizes and the window's own settings: handed over on the
-    /// window's thread in the order they come, never answered. An error says
+    /// Keystrokes, resizes, the window's light or dark and its own settings:
+    /// handed over on the window's thread in the order they come, never answered. An error says
     /// the command could not be handed over at all.
     fn send(&self, cmd: &str, args: Value) -> Result<(), String>;
 
@@ -358,6 +358,11 @@ pub mod cmd {
     /// Keeps the theme the person chose for the next start: `{ theme }`.
     /// Sent, so the choices reach the host in the order they were made.
     pub const SET_WINDOW_THEME: &str = "set_window_theme";
+    /// Tells the core what the window shows: `{ dark }`, as a core comes up and at
+    /// each change of light and dark, for the CLIs that cannot see it for
+    /// themselves. Sent, so the last one said is the one that holds, and a chat
+    /// started after it is drawn by it.
+    pub const FOLLOW_THEME: &str = "follow_theme";
     /// Starts a chat's CLI, or reattaches to it if it runs: the page's
     /// arguments (src/ipc/sessions.ts), answered with `{ backlog, generation }`.
     pub const ENSURE_CLAUDE_SESSION: &str = "ensure_claude_session";
@@ -469,7 +474,7 @@ pub mod cmd {
         OPEN_PANE_FOLDER,
     ];
     /// Sent, each one the host must take (held so by the same test).
-    pub const SENT: &[&str] = &[SET_WINDOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];
+    pub const SENT: &[&str] = &[SET_WINDOW_THEME, FOLLOW_THEME, WRITE_SESSION, RESIZE_SESSION, SAVE_WINDOW_STATE];
 }
 
 /// The events the window listens to.

@@ -6,8 +6,8 @@
 - Read live usage limits for free (no tokens spent).
 - Keep Claude Code's OAuth token fresh the way the CLI does.
 - Write trust bits, Claude Code's copy-on-select and synced settings into
-  files the CLIs also rewrite, without racing them. Nothing else of Luna's goes
-  into an account's own files: what a CLI needs inside Luna is passed at every
+  files the CLIs also rewrite, without racing them, and on Windows one theme
+  file beside them. Nothing else of Luna's goes into an account's own files: what a CLI needs inside Luna is passed at every
   start.
 
 ## Key modules
@@ -21,6 +21,7 @@
 | `claude/oauth.rs` | access-token refresh |
 | `claude/trust.rs`, `codex/trust.rs` | trust before the spawn |
 | `claude/config.rs` | an account's `.claude.json`: read, and `edit`, the one way Luna writes it (trust bit, copy-on-select) |
+| `claude/theme.rs` | `themes/luna.json`, Luna's light or dark for Claude Code on Windows |
 | `account_settings/` | sync from a parent (`sync.rs`), the file found, checked and written (`files.rs`); `mod.rs` the lock every change goes under |
 | `account_use.rs` | which accounts have a CLI of Luna's on them until it exits, and the holds that keep new ones off |
 | `src-tauri/crates/window/src/accounts/` | Accounts panel, shared settings and sign-in terminal |
@@ -282,7 +283,8 @@ passes it, and `Item`s in `applied.rs` name it for the goldens (`golden.rs`
   `--system-prompt-snapshot off` (`FRESH_PROMPT`) so resumed chats use the
   launch's current instructions. Its copy-on-select is read
   from the global config (`.claude.json`) only, which no start can reach: written
-  there, as the person chose (below).
+  there, as the person chose (below). On Windows a chat is also given Luna's
+  theme, from a file Luna keeps in the account (below).
 - Codex chat: `-c check_for_update_on_startup=false`, `-c tui.notifications=false`
   (`codex/launch.rs` `NO_UPDATE_CHECK`, `TUI_NOTIFICATIONS`), and its
   copy-on-select as Settings has it: `-c tui.copy_on_select="never"` for off,
@@ -348,6 +350,48 @@ fails after it may leave the key changed:
   was done: written, as it was already, no file, or not written and why (a
   Codex chat's says its `-c`). The log (`claude-config`) has each write and
   each failure.
+
+### `themes/luna.json`, Luna's light or dark on Windows
+
+A ConPTY keeps Claude Code's question about the background to itself, so `auto`
+is dark on This PC under Windows. The CLI does follow a custom theme's file while it
+runs (`docs/cli-compatibility.md`), so `claude/theme.rs` keeps one:
+`{"name":"Luna","base":"light"|"dark","overrides":{}}`.
+
+- The window says what it shows (`follow_theme`, `{ dark }`, on the Send lane)
+  as a core comes up and at each change of light and dark. The files are written
+  on threads of their own, one an account, not on the keystrokes'. A window
+  hidden in the tray hears the system's change as an open one does.
+- `before_chat`, before the chat's settings file is written: where the
+  account's own `theme` is `auto` or exactly `custom:luna` (`settings.json`, else
+  `.claude.json`) and no project's or managed file says another, the file is
+  made right and `--settings` names `custom:luna`. Enter in the CLI's `/theme`
+  list, which opens on Luna's theme in a chat given it, writes that name into
+  the account (2.1.358). Any other theme: nothing written, nothing named. The same
+  holds off Windows, in an environment, for a sign-in and for a helper without a
+  terminal.
+- A change rewrites the files of the accounts whose chats were given the
+  theme, while one of their CLIs runs and the theme is still one of the two.
+  Whoever writes looks again at what the window shows afterwards, so a start and
+  a change at once end right.
+- A write Windows refuses (another program holds the file) is tried again after
+  50 ms, and is done where another writer has made the file right meanwhile. A
+  change still refused, or one that finds the account's settings unreadable,
+  is tried again after 0.25, 1, 3 and 10 s, then given up with a line in the
+  log.
+- Written through held folders (`held.rs`): `themes` and the file are opened as
+  themselves, a link or junction refused, and a temp file is renamed over
+  the old one. A file that is not one of Luna's two contents is the person's:
+  left alone, and nothing is named.
+- A failure holds nothing up: the chat starts without the theme, and its
+  `claude.theme` item and the log (`claude-theme`) say why. So it does where the
+  account's folder has not answered within 2 s, or a settings file it goes by
+  cannot be read. A core not yet told names the theme and writes the file once it
+  is told, which the CLI takes up.
+- The file is never removed, by a change of the account's theme or by the
+  uninstaller: a chat still running may be drawn by it, and it says nothing
+  to a chat that does not name it. An account left at `custom:luna` keeps the
+  light or dark the file last had.
 
 Luna 0.19 wrote such keys into accounts from its Recommendations window and
 noted trust writes in `<data>/applied-ledger.json`. 0.20 removes the ledger

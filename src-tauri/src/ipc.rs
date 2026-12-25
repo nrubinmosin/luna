@@ -26,8 +26,9 @@ pub const REQ: u8 = 1;
 pub const RES: u8 = 2;
 /// Core → window: what the core's `emit::to_ui` sends, passed on to the page.
 pub const EVENT: u8 = 3;
-/// Window → core, never answered: keystrokes and resizes, which must reach
-/// the session in the order they were made and are worth nothing late.
+/// Window → core, never answered: keystrokes, resizes and the window's
+/// light or dark, which must come in the order they were made and are worth
+/// nothing late.
 pub const SEND: u8 = 5;
 /// Acknowledgment only on the dedicated tray Quit connection, after
 /// the native core has frozen new work. Never an ordinary request.

@@ -30,7 +30,8 @@ pub(crate) const ATTACHMENT_NEEDS_GUEST_UI: &str = "Attachments require a guest 
 pub enum Lane {
     /// `request`: answered, and waited on.
     Call,
-    /// `core_send`: keystrokes and resizes, written in order, never answered.
+    /// `core_send`: keystrokes, resizes and the window's light or dark,
+    /// written in order, never answered.
     Send,
 }
 
@@ -47,6 +48,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("ensure_codex_session", Lane::Call),
     ("write_session", Lane::Send),
     ("resize_session", Lane::Send),
+    ("follow_theme", Lane::Send),
     ("kill_session", Lane::Call),
     ("delete_session", Lane::Call),
     (luna_window::guest_attachment::COMMAND, Lane::Call),
@@ -349,6 +351,7 @@ pub fn dispatch_as(
             call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
                 reattach: Option<[u64; 2]>)
         }
+        "follow_theme" => call!(ok args, crate::claude::theme::follow_theme, dark: bool),
         "kill_session" => call!(wait res args, pty::kill_session; guest_ui, id: String),
         "kill_orphan" => call!(wait res args, pty::kill_orphan, id: String, start: pty::Start),
         "orphan_live" => call!(ok args, pty::orphan_live, id: String, start: pty::Start),
@@ -703,7 +706,7 @@ fn limits<T: Serialize>(a: Value, fetch: fn(&str, bool) -> Result<T, String>) ->
 /// Calls answered on the connection's own thread, one after another, in the
 /// order they came: what the window asks them for depends on that order (a
 /// reattach reads the modes after the session it ensured), and each takes no
-/// time. Keystrokes and resizes, sent unanswered, run there too.
+/// time. Keystrokes, resizes and the theme, sent unanswered, run there too.
 pub fn in_order(cmd: &str) -> bool {
     matches!(cmd, "session_modes" | "chat_names" | "account_usage" | "power_state")
 }

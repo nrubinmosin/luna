@@ -158,8 +158,8 @@ host (`host.rs`):
 
 - `Host::call(cmd, args)`: a command answered off the window's thread; the
   window waits for the answer on a task.
-- `Host::send(cmd, args)`: keystrokes, resizes and the window's own settings,
-  handed over on the window's thread in order, never answered.
+- `Host::send(cmd, args)`: keystrokes, resizes, the window's light or dark and
+  its own settings, handed over on the window's thread in order, never answered.
 - The inbox (`mailbox()`): the host's `Mailbox` sends events, `(name,
   payload)`, and work to run on the window's thread; one task on that thread
   drains the `Inbox`.
@@ -1649,7 +1649,9 @@ already runs reattaches to it. The pane goes through
   `KEPT_MODES`); with an older core the backlog's own word on it counts, if
   it still holds one. With the mode off nothing is sent: it would be typed
   into whatever reads the keys, such as an editor the CLI has opened. A
-  change made then is not reported later. A new start, and output the pane
+  change made then is not reported later. Claude Code on This PC under Windows
+  gains nothing from a report, so the core is told light or dark as well
+  (`Models::tell_theme`, [accounts](accounts.md)). A new start, and output the pane
   had to drop (it may have turned the mode off), count as off until the
   program asks again, whatever is still queued from before (`ThemeMode`).
 - `Ended`: `pty://exit` with its own spawn's number (one heard before the

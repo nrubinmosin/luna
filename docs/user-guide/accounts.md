@@ -148,8 +148,9 @@ config would not do.
 Luna writes no setting into an account for its own sake. What a CLI needs to
 work well inside Luna goes with each start, on the command line and in the
 environment, so the account's files stay yours and nothing has to be put right
-afterwards. The one exception is a setting you choose in Luna that no start can
-pass: Claude Code's copy-on-select (below).
+afterwards. There are two exceptions, both Claude Code's, for what no start can
+pass: copy-on-select, which you choose in Luna, and on Windows a theme file that
+follows Luna's light and dark (both below).
 
 - **Claude Code chats:** `tui: fullscreen`, in the settings file Luna passes with
   `--settings`, and `CLAUDE_CODE_NO_FLICKER=1`. The renderer draws on the
@@ -178,6 +179,33 @@ pass: Claude Code's copy-on-select (below).
   that is a link when Luna looks, just before the write, is not written
   through. Sign-ins and helpers
   are left alone.
+- **Light and dark**, Claude Code chats on This PC under Windows only. There,
+  Claude Code cannot ask the terminal for its colors, and `auto` alone is always
+  dark. So where the account's theme is `auto`, or Luna's own (`custom:luna`),
+  Luna keeps one file of its own in the account's folder, `themes/luna.json`, which says only "light" or "dark",
+  and starts the chat with that theme (`custom:luna` in `--settings`). It is
+  written before a chat starts and when Luna changes between light and dark, and
+  running chats change with it.
+  - Claude Code's `/theme` list shows Luna's theme as **Luna**, and opens on it
+    in such a chat. Enter on it keeps the account following Luna: Claude Code
+    then writes `custom:luna` as the account's theme.
+  - Any other theme you pick with `/theme` wins, in that chat at once and in the
+    account's later chats: Luna gives them no theme and stops updating the file.
+    To follow Luna again, pick **Luna** or the auto one and start the chats
+    again.
+  - Luna never deletes the file, not when you pick another theme (a running chat
+    may still be drawn by it) and not when Luna is uninstalled. With another
+    theme, or with `auto`, nothing uses it then, and you can delete it; while
+    the account follows Luna, the next chat makes it again. If you picked
+    **Luna**, the account still names the file after an uninstall: Claude Code
+    keeps the light or dark it last had, until you pick another theme.
+  - If the file cannot be written as Luna changes, or the account's settings
+    cannot be read just then, Luna tries again for about 15 seconds.
+  - A `themes/luna.json` you made or changed yourself is left alone, and
+    nothing is written through a link. The chat then starts without Luna's theme,
+    as it does when the file cannot be written, the account's settings cannot be
+    read, or its folder does not answer within 2 seconds. Luna's log says why.
+  - Sign-ins and helpers without a terminal are left alone.
 - **Codex chats:** `-c check_for_update_on_startup=false` (Luna updates the CLI
   itself) and `-c tui.notifications=false` (Luna says when a chat is waiting),
   plus `--no-daemon` to run the chat in its own process and

@@ -210,7 +210,7 @@ pub(super) fn build_command(
             if own.is_some() {
                 (skills.memory_off, skills.memory_kept) = crate::pty::claude_memory_off(&luna_dirs, &s.account_path, &dir, own.as_deref());
             }
-            let (settings, holds, _) = crate::pty::claude_settings_file(id, false, &skills, Some(helper), None)?;
+            let (settings, holds, _) = crate::pty::claude_settings_file(id, false, &skills, Some(helper), None, false)?;
             // The folders' skills as a plugin of this helper's own, made afresh
             // every turn (library/session_plugin.rs) once nothing that can
             // refuse the turn is left; a turn whose plugin will not write runs
@@ -576,7 +576,7 @@ mod tests {
         assert!(command_for(&entry(Provider::Claude), bad).is_err(), "no deny written, no Claude turn");
         // The helper itself refuses the same way.
         let none = crate::library::SessionSkills::default();
-        assert!(crate::pty::claude_settings_file(bad, true, &none, None, None).is_err(), "and a pane start would too");
+        assert!(crate::pty::claude_settings_file(bad, true, &none, None, None, false).is_err(), "and a pane start would too");
         // Codex carries the deny in its sandbox profile, not a settings file,
         // so the same id does not stop it.
         assert!(command_for(&entry(Provider::Codex), bad).is_ok(), "Codex writes no settings file");
@@ -1543,6 +1543,24 @@ mod tests {
         let r = Redact::for_chat(ID).with(e.spec.account_path.clone(), "<acc>");
         let t = turn(&e, ID, &r);
         assert!(t.open.unwrap()["params"]["config"]["windows.sandbox"].is_null());
+        let _ = std::fs::remove_dir_all(&account);
+    }
+
+    /// A helper has no terminal to draw in: on an account whose chats follow
+    /// Luna's light or dark it is given no theme, and no file is made.
+    #[test]
+    fn a_claude_turn_gets_no_theme_of_lunas() {
+        const ID: &str = "golden-bg-claude-theme";
+        let account = std::env::temp_dir().join(format!("luna-bg-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(account.join("settings.json"), r#"{"theme":"auto"}"#).unwrap();
+        let mut e = entry(Provider::Claude);
+        e.spec.account_path = account.to_string_lossy().into_owned();
+        let r = Redact::for_chat(ID).with(e.spec.account_path.clone(), "<acc>");
+        let t = turn(&e, ID, &r);
+        assert_eq!(t.settings.as_ref().unwrap().get("theme"), None);
+        assert_eq!(t.value("claude.theme"), None);
+        assert!(!account.join("themes").exists());
         let _ = std::fs::remove_dir_all(&account);
     }
 

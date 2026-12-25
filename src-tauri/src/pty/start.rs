@@ -29,7 +29,8 @@ use std::time::{Instant, SystemTime};
 /// source beat whatever the account's or the project's say, and the
 /// account's instructions and the other memory in `claudeMdExcludes`.
 /// `notes`: a chat's notes folder, readable without a prompt (claude/launch.rs
-/// `notes_allow`). Always: Luna's `core/` denied to its file tools (`claude_read_deny`), so
+/// `notes_allow`). `follows_theme`: Luna's own theme named, which the account
+/// has a file for (claude/theme.rs). Always: Luna's `core/` denied to its file tools (`claude_read_deny`), so
 /// there is always a file to write. Written to a file under the data dir
 /// (`hooks/`, named for what it first held, the chat's id spelled as a file
 /// name by `paths::id_file_name`) rather than passed inline, so the command
@@ -44,11 +45,15 @@ pub(crate) fn claude_settings_file(
     library: &crate::library::SessionSkills,
     helper: Option<HelperSettings>,
     notes: Option<&std::path::Path>,
+    follows_theme: bool,
 ) -> Result<(std::path::PathBuf, Vec<crate::applied::Applied>, Option<String>), String> {
     let core = crate::ipc::core_dir().to_string_lossy().into_owned();
     let hook = hooks.then(|| crate::hub::hook_url(chat_id).zip(codex_hook_curl())).flatten();
     let notes = notes.map(|n| n.to_string_lossy().into_owned());
     let mut settings = claude_settings(hook.as_ref().map(|(_, curl)| curl.as_str()), library, &core, helper);
+    if follows_theme {
+        settings.insert("theme".into(), crate::claude::theme::THEME.into());
+    }
     if let Some(notes) = &notes {
         claude_launch::notes_allow(&mut settings, notes);
     }
@@ -794,11 +799,17 @@ pub async fn ensure_claude_session(
         // Mandatory: it carries the core-folder deny (threat model F3). If it
         // cannot be written, the session does not start rather than run
         // without it. A login session's goes inline (`claude_login_settings`).
+        // Its theme file comes first: the settings name it only where it is
+        // there to read. A sign-in follows nothing, as with copy-on-select.
+        let (follows_theme, theme) = match login {
+            true => (false, None),
+            false => crate::claude::theme::before_chat(&account_path, &folder),
+        };
         let (settings_given, settings_applied, hook_url) = if login {
             let (json, applied) = claude_login_settings();
             (json, applied, None)
         } else {
-            let (file, applied, hook_url) = claude_settings_file(&id, true, &skills, None, notes.as_deref())?;
+            let (file, applied, hook_url) = claude_settings_file(&id, true, &skills, None, notes.as_deref(), follows_theme)?;
             (file.to_string_lossy().into_owned(), applied, hook_url)
         };
         let read_only = read_only.unwrap_or(false);
@@ -885,6 +896,7 @@ pub async fn ensure_claude_session(
         if let Some(why) = skills_off {
             applied.push(crate::applied::Item::LibrarySkillsOff.with(why));
         }
+        applied.extend(theme);
         applied.extend(copy_on_select);
         if !login {
             give_editor(&mut envs, &mut applied, editor.as_deref(), Provider::Claude, &account_path, &folder);
@@ -2052,6 +2064,8 @@ mod tests {
         const ID: &str = "login:claude:golden";
         let account = std::env::temp_dir().join(format!("luna-golden-login-{}", std::process::id()));
         std::fs::create_dir_all(&account).unwrap();
+        // An account whose chats follow Luna's light or dark: a sign-in does not.
+        std::fs::write(account.join("settings.json"), r#"{"theme":"auto"}"#).unwrap();
         let acc = account.to_string_lossy().into_owned();
         let data = crate::paths::data_dir();
         let names = |sub: &str| -> Vec<String> {
@@ -2062,6 +2076,9 @@ mod tests {
         let s = ClaudeAsk { folder: acc.clone(), account: acc, tools: Some(true), ..ClaudeAsk::chat() }.start(ID, &r);
         assert_eq!(s.cwd, "<acc>");
         assert!(s.args.iter().all(|a| !a.contains("login")), "{:?}", s.args);
+        assert!(s.args.iter().all(|a| !a.contains(crate::claude::theme::THEME)), "{:?}", s.args);
+        assert_eq!(s.value("claude.theme"), None);
+        assert!(!account.join("themes").exists());
         for sub in ["hooks", "mcp", "media"] {
             let named: Vec<String> = names(sub).into_iter().filter(|n| n.contains(':') || n.starts_with("login")).collect();
             assert!(named.is_empty(), "{sub}/ holds {named:?}");
@@ -2095,6 +2112,31 @@ mod tests {
         let cfg = crate::claude::config::read_config(&file);
         assert_eq!((cfg["copyOnSelect"].as_bool(), cfg["numStartups"].as_u64()), (Some(false), Some(2)));
         crate::claude::config::setting_for_test(&acc, None);
+        let _ = std::fs::remove_dir_all(&account);
+    }
+
+    /// With the account's theme at `auto` a chat on Windows is given Luna's
+    /// own, and says so; a file of that name that is not Luna's leaves the
+    /// chat without, started all the same; nothing anywhere else.
+    #[test]
+    fn a_claude_chat_start_names_lunas_theme_on_windows_alone() {
+        let account = std::env::temp_dir().join(format!("luna-golden-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&account);
+        std::fs::create_dir_all(account.join("themes")).unwrap();
+        std::fs::write(account.join("settings.json"), r#"{"theme":"auto"}"#).unwrap();
+        let acc = account.to_string_lossy().into_owned();
+        let start = |id: &str| {
+            let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
+            let s = ClaudeAsk { account: acc.clone(), ..ClaudeAsk::chat() }.start(id, &r);
+            (s.settings.as_ref().unwrap().get("theme").cloned(), s.value("claude.theme").map(str::to_owned))
+        };
+        let (named, said) = start("golden-claude-theme");
+        assert_eq!(named, cfg!(windows).then(|| crate::claude::theme::THEME.into()));
+        assert_eq!(said.as_deref(), cfg!(windows).then_some("theme: custom:luna in --settings, kept in themes/luna.json of the account"));
+        std::fs::write(account.join("themes").join("luna.json"), "{}").unwrap();
+        let (named, said) = start("golden-claude-theme-foreign");
+        assert_eq!(named, None);
+        assert_eq!(said.as_deref(), cfg!(windows).then_some("not given: themes/luna.json is not Luna's: left alone"));
         let _ = std::fs::remove_dir_all(&account);
     }
 

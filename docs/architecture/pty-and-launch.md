@@ -111,7 +111,9 @@ replays the recorded system prompt to keep the prompt cache warm and reduce
 uncached input tokens.
 
 The settings file asks for the fullscreen renderer with `tui: "fullscreen"`.
-Fullscreen auto-scroll follows Claude Code's settings.
+Fullscreen auto-scroll follows Claude Code's settings. On Windows, with the
+account's theme at `auto` or `custom:luna`, it names Luna's own theme too
+([accounts](accounts.md#themeslunajson-lunas-light-or-dark-on-windows)).
 
 `cwd` is the chat's folder; `CLAUDE_CONFIG_DIR` is the account folder;
 `DISABLE_AUTOUPDATER=1`; `CLAUDE_CODE_NO_FLICKER=1`, which asks for the

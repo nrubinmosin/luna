@@ -279,6 +279,20 @@ impl Models {
         if models.host.offers_environments() && !models.host.session_paths().is_guest() {
             crate::environments::watch_environment_work(&models, cx);
         }
+        // An environment's CLIs hear light or dark from the terminal itself.
+        // A chat that starts before its core is told is put right once it is.
+        if !models.host.session_paths().is_guest() {
+            let tells = models.clone();
+            cx.subscribe(&models.core, move |_, _: &NewEpoch, cx| tells.tell_theme(cx)).detach();
+            let (tells, mut dark) = (models.clone(), models.shell.read(cx).dark());
+            cx.observe(&models.shell, move |shell, cx| {
+                let now = shell.read(cx).dark();
+                if std::mem::replace(&mut dark, now) != now {
+                    tells.tell_theme(cx);
+                }
+            })
+            .detach();
+        }
         // An environment's core does not come up without its settings.
         if !models.host.session_paths().is_guest() {
             let asks = models.clone();
@@ -339,6 +353,17 @@ impl Models {
         let pref = self.shell.update(cx, |s, cx| s.cycle(cx));
         if let Err(e) = self.host.send(cmd::SET_WINDOW_THEME, json!({ "theme": pref.name() })) {
             log::warn!("set_window_theme: {e}");
+        }
+    }
+
+    /// Tells the core whether the window is dark (`cmd::FOLLOW_THEME`). One
+    /// that is not up is told as it comes up.
+    fn tell_theme(&self, cx: &App) {
+        if self.core.read(cx).link().state != LinkState::Up {
+            return;
+        }
+        if let Err(e) = self.host.send(cmd::FOLLOW_THEME, json!({ "dark": self.shell.read(cx).dark() })) {
+            log::warn!("follow_theme: {e}");
         }
     }
 
