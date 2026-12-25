@@ -3226,24 +3226,27 @@ mod clicks {
             let g = w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_in(pane, cx).unwrap().read(cx).geom());
             point(g.origin.x + g.cell_w * col, g.origin.y + g.line_h * 1.5)
         };
+        // Parsed on a thread of its own: a drag goes by the modes only then.
+        let output = |w: &mut W<'_>, bytes: &[u8]| {
+            assert!(w.host.output("c-parser", bytes));
+            w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_in(0, cx).unwrap().read(cx).parser().settle());
+            w.cx.run_until_parked();
+        };
         // Whether Ctrl+C is granted a copy after `between`.
         let granted = |w: &mut W<'_>, what: &str, between: &dyn Fn(&mut W<'_>)| {
             let before = w.host.desktop.written.lock().unwrap().len();
-            assert!(w.host.output("c-parser", b"\x1b[?1003h\x1b[?1006h"));
-            w.cx.run_until_parked();
+            output(w, b"\x1b[?1003h\x1b[?1006h");
             let (from, to) = (cell(w, 0, 0.5), cell(w, 0, 4.5));
             drag(w, Some(from), &[to]);
             let_go(w, to);
             // The release's own grant, used up.
-            assert!(w.host.output("c-parser", b"\x1b]52;c;?\x07"));
-            w.cx.run_until_parked();
+            output(w, b"\x1b]52;c;?\x07");
             between(w);
             let back = cell(w, 0, 6.5);
             w.cx.simulate_mouse_move(back, None, none);
             assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"), "{what}: the pane keeps the keyboard");
             w.keys("ctrl-c");
-            assert!(w.host.output("c-parser", b"\x1b]52;c;c2VsZWN0aW9u\x07"));
-            w.cx.run_until_parked();
+            output(w, b"\x1b]52;c;c2VsZWN0aW9u\x07");
             w.host.desktop.written.lock().unwrap().len() - before
         };
         let divider = |w: &mut W<'_>| w.cx.debug_bounds("split-col").expect("a divider between two panes").center();
