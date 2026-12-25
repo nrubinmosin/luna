@@ -350,17 +350,27 @@ pub fn session_args(provider: Provider, account_path: &str, folder: &str, role: 
     if let Some((dirs, lib, a)) = held(provider, account_path) {
         return folder_args(&dirs, &lib, &a, folder, role);
     }
-    let lib = crate::settings::get().library;
+    let nothing = || SessionSkills { role_text: role_text_name(role), ..Default::default() };
+    // Settings that never read say of no skill whom it is for: the defaults
+    // give none to anybody, and would have every copy hidden.
+    let Ok((settings, _)) = crate::settings::get_to_show() else { return nothing() };
+    let lib = settings.library;
     let dirs = Dirs::for_source(lib.source.as_deref());
     let plain = lib.folders.is_empty() && lib.audience.is_empty() && lib.runs_on.is_empty();
     let account = crate::accounts::list_accounts()
         .unwrap_or_default()
         .into_iter()
         .find(|a| a.provider == provider && crate::pty::same_dir(&a.path, account_path));
-    // With no rule at all, only a copy left of a skill gone is to be hidden.
-    match account.filter(|a| !plain || !left_behind(&dirs, &lib, a).is_empty()) {
+    // With no rule at all, only a copy left in the account is to be hidden:
+    // of a skill gone, or of one the account is to have no more.
+    let leftovers = |a: &AccountInfo| {
+        let laid = laid_here(&dirs, a);
+        laid.iter().flat_map(BTreeMap::values).any(|name| !account_copy_for(&lib, name, a))
+            || !left_behind(&dirs, &lib, a, laid.as_ref()).is_empty()
+    };
+    match account.filter(|a| !plain || leftovers(a)) {
         Some(a) => folder_args(&dirs, &lib, &a, folder, role),
-        None => SessionSkills { role_text: role_text_name(role), ..Default::default() },
+        None => nothing(),
     }
 }
 
@@ -382,21 +392,21 @@ fn folder_args_for_projects(
     let saved = lib;
     let lib = &saved.at(here());
     let scopes = folder_scope::ScopeIndex::new(&lib.folders, Some(folder), projects);
-    let listed = folder_slugs(&lib.folders);
-    let lies_in: Vec<_> = listed
-        .iter()
-        .filter(|(f, _)| scopes.get(f).zip(scopes.work.as_ref()).is_some_and(|(scope, work)| scope.contains(work)))
-        .cloned()
-        .collect();
+    let lies_in = lying_in(&scopes, lib);
     let content = confirmed_source(dirs).and_then(|(root, id)| {
         let out = folder_content(dirs, &root, lib, a, &scopes, &lies_in, role);
         check_source_identity(dirs, &id).ok()?;
         Some(out)
     });
-    let (hidden, by_audience, mut receipt) = hidden_here(lib, a, &scopes, &lies_in, role, content.is_some());
-    let mut hidden: BTreeSet<_> = hidden.into_iter().collect();
-    for (name, why) in left_behind(dirs, saved, a) {
-        hidden.insert(match a.provider {
+    let mut laid = laid_here(dirs, a);
+    let gone = left_behind(dirs, saved, a, laid.as_ref());
+    if let Some(laid) = &mut laid {
+        gone.iter().for_each(|(name, _)| drop(laid.remove(&ident(Path::new(name)))));
+    }
+    let Hidden { mut kept, mut left, by_audience, mut receipt } =
+        hidden_here(lib, a, &scopes, &lies_in, role, content.is_some(), laid.as_ref());
+    for (name, why) in gone {
+        left.insert(match a.provider {
             Provider::Claude => name.clone(),
             Provider::Codex => skill_path(&Path::new(&a.path).join("skills"), &name),
         });
@@ -439,7 +449,8 @@ fn folder_args_for_projects(
                         }
                     }
                 }
-                let fits = excluded.is_empty() || codex_hiding_fits(hidden.union(&excluded));
+                let all: BTreeSet<&String> = kept.iter().chain(&left).chain(&excluded).collect();
+                let fits = excluded.is_empty() || codex_hiding_fits(all.into_iter());
                 let enabled = !allowed.is_empty() && fits;
                 if enabled {
                     received.extend(allowed);
@@ -448,13 +459,17 @@ fn folder_args_for_projects(
                 // when its excluded copies cannot all be hidden at startup.
                 content.args.extend(["-c".into(), format!("plugins.{slug}@{CODEX_MARKET}.enabled={enabled}")]);
                 if fits {
-                    hidden.extend(excluded);
+                    kept.extend(excluded);
                 }
             }
         }
         receipt.extend(received.into_iter().map(|name| super::receipt(Skill, name, None)));
     }
-    let mut out = apply_hiding(a.provider, role, content, hidden.into_iter().collect(), by_audience);
+    // What a rule keeps out comes first: a copy that only waits to be taken
+    // out is not to push it off the end of Codex's list.
+    let left: Vec<String> = left.difference(&kept).cloned().collect();
+    let hidden = kept.into_iter().chain(left).collect();
+    let mut out = apply_hiding(a.provider, role, content, hidden, by_audience);
     if a.provider == Provider::Codex {
         receipt.retain(|entry| {
             entry.kind != HiddenSkill
@@ -466,6 +481,12 @@ fn folder_args_for_projects(
     out.role_text = role_text_name(role);
     out.receipt = receipt;
     out
+}
+
+/// The listed folders a session's work lies in, each with its slug.
+fn lying_in<'a>(scopes: &folder_scope::ScopeIndex, lib: &'a LibrarySettings) -> Vec<(&'a LibraryFolder, String)> {
+    let holds = |f: &LibraryFolder| scopes.get(f).zip(scopes.work.as_ref()).is_some_and(|(scope, work)| scope.contains(work));
+    folder_slugs(&lib.folders).into_iter().filter(|(f, _)| holds(f)).collect()
 }
 
 fn folder_content(
@@ -526,6 +547,78 @@ fn codex_hiding_fits<'a>(paths: impl Iterator<Item = &'a String>) -> bool {
     true
 }
 
+fn codex_hide_value(entries: &[String]) -> String {
+    format!("skills.config=[{}]", entries.join(","))
+}
+
+/// As many of the paths as Codex's list has room for, in their order, as its
+/// entries; and those that find none.
+fn codex_hide_list(hidden: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut entries, mut trimmed) = (Vec::new(), Vec::new());
+    for path in hidden {
+        entries.push(codex_hide(path));
+        if command_line_units(&codex_hide_value(&entries)) > CODEX_HIDE_MAX {
+            entries.pop();
+            trimmed.push(path.clone());
+        }
+    }
+    (entries, trimmed)
+}
+
+/// A Codex account some of whose sessions have no room on their list for all
+/// that would be kept from them.
+pub(crate) struct NoRoom {
+    pub account: String,
+    pub fits: usize,
+    pub hidden: usize,
+}
+
+/// Whether `after` in place of `before` leaves some Codex session seeing a
+/// skill that a rule keeps from it and that found room on its list before, or
+/// was not on it. Asked for a chat's change; the window's goes on, and a chat
+/// says how many stay visible to it.
+pub(crate) fn no_room_to_hide(before: &LibrarySettings, after: &LibrarySettings) -> Result<Option<NoRoom>, String> {
+    let dirs = Dirs::for_source(after.source.as_deref());
+    let accounts = crate::accounts::list_accounts()?;
+    Ok(accounts.iter().filter(|a| a.provider == Provider::Codex).find_map(|a| no_room(&dirs, before, after, a)))
+}
+
+fn no_room(dirs: &Dirs, before: &LibrarySettings, after: &LibrarySettings, a: &AccountInfo) -> Option<NoRoom> {
+    let (before, after) = (before.at(here()), after.at(here()));
+    let laid = laid_here(dirs, a);
+    let own = Path::new(&a.path).join("skills");
+    let names: BTreeSet<&String> =
+        after.skills.keys().chain(after.audience.skills.keys()).chain(laid.iter().flat_map(BTreeMap::values)).collect();
+    let mut most: BTreeSet<String> = names.into_iter().map(|name| skill_path(&own, name)).collect();
+    for (f, slug) in folder_slugs(&after.folders) {
+        let plugin = codex_plugin_dir(a, &slug).join("skills");
+        most.extend(f.skills.keys().flat_map(|name| [skill_path(&own, name), skill_path(&plugin, name)]));
+    }
+    // With all of them hidden there is room still: no folder is looked at.
+    if codex_hiding_fits(most.iter()) {
+        return None;
+    }
+    let projects = crate::core_volume::root().map(|p| p.join("projects"));
+    // A session in none of the listed folders, and one in each.
+    std::iter::once(&a.path).chain(after.folders.iter().map(|f| &f.path)).find_map(|place| {
+        let scopes = folder_scope::ScopeIndex::new(&after.folders, Some(place), projects.clone());
+        Role::ALL.into_iter().find_map(|role| {
+            let kept = |lib: &LibrarySettings| -> Vec<String> {
+                hidden_here(lib, a, &scopes, &lying_in(&scopes, lib), role, true, laid.as_ref()).kept.into_iter().collect()
+            };
+            let hidden = kept(&after);
+            let (entries, trimmed) = codex_hide_list(&hidden);
+            if trimmed.is_empty() {
+                return None;
+            }
+            let seen = codex_hide_list(&kept(&before)).1;
+            let more = trimmed.iter().any(|path| !seen.contains(path));
+            more.then(|| NoRoom { account: format!("codex/{}", a.name), fits: entries.len(), hidden: hidden.len() })
+        })
+    })
+}
+
+/// `hidden` is in the order it is to go into Codex's list.
 fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: Vec<String>, by_audience: Vec<String>) -> SessionSkills {
     out.audience.extend(by_audience);
     match provider {
@@ -539,32 +632,23 @@ fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: 
         // Keep the capped argv override for helpers too until thread-level
         // filtering is verified. A helper also sends the full list with its thread.
         Provider::Codex if !hidden.is_empty() => {
-            let value = |entries: &[String]| format!("skills.config=[{}]", entries.join(","));
-            let mut entries: Vec<String> = Vec::new();
-            let mut trimmed = 0;
-            for path in &hidden {
-                entries.push(codex_hide(path));
-                if command_line_units(&value(&entries)) > CODEX_HIDE_MAX {
-                    entries.pop();
-                    trimmed += 1;
-                    if role == Role::Chat {
-                        out.unhidden.push(path.clone());
-                    }
-                }
-            }
-            if trimmed != 0 {
+            let (entries, trimmed) = codex_hide_list(&hidden);
+            if !trimmed.is_empty() {
                 crate::log::warn(
                     "library",
                     &format!(
-                        "library.hidden-trimmed: {trimmed} of {} skills to hide from a Codex session ({role:?}) do not fit its command line",
+                        "library.hidden-trimmed: {} of {} skills to hide from a Codex session ({role:?}) do not fit its command line",
+                        trimmed.len(),
                         hidden.len()
                     ),
                 );
             }
             if !entries.is_empty() {
-                out.args.extend(["-c".to_string(), value(&entries)]);
+                out.args.extend(["-c".to_string(), codex_hide_value(&entries)]);
             }
-            if role != Role::Chat {
+            if role == Role::Chat {
+                out.unhidden = trimmed;
+            } else {
                 out.hidden = hidden;
             }
         }
@@ -573,14 +657,29 @@ fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: 
     out
 }
 
-/// The skills a session on this account would see that the folders it lies
-/// in keep from it, as its CLI keys them: Claude Code the account's own copy
+/// What `hidden_here` finds.
+struct Hidden {
+    /// Kept from the session by a rule: its role, or a folder it lies in.
+    kept: BTreeSet<String>,
+    /// Copies in an account that is to have the skill no more.
+    left: BTreeSet<String>,
+    /// Which of them the role decided, as said to the person.
+    by_audience: Vec<String>,
+    receipt: Vec<luna_window::dto::LibraryReceipt>,
+}
+
+/// The skills a session on this account would see that it is not given, as
+/// its CLI keys them: Claude Code the account's own copy
 /// by the skill's name (`skillOverrides`); Codex each copy by the path of its `SKILL.md` (`skill_path`), the account's
 /// own and a folder's plugin's, so a skill of the repository's with the same
 /// name stays. A Claude Code plugin holds only what its session is given
 /// (`folder_args`), so a copy kept from it is never made. A skill not meant
 /// for this session's role (`role`) is kept from it wherever it comes from,
-/// and said in the second list.
+/// and said in `by_audience`.
+///
+/// The account has a copy where the settings give it one, and where Luna's is
+/// on disk still (`laid`, runs_on.rs `laid_here`) whatever they say now: a
+/// pass that waits for the person, or could not remove it, shows it to nobody.
 fn hidden_here(
     lib: &LibrarySettings,
     a: &AccountInfo,
@@ -588,25 +687,35 @@ fn hidden_here(
     lies_in: &[(&LibraryFolder, String)],
     role: Role,
     source_ready: bool,
-) -> (Vec<String>, Vec<String>, Vec<luna_window::dto::LibraryReceipt>) {
-    let named: BTreeSet<&String> =
+    laid: Option<&BTreeMap<String, String>>,
+) -> Hidden {
+    let mut named: BTreeSet<&String> =
         lib.skills.keys().chain(lib.audience.skills.keys()).chain(lies_in.iter().flat_map(|(f, _)| f.skills.keys())).collect();
-    let mut out = BTreeSet::new();
-    let mut by_audience = Vec::new();
-    let mut receipt = Vec::new();
+    let fold = |name: &str| ident(Path::new(name));
+    if let Some(laid) = laid {
+        let known: BTreeSet<String> = named.iter().map(|name| fold(name)).collect();
+        named.extend(laid.iter().filter(|(same, _)| !known.contains(*same)).map(|(_, name)| name));
+    }
+    let mut out = Hidden { kept: BTreeSet::new(), left: BTreeSet::new(), by_audience: Vec::new(), receipt: Vec::new() };
+    let account_skills = Path::new(&a.path).join("skills");
     for name in named {
         let audience = skill_audience(lib, name);
         let not_for_it = !audience.takes(role);
         if !not_for_it && gets_in(scopes, lib, lies_in.iter().map(|(f, _)| *f), name, a) {
             continue;
         }
-        let before = out.len();
+        let by_folder = lies_in.iter().any(|(f, _)| f.skills.contains_key(name));
+        let mut copies = Vec::new();
         // A folder's copy left out of a Claude Code plugin counts as kept too.
         let mut withheld = false;
-        let account_skills = Path::new(&a.path).join("skills");
-        let installed = || check_skill_name(name).is_ok() && account_skills.join(name).join(SKILL_FILE).is_file();
-        if if source_ready { account_copy_for(lib, name, a) } else { installed() } {
-            out.insert(match a.provider {
+        // With no ledger to say whose it is, a copy of the name counts.
+        let there = match laid {
+            Some(laid) if source_ready => account_copy_for(lib, name, a) || laid.contains_key(&fold(name)),
+            None if source_ready && account_copy_for(lib, name, a) => true,
+            _ => check_skill_name(name).is_ok() && account_skills.join(name).join(SKILL_FILE).is_file(),
+        };
+        if there {
+            copies.push(match a.provider {
                 Provider::Claude => name.clone(),
                 Provider::Codex => skill_path(&account_skills, name),
             });
@@ -614,27 +723,30 @@ fn hidden_here(
         for (_, slug) in lies_in.iter().filter(|(f, _)| source_ready && folder_copy_for(scopes, lib, f, name, a)) {
             match a.provider {
                 Provider::Claude => withheld = true,
-                Provider::Codex => {
-                    out.insert(skill_path(&codex_plugin_dir(a, slug).join("skills"), name));
-                }
+                Provider::Codex => copies.push(skill_path(&codex_plugin_dir(a, slug).join("skills"), name)),
             }
         }
-        if not_for_it && (out.len() > before || withheld) {
-            by_audience.push(kept_note("skill", name, audience));
+        if copies.is_empty() && !withheld {
+            continue;
         }
-        if out.len() > before || withheld {
-            let unchecked = lies_in.iter().any(|(f, _)| f.skills.contains_key(name) && !scopes.gives(f));
-            let why = if not_for_it {
-                "The skill’s audience excludes this role."
-            } else if unchecked {
-                "Luna could not check the folder in time, so its rule only keeps skills out."
-            } else {
-                "The folder’s scope excludes this account."
-            };
-            receipt.push(super::receipt(luna_window::dto::LibraryReceiptKind::HiddenSkill, name.clone(), Some(why.into())));
+        if not_for_it {
+            out.by_audience.push(kept_note("skill", name, audience));
         }
+        let unchecked = lies_in.iter().any(|(f, _)| f.skills.contains_key(name) && !scopes.gives(f));
+        let why = if not_for_it {
+            "The skill’s audience excludes this role."
+        } else if unchecked {
+            "Luna could not check the folder in time, so its rule only keeps skills out."
+        } else if by_folder {
+            "The folder’s scope excludes this account."
+        } else {
+            "This account no longer gets it."
+        };
+        out.receipt.push(receipt(luna_window::dto::LibraryReceiptKind::HiddenSkill, name.clone(), Some(why.into())));
+        let of = if not_for_it || by_folder { &mut out.kept } else { &mut out.left };
+        of.extend(copies);
     }
-    (out.into_iter().collect(), by_audience, receipt)
+    out
 }
 
 /// The path of the `SKILL.md` of the skill `name` in `skills`, which is how
@@ -1487,5 +1599,144 @@ mod tests {
         let few = LibrarySettings { skills: names.iter().take(3).map(|n| (n.clone(), all())).collect(), ..lib.clone() };
         let chat = folder_args(&f.dirs, &few, a, &elsewhere);
         assert!(chat.unhidden.is_empty() && chat.args[1].matches("{path=").count() == 3);
+    }
+
+    fn laid_out(f: &Fixture, lib: &LibrarySettings) -> Overview {
+        std::fs::create_dir_all(&f.dirs.data).unwrap();
+        overview_for(&f.dirs, lib.clone(), f.accounts.clone(), true, None).unwrap()
+    }
+
+    /// Which of `names` a session of the role in `folder` has hidden, Claude
+    /// Code's and then Codex's.
+    fn hidden_from(f: &Fixture, lib: &LibrarySettings, folder: &Path, role: Role, names: &[&str]) -> [Vec<String>; 2] {
+        let of = |i: usize| super::folder_args(&f.dirs, lib, &f.accounts[i], &folder.to_string_lossy(), role);
+        let (claude, codex) = (of(0), of(1));
+        let there = |name: &&&str| hides(&codex.args, &f.account(1).join("skills").join(name).join(SKILL_FILE));
+        [claude.hidden, names.iter().filter(there).map(|name| name.to_string()).collect()]
+    }
+
+    /// Whatever the pass waits for, a copy of Luna's that is still in the
+    /// account is hidden from each session the settings do not give it to.
+    #[test]
+    fn a_copy_that_waits_to_be_taken_out_is_hidden_from_whom_it_is_not_for() {
+        let f = Fixture::new("hide-waiting");
+        let names = ["deploy", "notes"];
+        names.iter().for_each(|name| f.skill(name, "v1"));
+        let elsewhere = f.base.join("elsewhere");
+        let mut lib = LibrarySettings { skills: skills(&names), ..Default::default() };
+        lib.audience.skills.insert("deploy".into(), Audience::CHATS);
+        laid_out(&f, &lib);
+        let hidden = |lib: &LibrarySettings, role| hidden_from(&f, lib, &elsewhere, role, &names);
+        assert_eq!(hidden(&lib, Role::Chat), [vec![], Vec::<String>::new()]);
+        assert_eq!(hidden(&lib, Role::Helper), [["deploy"], ["deploy"]]);
+
+        // In fewer accounts, the pass held up: only there.
+        let given = lib.skills.clone();
+        lib.skills.insert("notes".into(), reach(&["codex"]));
+        assert_eq!(hidden(&lib, Role::Chat), [vec!["notes"], vec![]]);
+        lib.skills = given;
+
+        // For no account: the last copies wait for the person.
+        lib.skills.clear();
+        assert!(laid_out(&f, &lib).removal_confirmation.is_some());
+        assert!((0..3).all(|i| names.iter().all(|name| f.account(i).join("skills").join(name).join(SKILL_FILE).is_file())));
+        for role in Role::ALL {
+            assert_eq!(hidden(&lib, role), [names, names], "{role:?}");
+        }
+        let chat = folder_args(&f.dirs, &lib, &f.accounts[0], &elsewhere.to_string_lossy());
+        assert!(chat.receipt.iter().all(|r| r.reason.as_deref() == Some("This account no longer gets it.")), "{:?}", chat.receipt);
+        // One of the person's own is not Luna's to hide.
+        write_file(&f.account(0).join("skills/mine/SKILL.md"), b"---\nname: mine\ndescription: Mine.\n---\n").unwrap();
+        assert_eq!(hidden(&lib, Role::Chat)[0], names);
+        // Nor does a library that is not there show them again.
+        std::fs::rename(&f.dirs.root, f.base.join("away")).unwrap();
+        assert_eq!(hidden(&lib, Role::Chat), [names, names]);
+    }
+
+    /// The folder's rule goes on deciding there, for a skill no account is to
+    /// have as a whole any more.
+    #[test]
+    fn a_folders_rule_holds_while_copies_wait_to_be_taken_out() {
+        let f = Fixture::new("hide-waiting-folder");
+        f.skill("deploy", "v1");
+        let (repo, mut folder) = repo_folder(&f, "repo", &[]);
+        folder.skills.insert("deploy".into(), Vec::new());
+        let mut lib = LibrarySettings { skills: skills(&["deploy"]), folders: vec![folder], ..Default::default() };
+        laid_out(&f, &lib);
+        let hidden = |lib: &LibrarySettings, folder: &Path| hidden_from(&f, lib, folder, Role::Chat, &["deploy"]);
+        assert_eq!(hidden(&lib, &repo), [["deploy"], ["deploy"]]);
+        lib.skills.clear();
+        assert!(laid_out(&f, &lib).removal_confirmation.is_some());
+        for place in [&repo, &f.base] {
+            assert_eq!(hidden(&lib, place), [["deploy"], ["deploy"]], "{}", place.display());
+        }
+        // Given by the folder alone, its sessions have it and no others.
+        lib.folders[0].skills = given(&["deploy"]);
+        assert_eq!(hidden(&lib, &repo), [vec![], Vec::<String>::new()]);
+        assert_eq!(hidden(&lib, &f.base), [["deploy"], ["deploy"]]);
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_taken_out_is_hidden() {
+        let f = Fixture::new("hide-not-removed");
+        let names = ["deploy", "notes"];
+        names.iter().for_each(|name| f.skill(name, "v1"));
+        let mut lib = LibrarySettings { skills: skills(&names), ..Default::default() };
+        laid_out(&f, &lib);
+        lib.skills.remove("deploy");
+        // Each is saved to just as the pass comes to take it out.
+        BEFORE_EACH.with(|h| *h.borrow_mut() = Some(Box::new(|p: &Path| std::fs::write(p, "saved meanwhile").unwrap())));
+        let o = laid_out(&f, &lib);
+        BEFORE_EACH.with(|h| *h.borrow_mut() = None);
+        assert!(o.removal_confirmation.is_none() && !o.not_removed.is_empty(), "{:?}", o.not_removed);
+        assert!((0..2).all(|i| f.account(i).join("skills/deploy").join(SKILL_FILE).is_file()));
+        assert_eq!(hidden_from(&f, &lib, &f.base, Role::Chat, &names), [["deploy"], ["deploy"]]);
+    }
+
+    /// What a rule keeps out goes into Codex's list before the copies that
+    /// only wait to be taken out, and a change that would leave it no room is
+    /// told from one that would not.
+    #[test]
+    fn a_full_codex_list_drops_what_waits_first_and_a_change_that_overfills_it_is_seen() {
+        let f = Fixture::new("hide-room");
+        let many: Vec<String> = (0..60).map(|i| format!("a-skill-with-a-longish-name-{i:02}")).collect();
+        many.iter().map(String::as_str).chain(["zeta"]).for_each(|name| f.skill(name, "v1"));
+        let of = |names: &[String]| -> BTreeMap<String, Reach> { names.iter().map(|n| (n.clone(), all())).collect() };
+        let mut lib = LibrarySettings { skills: of(&many), ..Default::default() };
+        lib.skills.insert("zeta".into(), all());
+        lib.audience.skills.insert("zeta".into(), Audience::of(&[Role::Helper]));
+        laid_out(&f, &lib);
+        let zeta = f.account(1).join("skills/zeta").join(SKILL_FILE);
+        let codex = &f.accounts[1];
+        let chat = |lib: &LibrarySettings| folder_args(&f.dirs, lib, codex, &f.base.to_string_lossy());
+        assert!(hides(&chat(&lib).args, &zeta) && chat(&lib).unhidden.is_empty());
+
+        let mut emptied = lib.clone();
+        emptied.skills.clear();
+        let s = chat(&emptied);
+        assert!(hides(&s.args, &zeta) && !s.unhidden.is_empty(), "sixty wait, and the ruled one is in");
+        assert!(no_room(&f.dirs, &lib, &emptied, codex).is_none(), "they push out nothing that a rule keeps out");
+
+        let helpers_only = |n: usize| {
+            let mut lib = lib.clone();
+            lib.audience.skills.extend(many.iter().take(n).map(|name| (name.clone(), Audience::of(&[Role::Helper]))));
+            lib
+        };
+        assert!(no_room(&f.dirs, &lib, &helpers_only(3), codex).is_none());
+        let full = helpers_only(60);
+        assert!(!hides(&chat(&full).args, &zeta), "it sorts last");
+        let why = no_room(&f.dirs, &lib, &full, codex).expect("zeta would show");
+        assert_eq!((why.account.as_str(), why.hidden), ("codex/home", 61));
+        assert_eq!(why.fits, chat(&full).args[1].matches("{path=").count());
+        assert!(no_room(&f.dirs, &full, &full, codex).is_none(), "what shows already is no news");
+        // The same by a folder's rule, for the sessions there alone.
+        let (_, mut folder) = repo_folder(&f, "repo", &[]);
+        folder.skills = many.iter().take(40).map(|name| (name.clone(), Vec::new())).collect();
+        let mut ruled = lib.clone();
+        ruled.audience.skills.clear();
+        ruled.folders = vec![folder];
+        let mut more = ruled.clone();
+        more.audience.skills.insert("zeta".into(), Audience::of(&[Role::Helper]));
+        assert!(no_room(&f.dirs, &ruled, &more, codex).is_some());
     }
 }

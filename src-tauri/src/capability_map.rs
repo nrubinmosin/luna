@@ -96,6 +96,7 @@ members!(Settings {
     provider_account_health,
     max_helpers,
     delegate_auto_compact_tokens,
+    agent_settings,
     settings_parents,
     settings_sync_on_start,
     codex_trusted_roots,

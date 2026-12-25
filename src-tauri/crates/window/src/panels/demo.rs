@@ -344,10 +344,16 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "C:\\Users\\me\\luna-accounts", "isDefault": true }));
     host.answer(cmd::SET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
     let helpers = json!({ "maxHelpers": 32, "min": 1, "max": 64,
-        "delegateAutoCompactTokens": 0, "leadHandoff": { "on": true, "threshold": 60 } });
+        "delegateAutoCompactTokens": 0, "agentSettings": true, "leadHandoff": { "on": true, "threshold": 60 } });
     for c in [cmd::HELPER_SETTINGS, cmd::SET_MAX_HELPERS] {
         host.answer(c, helpers.clone());
     }
+    let switched = helpers.clone();
+    host.respond(cmd::SET_AGENT_SETTINGS, move |args| {
+        let mut updated = switched.clone();
+        updated["agentSettings"] = args["on"].clone();
+        updated
+    });
     host.respond(cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS, move |args| {
         let mut updated = helpers.clone();
         updated["delegateAutoCompactTokens"] = args["tokens"].clone();

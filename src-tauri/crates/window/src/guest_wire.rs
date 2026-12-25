@@ -216,7 +216,9 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "account_settings_paste" => {
             ["beforeLogin", "preview", "current", "select", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
         }
-        "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
+        "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" | "set_agent_settings" => {
+            typed::<settings::HelperSettings>(value)
+        }
         "agent_blocked_accounts" => typed::<Vec<String>>(value),
         "copy_on_select" | "set_copy_on_select" => {
             value.as_str().is_some_and(|mode| settings::COPY_ON_SELECT.iter().any(|(key, _)| *key == mode))
@@ -270,6 +272,7 @@ mod tests {
             event::SETTINGS_UNREAD,
             event::ENVIRONMENT_DELIVERY,
             event::LIBRARY_INCOMING,
+            event::SETTINGS_CHANGED,
             event::NOTIFY,
             event::START_OVER,
             event::STATE_SAVED,

@@ -58,7 +58,7 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
 | --- | --- |
 | Window | The size of everything (80% to 250%), the sound of notifications, the editor, and NVIDIA G-SYNC on Windows with an NVIDIA driver. See [The window and panes](window.md). |
 | New chats | Whether a new chat starts in a git worktree and gets Luna tools; for every chat, whether selecting text copies it, and which reports count as a question for you. |
-| Helpers | How many helpers one chat can have at work, when their long conversations are shortened, and the accounts they may not use. |
+| Helpers | How many helpers one chat can have at work, when their long conversations are shortened, the accounts they may not use, and whether chats may read and change Luna's settings. |
 | Trusted folders | The folders whose projects Codex trusts, on This PC and in each environment. |
 | This PC | Whether it stays awake while sessions work, and where Luna keeps the accounts and the library. |
 | Updates | Luna, what runs your sessions, and Claude Code and Codex in each place. A **!** in the list says that something here waits for you. See [Updates](updates.md). |
@@ -120,6 +120,12 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
   (100,000 to 1,000,000 tokens).
 - **Accounts helpers may not use** lists them; **Open Accounts** leads to where
   that is changed.
+- **Let chats read and change Luna's settings** is for your chats on This PC that
+  have Luna tools. On, as it starts, such a chat can look up how Luna is set:
+  these pages, your accounts, trusted folders and who gets which skill, but no
+  sign-in and no account's own settings file. It can change a few of them, and
+  never so that a session may do or gets more than before
+  ([agents and tools](agents-and-tools.md)).
 
 ### Trusted folders
 

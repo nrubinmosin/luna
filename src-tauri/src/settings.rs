@@ -37,6 +37,9 @@ pub struct Settings {
     /// The auto-compaction window or limit passed to delegates. 0 leaves it
     /// to the CLI.
     pub delegate_auto_compact_tokens: u32,
+    /// Whether a person's chat may read and change these settings with Luna's tools
+    /// (mcp/settings.rs).
+    pub agent_settings: bool,
 
     /// Per provider, the account whose settings file the others copy
     /// (account_settings/sync.rs), by name.
@@ -563,6 +566,7 @@ impl Default for Settings {
             provider_account_health: Default::default(),
             max_helpers: crate::agents::spawn::HELPERS_DEFAULT,
             delegate_auto_compact_tokens: starts::DELEGATE_COMPACT_TOKENS,
+            agent_settings: starts::AGENT_SETTINGS,
             settings_parents: SettingsParents::default(),
             settings_sync_on_start: false,
             codex_trusted_roots: Vec::new(),

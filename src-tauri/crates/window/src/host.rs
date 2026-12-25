@@ -484,6 +484,9 @@ pub mod event {
     /// As `cmd::SETTINGS_UNREAD` answers, each time it changes.
     pub const SETTINGS_UNREAD: &str = "settings://unread";
     pub const LIBRARY_INCOMING: &str = "library://incoming";
+    /// A chat changed settings of This PC's (core mcp/settings/set.rs): null.
+    /// An open page reads again, or its next click would send the old ones.
+    pub const SETTINGS_CHANGED: &str = "settings://changed";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
     /// An environment's pass over its accounts has ended with something else
     /// to show than before (core library/exchange/guest.rs `passed`): null.
@@ -527,6 +530,7 @@ pub mod event {
         SETTINGS_UNREAD,
         ENVIRONMENT_DELIVERY,
         LIBRARY_INCOMING,
+        SETTINGS_CHANGED,
         LIBRARY_LAID_OUT,
         PTY_EXIT,
         PTY_INPUT_REFUSED,

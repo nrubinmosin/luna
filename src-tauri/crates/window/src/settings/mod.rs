@@ -71,6 +71,7 @@ pub mod starts {
     pub const MAX_HELPERS: u32 = 32;
     /// 0: the CLI decides.
     pub const DELEGATE_COMPACT_TOKENS: u32 = 0;
+    pub const AGENT_SETTINGS: bool = true;
     pub const TRUST_CODEX_HOOKS: bool = true;
     pub const COPY_ON_SELECT: &str = "off";
 }
@@ -83,11 +84,20 @@ pub struct HelperSettings {
     pub min: u32,
     pub max: u32,
     pub delegate_auto_compact_tokens: u32,
+    /// Chats may read and change Luna's settings. None from a core that has no
+    /// such tools.
+    pub agent_settings: Option<bool>,
 }
 
 impl Default for HelperSettings {
     fn default() -> Self {
-        HelperSettings { max_helpers: starts::MAX_HELPERS, min: 1, max: 64, delegate_auto_compact_tokens: starts::DELEGATE_COMPACT_TOKENS }
+        HelperSettings {
+            max_helpers: starts::MAX_HELPERS,
+            min: 1,
+            max: 64,
+            delegate_auto_compact_tokens: starts::DELEGATE_COMPACT_TOKENS,
+            agent_settings: None,
+        }
     }
 }
 

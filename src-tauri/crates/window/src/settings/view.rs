@@ -26,6 +26,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -126,6 +127,8 @@ pub struct SettingsPanel {
     /// Why the last change of a setting failed, by the page it is on.
     pub error: Option<(Page, String)>,
     failed: Vec<Unread>,
+    /// Counts the changes sent and those answered (`read_settled`).
+    writes: Cell<u64>,
     ask: Option<Ask>,
     _subs: Vec<Subscription>,
 }
@@ -208,6 +211,7 @@ impl SettingsPanel {
             guest_clis: HashMap::new(),
             error: None,
             failed: Vec::new(),
+            writes: Cell::new(0),
             ask: None,
             _subs: subs,
         };
@@ -244,14 +248,18 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        self.answered(scope, command, args, cx, move |v, got, _, cx| match got {
-            Ok(t) => {
-                if v.error.as_ref().is_some_and(|(p, _)| *p == page) {
-                    v.error = None;
+        self.writes.update(|n| n + 1);
+        self.answered(scope, command, args, cx, move |v, got, _, cx| {
+            v.writes.update(|n| n + 1);
+            match got {
+                Ok(t) => {
+                    if v.error.as_ref().is_some_and(|(p, _)| *p == page) {
+                        v.error = None;
+                    }
+                    then(v, t, cx)
                 }
-                then(v, t, cx)
+                Err(e) => v.error = Some((page, e)),
             }
-            Err(e) => v.error = Some((page, e)),
         });
     }
 
@@ -360,17 +368,46 @@ impl SettingsPanel {
         self.accounts_root = None;
         self.library = None;
         self.moving = false;
-        self.read_on(&scope, &[Page::Helpers], cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
-        self.read_on(&scope, &[Page::Helpers], cmd::AGENT_BLOCKED_ACCOUNTS, json!({}), cx, |v, c: Vec<String>, _| v.closed = Some(c));
         self.read_on(&scope, &[Page::Trust], cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
         self.read_on(&scope, &[Page::Trust], cmd::TRUST_CODEX_HOOKS, json!({}), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
-        self.read_on(&scope, &[Page::Chats], cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
+        self.read_changeable(&scope, cx);
         self.read_on(&scope, &[Page::Chats], cmd::WAITING_TEXTS, json!({}), cx, |v, w: WaitingTexts, _| v.waiting = Some(w));
         for p in Provider::ALL {
             self.refresh_cli_on(&scope, None, p, cx);
         }
         self.load_places(cx);
         cx.notify();
+    }
+
+    /// What a chat can change too (core mcp/settings/set.rs), beside keep-awake,
+    /// which the status bar's events bring.
+    fn read_changeable(&mut self, scope: &Attachment, cx: &mut Context<Self>) {
+        self.read_settled(scope, &[Page::Helpers], cmd::HELPER_SETTINGS, cx, |v, h: HelperSettings| v.helpers = Some(h));
+        self.read_settled(scope, &[Page::Helpers], cmd::AGENT_BLOCKED_ACCOUNTS, cx, |v, c: Vec<String>| v.closed = Some(c));
+        self.read_settled(scope, &[Page::Chats], cmd::COPY_ON_SELECT, cx, |v, c: String| v.copy_on_select = Some(c));
+    }
+
+    /// Read again where a change was sent or answered meanwhile: the core does
+    /// not take them in turn, and the older value must not be shown over it.
+    fn read_settled<T: DeserializeOwned + 'static>(
+        &self,
+        scope: &Attachment,
+        pages: &'static [Page],
+        command: &'static str,
+        cx: &mut Context<Self>,
+        set: fn(&mut Self, T),
+    ) {
+        let (at, again) = (self.writes.get(), scope.clone());
+        self.read_on(scope, pages, command, json!({}), cx, move |v, t: T, cx| {
+            if v.writes.get() == at { set(v, t) } else { v.read_settled(&again, pages, command, cx, set) }
+        });
+    }
+
+    /// Read again in place: what is shown stays until the answer.
+    pub(crate) fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        if self.models.core.read(cx).link().state == LinkState::Up {
+            self.read_changeable(&Attachment::capture(&self.models.host), cx);
+        }
     }
 
     /// Where Luna keeps things, once its page is up: the library is looked
@@ -631,6 +668,10 @@ impl SettingsPanel {
         self.call(Page::Helpers, cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS, json!({ "tokens": tokens }), cx, |v, h: HelperSettings, _| {
             v.helpers = Some(h);
         });
+    }
+
+    pub(super) fn set_agent_settings(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.call(Page::Helpers, cmd::SET_AGENT_SETTINGS, json!({ "on": on }), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
     }
 
     #[cfg(test)]

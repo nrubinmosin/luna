@@ -19,6 +19,27 @@ On This PC both chats and leads get two additional tools.
 accept or reject an edit. After two minutes the request expires and
 the edit stays pending. Guest sessions have neither tool, even with `scope` set to `all`.
 
+Your chats on This PC get two more. `luna_settings_get`: ask a chat which accounts
+a skill goes to, how many helpers you allow or which CLI version runs, and it
+looks it up. `luna_setting_set`: ask it to change some of that, up to 20
+settings in one go, all or none. It can
+
+- keep the PC awake while sessions work, or not;
+- set copy on select and when helpers shorten a long conversation;
+- take away: allow fewer helpers, close an account to agents, give a skill to
+  fewer accounts or kinds of session.
+
+What would give more it cannot do, whatever mode it runs in: more helpers, an
+account opened, a skill for one more account. That you do in Luna's window, as
+everything else there. If a setting has changed since the chat read it, the
+chat is told the new value and nothing is changed. An open page shows a chat's
+change at once, and `luna.log` has a line for each, with the chat, the value
+before and after.
+
+Leads and environments have neither tool, and **Let chats read and change
+Luna's settings** in [Settings → Helpers](settings.md#helpers) turns both off,
+at once for a chat that is already open.
+
 The model can start a helper session (another model, another account, Codex
 instead of Claude) with an opening prompt, wait for its reply, send follow-ups,
 answer what it asks, and delete it when done. Luna does not create or remove

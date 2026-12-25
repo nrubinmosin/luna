@@ -694,7 +694,8 @@ pub(super) fn spawn_is(request: u64, id: &str) -> Result<(), String> {
 }
 
 /// The helpers' settings the window shows: how many places a line has
-/// (`max_descendants`) and the range it may be set in.
+/// (`max_descendants`), the range it may be set in, and whether chats may
+/// read and change Luna's settings.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperSettings {
@@ -702,15 +703,21 @@ pub struct HelperSettings {
     pub min: u32,
     pub max: u32,
     pub delegate_auto_compact_tokens: u32,
+    pub agent_settings: bool,
 }
 
 pub fn helper_settings() -> HelperSettings {
-    let s = crate::settings::get();
+    helper_settings_of(&crate::settings::get())
+}
+
+/// As they are in force: a number out of its range in the file is held to it.
+pub(crate) fn helper_settings_of(s: &crate::settings::Settings) -> HelperSettings {
     HelperSettings {
         max_helpers: s.max_helpers.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()),
         min: *HELPERS_RANGE.start(),
         max: *HELPERS_RANGE.end(),
         delegate_auto_compact_tokens: crate::settings::delegate_auto_compact_tokens(s.delegate_auto_compact_tokens).unwrap_or(0),
+        agent_settings: s.agent_settings,
     }
 }
 
@@ -720,15 +727,26 @@ pub fn set_delegate_auto_compact_tokens(tokens: u32) -> Result<HelperSettings, S
     Ok(helper_settings())
 }
 
+pub fn set_agent_settings(on: bool) -> Result<HelperSettings, String> {
+    crate::settings::update(|s| s.agent_settings = on)?;
+    crate::log::info("agents", &format!("chats may read and change Luna's settings: {on}"));
+    Ok(helper_settings())
+}
+
 /// More places are more processes under one chat, each its CLI and its tokens.
 pub fn set_max_helpers(n: u32) -> Result<HelperSettings, String> {
     let n = n.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end());
     crate::settings::update(|s| s.max_helpers = n)?;
     crate::log::info("agents", &format!("places on a line: {n}"));
-    // More of them: turns waiting for one start now.
-    crate::background::set_most(n as usize);
-    crate::background::wake();
+    max_helpers_changed();
     Ok(helper_settings())
+}
+
+/// The saved number is in force, whoever saved last; with more, turns waiting
+/// for a place start now.
+pub(crate) fn max_helpers_changed() {
+    max_descendants();
+    crate::background::wake();
 }
 
 #[cfg(test)]

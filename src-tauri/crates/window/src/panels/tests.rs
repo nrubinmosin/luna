@@ -2155,6 +2155,7 @@ mod title_bar {
             assert!(f.calls(command).is_empty(), "{command}");
         };
         inert(&mut f, "settings-page-helpers", &["settings-helpers-inc", "settings-helpers-dec"], cmd::SET_MAX_HELPERS);
+        inert(&mut f, "settings-page-helpers", &["settings-agent-settings"], cmd::SET_AGENT_SETTINGS);
         inert(&mut f, "settings-page-trust", &["settings-trust-codex-hooks"], cmd::SET_TRUST_CODEX_HOOKS);
         inert(&mut f, "settings-page-chats", &["settings-copy-on-select-1"], cmd::SET_COPY_ON_SELECT);
         click(&mut f, "settings-new-tools");

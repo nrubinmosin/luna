@@ -302,7 +302,8 @@ account. Two copies can outlast that:
   file goes there, Luna leaves it, and sessions on that account keep reading
   it. Delete it yourself if you don't want it.
 - Codex accepts only a limited list of hidden skills. With very many copies
-  waiting, a Codex chat can still see the last of them until you confirm.
+  waiting, a Codex chat can still see the last of them until you confirm. Skills
+  you keep from it by role or folder go into the list first.
 
 Luna refuses a change that would give one scope two instructions files that run
 in the same places, or that would leave any file with no account, and says

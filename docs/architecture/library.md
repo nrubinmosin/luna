@@ -134,7 +134,10 @@ with their saved reach and their place (`runsOn` in the overview).
   that name, as after a rename or a deletion. A library that will not read
   hides nothing for the second reason, nor does one where a write has set a
   skill aside (`exchange::set_aside`) and is not finished. An unreadable ledger hides every skill
-  that does not run here. An account's instructions file cannot be hidden from
+  that does not run here. `hidden_here` hides the rest the ledger notes there
+  (`laid_here`) that the session's reach, role or folder does not give it,
+  whatever holds the pass up: the confirmation, a removal that failed, a
+  library that is not there. Settings that were never read hide nothing. An account's instructions file cannot be hidden from
   its CLI, so it is read until the pass removes it. One edited by hand is left
   there (`pass.rs`).
 - **New, renamed, deleted.** A rename carries the place, a deletion clears it
@@ -484,9 +487,13 @@ listing in place, and a subsequent layout failure is returned as `layoutError`.
   Both use one `-c` held to `CODEX_HIDE_MAX` (3,072 UTF-16 units of a Windows
   command line, counted as `command_line_units` counts, beside the role layers'
   `CODEX_ROLE_MAX` of 24,576, so the executable and the other arguments keep
-  some 5,000 of the 32,767): as many selectors go in as fit, in path order, and
-  the rest stay visible in chats. The launch records them as
-  `library.hidden-trimmed` (`SessionSkills::unhidden`). The pane shows the
+  some 5,000 of the 32,767): as many selectors go in as fit, and the rest stay
+  visible in chats. Those a role or a folder's rule keeps out go first, then
+  the copies that only wait to be taken out, each in path order. The launch records what did not fit as
+  `library.hidden-trimmed` (`SessionSkills::unhidden`). A chat's change to who
+  gets a skill (`luna_setting_set`) is refused where it would leave a skill that
+  a rule keeps out without room (`no_room_to_hide`: every Codex account and
+  role, outside the listed folders and in each); the window makes it. The pane shows the
   count from the PTY's attach response, including when reopening a running chat.
   The skill's page names the closest folder that decides for each other one.
   A folder's own reach starts with the accounts that currently inherit it.

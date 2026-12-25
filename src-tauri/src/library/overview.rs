@@ -672,13 +672,24 @@ pub(super) fn change(f: impl FnOnce(&mut LibrarySettings)) -> Result<Overview, S
 pub(super) fn change_with<T>(
     f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
 ) -> Result<(T, Result<Overview, String>), String> {
+    change_saying(f, |_| ())
+}
+
+/// `saved` hears of the change before the pass, which can take a while. It
+/// runs under the lock.
+pub(super) fn change_saying<T>(
+    f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
+    saved: impl FnOnce(&T),
+) -> Result<(T, Result<Overview, String>), String> {
     let _guard = lock()?;
     let mut changed = None;
     crate::settings::update_checked(|s| {
         changed = Some(f(s)?);
         Ok(())
     })?;
-    Ok((changed.expect("a saved change"), overview_locked(true)))
+    let changed = changed.expect("a saved change");
+    saved(&changed);
+    Ok((changed, overview_locked(true)))
 }
 
 #[cfg(test)]

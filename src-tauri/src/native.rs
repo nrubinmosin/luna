@@ -1460,6 +1460,7 @@ mod tests {
             include_str!("library/exchange/guest.rs"),
             include_str!("agents/operator.rs"),
             include_str!("settings/unread.rs"),
+            include_str!("mcp/settings/set.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
             assert!(

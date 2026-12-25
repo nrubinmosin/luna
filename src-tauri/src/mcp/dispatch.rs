@@ -96,6 +96,7 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
         "drain",
         "topic",
         "file",
+        "names",
     ];
     let set: Vec<String> = STEERING.iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| format!("{k}={v}"))).collect();
     if !set.is_empty() {
@@ -476,6 +477,8 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         "luna_power_set" => persons_chat_only(caller, name).and_then(|()| {
             crate::power::arm_for_agent(caller, a["action"].as_str().unwrap_or(""), a["quietSec"].as_u64(), a["drain"].as_bool())
         }),
+        "luna_settings_get" => persons_chat_only(caller, name).and_then(|()| super::settings::get(&strings(&a["names"]))),
+        "luna_setting_set" => persons_chat_only(caller, name).and_then(|()| super::settings::set(caller, &a["changes"])),
         _ => Err(unknown_tool(caller, name)),
     };
     match out {
@@ -498,16 +501,16 @@ fn folder_arg(a: &Value) -> Result<Option<AbsPath>, String> {
     }
 }
 
-/// The tools that reach the person or the PC itself go only from a person's
-/// chat: a helper's word reaches the person through the chat above it, which
-/// decides what they hear (`agents::is_persons_chat`).
+/// The tools that reach the person, the PC itself or Luna's settings go only
+/// from a person's chat: a helper's word reaches the person through the chat
+/// above it, which decides what they hear (`agents::is_persons_chat`).
 fn persons_chat_only(caller: &str, tool: &str) -> Result<(), String> {
     if agents::is_persons_chat(caller) {
         return Ok(());
     }
     Err(format!(
-        "{tool} is for a person's chats: a helper does not notify the person or turn the PC off. Say what they should hear in \
-         your reply to the session that spawned you"
+        "{tool} is for a person's chats: a helper does not notify the person, turn the PC off, or read or change Luna's settings. \
+         Say what they should hear in your reply to the session that spawned you"
     ))
 }
 
@@ -914,7 +917,7 @@ mod tests {
         let caller = "guest-library-tools";
         let token = agents::register(caller, crate::provider::Provider::Claude, "", "", None, true, json!({})).unwrap();
         let _presenting = agents::presenting(caller, &token);
-        for name in super::super::tools::NATIVE {
+        for name in ["luna_library_incoming_list", "luna_library_incoming_decide", "luna_settings_get", "luna_setting_set"] {
             for args in [json!({}), json!({"id":"1","decision":"accept","scope":"all"})] {
                 let got = run_on(caller, &json!({"name":name,"arguments":args}), &Call::new(), true);
                 assert_eq!(got["isError"], true);

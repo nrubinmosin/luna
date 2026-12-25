@@ -422,6 +422,11 @@ impl LibraryPanel {
         cx.notify();
     }
 
+    /// A chat changed who gets what: read again, whatever is being written stays.
+    pub(crate) fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.library.update(cx, |l, cx| l.load(cx));
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         self.refresh_incoming(cx);
         self.library.update(cx, |l, cx| l.load(cx));

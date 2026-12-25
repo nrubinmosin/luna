@@ -702,9 +702,15 @@ impl Library {
 
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
         let read = self.run(cmd::LIBRARY_OVERVIEW, json!({}), cx);
+        let mine = self.asked;
         cx.spawn(async move |this, cx| {
             if read.await {
                 let _ = this.update(cx, |l, cx| {
+                    // Dropped for the answer to a later command, which need
+                    // not have had an overview to show in its place.
+                    if l.shown > mine {
+                        return l.load(cx);
+                    }
                     if !l.busy()
                         && l.overview.as_ref().is_some_and(|o| {
                             o.source_problem.is_none()

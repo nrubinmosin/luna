@@ -31,6 +31,20 @@ pub(super) fn reaches(reach: &[String], a: &AccountInfo) -> bool {
     closeness(reach, a).is_some()
 }
 
+/// Whether `new` takes in an account that `old` does not, one added later or
+/// of another provider included. Of two reaches that `tidy_reach` lets
+/// through: an entry it refuses could stand for an account there is not.
+pub(crate) fn widens(old: &[String], new: &[String]) -> bool {
+    let has = |reach: &[String], entry: &str| reach.iter().any(|r| r == entry);
+    let named: Vec<(&str, &str)> = old.iter().chain(new).filter_map(|r| r.strip_prefix('!').unwrap_or(r).split_once('/')).collect();
+    let mut accounts = Provider::ALL.into_iter().flat_map(|p| {
+        let names = named.iter().filter(move |(q, _)| *q == p.as_str()).map(|(_, name)| *name);
+        // No name, which no entry has, stands for all the others.
+        names.chain([""]).map(move |name| stand_in(p, name))
+    });
+    has(new, ALL) && !has(old, ALL) || accounts.any(|a| reaches(new, &a) && !reaches(old, &a))
+}
+
 /// Each entry `all`, a provider or `provider/account`, with exclusions
 /// allowed for providers and named accounts.
 pub(super) fn check_reach(reach: &[String], allow_exclusions: bool) -> Result<(), String> {
@@ -76,7 +90,7 @@ pub(super) fn frozen_instructions(lib: &LibrarySettings, account: &AccountInfo) 
 
 /// Collapse redundant includes in positive-only reaches. With exclusions,
 /// keep narrower includes since they can restore reach.
-pub(super) fn tidy_reach(mut reach: Vec<String>) -> Result<Reach, String> {
+pub(crate) fn tidy_reach(mut reach: Vec<String>) -> Result<Reach, String> {
     check_reach(&reach, true)?;
     if reach.iter().any(|r| r.starts_with('!')) {
         let mut seen = BTreeSet::new();
@@ -497,6 +511,39 @@ fn carry_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reach_widens_by_the_accounts_it_takes_in_and_not_by_its_entries() {
+        let widens = |old: &[&str], new: &[&str]| widens(&reach(old), &reach(new));
+        for (old, new) in [
+            (&["claude"][..], &["claude/work"][..]),
+            (&["all"], &["claude", "codex/home"]),
+            (&["claude"], &["claude", "!claude/work"]),
+            (&["claude", "claude/work"], &["claude"]),
+            (&["all", "!claude"], &["codex"]),
+            (&["claude/work"], &[]),
+            (&[], &["!claude"]),
+        ] {
+            assert!(!widens(old, new), "{old:?} to {new:?} gives nobody more");
+        }
+        for (old, new) in [
+            (&[][..], &["claude/work"][..]),
+            (&["claude/work"], &["claude"]),
+            (&["claude/work"], &["claude/home"]),
+            // Gives one and takes the other.
+            (&["claude/work", "claude/home"], &["claude/work", "codex/home"]),
+            // An entry less, and an account more.
+            (&["claude", "!claude/work"], &["claude"]),
+            (&["all", "!codex"], &["all"]),
+            // An account named takes itself out of its provider's exclusion.
+            (&["all", "!claude"], &["all", "!claude", "claude/work"]),
+            // The accounts there are now are the same: a provider Luna learns
+            // later is not.
+            (&["claude", "codex"], &["all"]),
+        ] {
+            assert!(widens(old, new), "{old:?} to {new:?} gives somebody more");
+        }
+    }
 
     #[test]
     fn a_reach_takes_in_all_a_provider_or_one_account() {

@@ -110,6 +110,8 @@ pub mod cmd {
     pub const HELPER_SETTINGS: &str = "helper_settings";
     pub const SET_MAX_HELPERS: &str = "set_max_helpers";
     pub const SET_DELEGATE_AUTO_COMPACT_TOKENS: &str = "set_delegate_auto_compact_tokens";
+    /// `{ on }`: whether chats may read and change Luna's settings; answered as `HELPER_SETTINGS`.
+    pub const SET_AGENT_SETTINGS: &str = "set_agent_settings";
     pub const TRUST_CODEX_HOOKS: &str = "trust_codex_hooks";
     pub const SET_TRUST_CODEX_HOOKS: &str = "set_trust_codex_hooks";
     pub const CODEX_TRUSTED_ROOTS: &str = "codex_trusted_roots";
@@ -247,6 +249,7 @@ pub mod cmd {
         HELPER_SETTINGS,
         SET_MAX_HELPERS,
         SET_DELEGATE_AUTO_COMPACT_TOKENS,
+        SET_AGENT_SETTINGS,
         CODEX_TRUSTED_ROOTS,
         EDIT_CODEX_TRUSTED_ROOT,
         TRUST_CODEX_HOOKS,
@@ -809,6 +812,17 @@ pub(crate) fn review_open(cx: &App) -> bool {
     cx.try_global::<Layer>()
         .and_then(|l| l.0.upgrade())
         .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Library(v)) if v.read(cx).review_is_open()))
+}
+
+/// A chat changed Luna's settings: the open panel shows them as they now are.
+pub(crate) fn settings_changed(cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    match layer.read(cx).open.clone() {
+        Some(Open::Settings(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
+        Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.load_blocked(cx)),
+        Some(Open::Library(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
+        _ => {}
+    }
 }
 
 pub(crate) fn incoming(request: Option<&str>, pending: Option<usize>, cx: &mut App) {

@@ -16,6 +16,11 @@ fn host_power(guest: bool) -> Result<(), String> {
 pub fn set_keep_awake(on: bool) -> Result<PowerState, String> {
     host_power(crate::core_volume::root().is_some())?;
     crate::settings::update(|s| s.keep_awake = on)?;
+    Ok(keep_awake_changed(on))
+}
+
+/// The new choice, saved, is in force.
+pub(crate) fn keep_awake_changed(on: bool) -> PowerState {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     // An armed rule's hold stands: it is not keep-awake's to let go.
     if !on && st.holding && !arm_holds(&st) {
@@ -23,7 +28,7 @@ pub fn set_keep_awake(on: bool) -> Result<PowerState, String> {
         st.release_at = None;
     }
     publish(&mut st, &combined(crate::activity::summary()));
-    Ok(snapshot(&st, &combined(crate::activity::summary())))
+    snapshot(&st, &combined(crate::activity::summary()))
 }
 
 pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Result<PowerState, String> {
@@ -112,7 +117,7 @@ pub fn disarm_power_off() -> PowerState {
 
 /// A rule as `luna_power_set` gives it: as it stands now, which is none if somebody
 /// disarmed it while a drain's arming waited.
-fn armed_as_told(armed: Option<&Armed>) -> serde_json::Value {
+pub(crate) fn armed_as_told(armed: Option<&Armed>) -> serde_json::Value {
     armed.map_or(serde_json::Value::Null, |a| serde_json::json!({ "action": a.action.as_str(), "quietSec": a.quiet_s, "drain": a.drain }))
 }
 

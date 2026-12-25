@@ -251,7 +251,7 @@ impl AccountsPanel {
     }
 
     /// The accounts agents may not spawn on (`agent_blocked_accounts`).
-    fn load_blocked(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_blocked(&mut self, cx: &mut Context<Self>) {
         if !self.native() {
             return;
         }

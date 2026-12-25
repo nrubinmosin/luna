@@ -222,13 +222,51 @@ pub fn library_set_instructions(name: String, accounts: Vec<String>) -> Result<O
 pub fn library_set_accounts(skill: String, accounts: Vec<String>) -> Result<Overview, String> {
     check_skill_name(&skill)?;
     let reach = tidy_reach(accounts)?;
-    change(|l| {
-        if reach.is_empty() {
-            l.skills.remove(&skill);
-        } else {
-            l.skills.insert(skill, reach);
+    change(|l| set_skill_reach(l, &skill, reach))
+}
+
+pub(crate) fn set_skill_reach(lib: &mut LibrarySettings, skill: &str, reach: Reach) {
+    if reach.is_empty() {
+        lib.skills.remove(skill);
+    } else {
+        lib.skills.insert(skill.into(), reach);
+    }
+}
+
+/// For a chat, the file of Luna's that keeps the Library from being read. Its
+/// name alone: the parser's words can quote it.
+pub(crate) fn unread_file() -> Option<String> {
+    let file = match crate::settings::get_checked() {
+        Err(_) => "settings.json",
+        Ok(s) => Ledger::read(&Dirs::for_source(s.library.source.as_deref())).err().map(|_| LEDGER_FILE)?,
+    };
+    Some(format!("{file} cannot be read, so no account is gone through. The user sees why in Library"))
+}
+
+/// `f` on the settings, for a chat that changes who gets `skills`, `saved`
+/// once they are saved, and the pass after it: with what `f` answers, why the
+/// accounts' copies of them are not all as the settings now say. The settings
+/// are saved all the same.
+pub(crate) fn change_reaches<T>(
+    skills: &[&str],
+    f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
+    saved: impl FnOnce(&T),
+) -> Result<(T, Option<String>), String> {
+    let (done, layout) = change_saying(f, saved)?;
+    if let Some(why) = unread_file() {
+        return Ok((done, Some(why)));
+    }
+    let left = match layout {
+        Err(e) => Some(e),
+        Ok(o) => {
+            let failed = o.places.iter().filter(|p| p.status == Status::Failed && p.skill.as_deref().is_some_and(|s| skills.contains(&s)));
+            o.source_problem
+                .or_else(|| failed.into_iter().find_map(|p| p.problem.clone()))
+                .or_else(|| o.removal_confirmation.map(|p| format!("It waits for the user, in Library: {}", p.message)))
+                .or_else(|| o.not_removed.into_iter().next())
         }
-    })
+    };
+    Ok((done, left))
 }
 
 /// Lists a folder, saying nothing of any skill yet, or takes it off the list

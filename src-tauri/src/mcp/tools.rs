@@ -4,9 +4,9 @@
 //! session's context once, so each description says what a model needs to
 //! call it and no more; `luna_guide_get` has the rest, by topic. A caller is
 //! offered only what it may use: a lead, whose reach stops at the sessions
-//! under it, gets no `scope` and neither tool that reaches the person or the
-//! PC (`tools_for`). Offering is not the check: the dispatch refuses them all
-//! the same.
+//! under it, gets no `scope` and no tool that reaches the person, the PC or
+//! Luna's settings (`tools_for`). Offering is not the check: the dispatch
+//! refuses them all the same.
 
 use super::guide::TOPICS;
 use crate::agents;
@@ -30,7 +30,10 @@ pub(super) const REMOVED: [&str; 12] = [
 ];
 
 /// The tools only a person's chat may call (dispatch.rs `persons_chat_only`).
-pub(super) const PERSONS_ONLY: [&str; 2] = ["luna_notification_send", "luna_power_set"];
+pub(super) const PERSONS_ONLY: [&str; 4] = ["luna_notification_send", "luna_power_set", SETTINGS_GET, SETTING_SET];
+
+const SETTINGS_GET: &str = "luna_settings_get";
+const SETTING_SET: &str = "luna_setting_set";
 
 /// Every tool, as a person's chat is offered them: what a call's arguments are
 /// held to (args.rs) and what an error names, whoever made the call.
@@ -45,9 +48,18 @@ pub(super) fn tools_as(persons: bool) -> Value {
     for_target(persons, crate::core_volume::root().is_some())
 }
 
-pub(super) const NATIVE: [&str; 2] = ["luna_library_incoming_list", "luna_library_incoming_decide"];
+pub(super) const NATIVE: [&str; 4] = ["luna_library_incoming_list", "luna_library_incoming_decide", SETTINGS_GET, SETTING_SET];
 pub(super) fn available(name: &str, guest: bool) -> bool {
     !guest || !NATIVE.contains(&name)
+}
+
+/// Whether a caller hears of a tool, in its list and in the guide: one there
+/// is where it runs, for such a session, and that the person has not turned
+/// off. What refuses a call is the dispatch.
+pub(super) fn offered(name: &str, persons: bool, guest: bool) -> bool {
+    available(name, guest)
+        && (persons || !PERSONS_ONLY.contains(&name))
+        && (![SETTINGS_GET, SETTING_SET].contains(&name) || super::settings::on())
 }
 
 pub(super) fn for_target(persons: bool, guest: bool) -> Value {
@@ -74,8 +86,7 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
     // (dispatch.rs `keyed`); the guide says so, once for the three.
     let key = json!({ "type": "string" });
     // A lead's list names no tool it is not offered, its guide topics included.
-    let topics: Vec<&str> =
-        TOPICS.iter().map(|(topic, _)| *topic).filter(|t| available(t, guest) && (persons || !PERSONS_ONLY.contains(t))).collect();
+    let topics: Vec<&str> = TOPICS.iter().map(|(topic, _)| *topic).filter(|t| offered(t, persons, guest)).collect();
     let mut list = json!([
         {
             "name": "luna_session_list",
@@ -288,10 +299,23 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
             "inputSchema":s(json!({"id":string,"decision":{"type":"string","enum":["accept","reject"]}}),&["id","decision"]),
             "annotations":ends,"_meta":rare
         }));
+        all.push(json!({
+            "name":SETTINGS_GET,
+            "description":"Luna's settings on This PC: rows of name, value and change (now: luna_setting_set; window: only the user, in Luna; now to take away, window to give: either). Skills' accounts and roles, CLI versions and power too. names: only these, or a prefix.",
+            "inputSchema":s(json!({"names":strings}),&[]),"annotations":reads,"_meta":rare
+        }));
+        let value = json!({"anyOf":[{"type":"boolean"},{"type":"integer"},{"type":"string"},strings]});
+        all.push(json!({
+            "name":SETTING_SET,
+            "description":"Changes settings, all or none, at once. Only what the user asked for, and only rows whose change starts with now; one that would give more is refused. was: the value as you read it.",
+            "inputSchema":s(json!({"changes":{"type":"array","minItems":1,"maxItems":20,"items":
+                s(json!({"name":string,"was":value,"value":value}),&["name","was","value"])}}),&["changes"]),
+            "annotations":acts,"_meta":rare
+        }));
     }
-    if let (false, Some(all)) = (persons, list.as_array_mut()) {
-        all.retain(|t| !PERSONS_ONLY.iter().any(|n| t["name"] == *n));
-        for t in all.iter_mut() {
+    if let Some(all) = list.as_array_mut() {
+        all.retain(|t| t["name"].as_str().is_some_and(|name| offered(name, persons, guest)));
+        for t in all.iter_mut().filter(|_| !persons) {
             if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {
                 props.remove("scope");
             }
@@ -327,9 +351,11 @@ pub(super) fn tools_for(caller: &str) -> Value {
 mod tests {
     use super::*;
 
-    const RARE: [&str; 11] = [
+    const RARE: [&str; 13] = [
         NATIVE[0],
         NATIVE[1],
+        NATIVE[2],
+        NATIVE[3],
         "luna_run_list",
         "luna_account_get",
         "luna_account_list",
@@ -366,7 +392,7 @@ mod tests {
                 assert_eq!(tool["_meta"], json!({ "anthropic/alwaysLoad": false }));
                 assert!(super::super::guide::guide_for_target(Some(name), persons, true).unwrap().starts_with("## The Library"));
             }
-            for name in NATIVE {
+            for name in ["luna_library_incoming_list", "luna_library_incoming_decide", "luna_settings_get", "luna_setting_set"] {
                 assert!(!guest.to_string().contains(name));
                 assert!(!available(name, true));
                 assert!(available(name, false));
@@ -388,7 +414,7 @@ mod tests {
     fn a_chat_gets_every_tool_and_only_the_rare_ones_deferred() {
         let list = tools_as(true);
         assert_eq!(list, tools());
-        assert_eq!(names_in(&list).len(), 21);
+        assert_eq!(names_in(&list).len(), 23);
         for t in list.as_array().unwrap() {
             let name = t["name"].as_str().unwrap();
             if RARE.contains(&name) {
@@ -400,7 +426,7 @@ mod tests {
         assert!(list.to_string().contains("scope all"));
     }
 
-    /// A lead is offered the tools it may use: neither of a person's chat's
+    /// A lead is offered the tools it may use: none of a person's chat's
     /// own, and no word of a scope, in a schema, a description or a topic.
     #[test]
     fn a_lead_gets_no_persons_tool_and_no_scope() {
@@ -519,6 +545,6 @@ mod tests {
         assert!(arguments_fit("luna_session_list", &json!({ "scope": "all" }), false).is_ok());
         assert!(arguments_fit("luna_guide_get", &json!({ "topic": "luna_power_set" }), false).is_ok());
         assert!(arguments_fit("luna_power_set", &json!({ "action": "cancel" }), false).is_ok());
-        assert!(!names_as(false).iter().any(|n| PERSONS_ONLY.contains(&n.as_str())) && names_as(true).len() == 21);
+        assert!(!names_as(false).iter().any(|n| PERSONS_ONLY.contains(&n.as_str())) && names_as(true).len() == 23);
     }
 }

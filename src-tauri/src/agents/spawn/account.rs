@@ -249,13 +249,15 @@ pub fn agent_blocked_accounts() -> Vec<String> {
 pub fn set_agent_account(provider: Provider, name: String, allowed: bool) -> Result<Vec<String>, String> {
     crate::accounts::validate_name(&name)?;
     let key = format!("{}/{}", provider.as_str(), name);
-    crate::settings::update(|s| {
-        s.agent_blocked_accounts.retain(|k| k != &key);
-        if !allowed {
-            s.agent_blocked_accounts.push(key.clone());
-        }
-    })?;
+    crate::settings::update(|s| open_account(s, &key, allowed))?;
     Ok(crate::settings::get().agent_blocked_accounts)
+}
+
+pub(crate) fn open_account(s: &mut crate::settings::Settings, key: &str, open: bool) {
+    s.agent_blocked_accounts.retain(|k| k != key);
+    if !open {
+        s.agent_blocked_accounts.push(key.into());
+    }
 }
 
 #[cfg(test)]

@@ -443,6 +443,24 @@ impl Vitals {
         self.take_blocked(blocked, cx);
     }
 
+    /// Asked at each poll, and as soon as a chat changed them.
+    pub fn read_blocked(&mut self, cx: &mut Context<Self>) {
+        if !self.core_up(cx) {
+            return;
+        }
+        let scope = Attachment::capture(&self.host);
+        let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
+        self.blocked_lookup = Some(cx.spawn(async move |this, cx| {
+            if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
+                let _ = this.update(cx, |this, cx| {
+                    if scope.ensure_current().is_ok() {
+                        this.take_blocked(blocked, cx);
+                    }
+                });
+            }
+        }));
+    }
+
     fn take_blocked(&mut self, blocked: Vec<String>, cx: &mut Context<Self>) {
         if self.blocked != blocked {
             self.blocked = blocked;
@@ -802,17 +820,7 @@ impl Vitals {
                     return;
                 }
                 let Ok(todo) = this.update(cx, |this, cx| {
-                    let scope = scope.clone();
-                    let answer = scope.call(cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
-                    this.blocked_lookup = Some(cx.spawn(async move |this, cx| {
-                        if let Some(blocked) = answer.await.ok().and_then(|list| serde_json::from_value(list).ok()) {
-                            let _ = this.update(cx, |this, cx| {
-                                if scope.ensure_current().is_ok() {
-                                    this.take_blocked(blocked, cx);
-                                }
-                            });
-                        }
-                    }));
+                    this.read_blocked(cx);
                     this.accounts.iter().map(|a| (a.provider, a.path.clone())).collect::<Vec<_>>()
                 }) else {
                     return;

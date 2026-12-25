@@ -119,6 +119,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("helper_settings", Lane::Call),
     ("set_max_helpers", Lane::Call),
     ("set_delegate_auto_compact_tokens", Lane::Call),
+    ("set_agent_settings", Lane::Call),
     ("agent_blocked_accounts", Lane::Call),
     ("set_agent_account", Lane::Call),
     ("codex_trusted_roots", Lane::Call),
@@ -474,6 +475,7 @@ pub fn dispatch_as(
         "helper_settings" => call!(ok args, agents::spawn::helper_settings),
         "set_max_helpers" => call!(res args, agents::spawn::set_max_helpers, n: u32),
         "set_delegate_auto_compact_tokens" => call!(res args, agents::spawn::set_delegate_auto_compact_tokens, tokens: u32),
+        "set_agent_settings" => call!(res args, agents::spawn::set_agent_settings, on: bool),
         "agent_blocked_accounts" => call!(ok args, agents::spawn::account::agent_blocked_accounts),
         "set_agent_account" => {
             call!(res args, agents::spawn::account::set_agent_account, provider: Provider, name: String, allowed: bool)

@@ -29,6 +29,84 @@ fn power_is_known(f: &mut Fixture<'_>) {
     tell(f, status_event::POWER_STATE, json!({ "keepAwake": true, "holding": false }));
 }
 
+/// Else its next click would send the old value back over the chat's.
+#[gpui::test]
+fn an_open_page_reads_again_what_a_chat_changed(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let s = on(&mut f, Page::Helpers);
+    f.host.answer(cmd::HELPER_SETTINGS, json!({ "maxHelpers": 4, "min": 1, "max": 64, "delegateAutoCompactTokens": 0 }));
+    f.host.answer(cmd::COPY_ON_SELECT, json!("on"));
+    tell(&mut f, crate::event::SETTINGS_CHANGED, Value::Null);
+    assert_eq!(s.read_with(f.cx, |v, _| v.copy_on_select.clone()).as_deref(), Some("on"));
+    hit(&mut f, "settings-helpers-dec");
+    assert_eq!(f.calls(cmd::SET_MAX_HELPERS), [json!({ "n": 3 })]);
+
+    let mut library = open(cx);
+    library.library();
+    let before = library.calls(cmd::LIBRARY_OVERVIEW).len();
+    tell(&mut library, crate::event::SETTINGS_CHANGED, Value::Null);
+    assert_eq!(library.calls(cmd::LIBRARY_OVERVIEW).len(), before + 1);
+
+    let mut accounts = open(cx);
+    let panel = accounts.accounts();
+    accounts.host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"]));
+    tell(&mut accounts, crate::event::SETTINGS_CHANGED, Value::Null);
+    assert_eq!(panel.read_with(accounts.cx, |v, _| v.blocked.clone()), Some(vec!["claude/work".to_owned()]));
+    let asked = accounts.calls(cmd::AGENT_BLOCKED_ACCOUNTS).len();
+    accounts.cx.simulate_keystrokes("escape");
+    tell(&mut accounts, crate::event::SETTINGS_CHANGED, Value::Null);
+    assert_eq!(accounts.calls(cmd::AGENT_BLOCKED_ACCOUNTS).len(), asked + 1, "the status bar marks them too, with no page open");
+}
+
+/// The core answers in no order: a look from before the click is not shown
+/// over what the click set.
+#[gpui::test]
+fn a_look_that_a_click_overtook_is_taken_again(cx: &mut TestAppContext) {
+    let helpers = |n: u32| json!({ "maxHelpers": n, "min": 1, "max": 64, "delegateAutoCompactTokens": 0 });
+    let mut f = open(cx);
+    let s = on(&mut f, Page::Helpers);
+    let shown = |f: &mut Fixture<'_>| s.read_with(f.cx, |v, _| v.helpers.as_ref().map(|h| h.max_helpers));
+    f.host.defer(cmd::HELPER_SETTINGS);
+    tell(&mut f, crate::event::SETTINGS_CHANGED, Value::Null);
+    f.host.answer(cmd::SET_MAX_HELPERS, helpers(7));
+    hit(&mut f, "settings-helpers-dec");
+    assert_eq!(shown(&mut f), Some(7));
+    assert!(f.host.resolve(cmd::HELPER_SETTINGS, Ok(helpers(20))));
+    f.cx.run_until_parked();
+    assert_eq!(shown(&mut f), Some(7), "the old number is not shown");
+    assert!(f.host.resolve(cmd::HELPER_SETTINGS, Ok(helpers(6))), "and it is asked for again");
+    f.cx.run_until_parked();
+    assert_eq!(shown(&mut f), Some(6));
+
+    let mut f = open(cx);
+    let panel = f.library();
+    let library = panel.read_with(f.cx, |v, _| v.library.clone());
+    let looks = |f: &Fixture<'_>| f.calls(cmd::LIBRARY_OVERVIEW).len();
+    let before = looks(&f);
+    f.host.defer(cmd::LIBRARY_OVERVIEW);
+    tell(&mut f, crate::event::SETTINGS_CHANGED, Value::Null);
+    assert_eq!(looks(&f), before + 1);
+    // Answered first, and with no overview.
+    f.host.answer(cmd::LIBRARY_SET_ACCOUNTS, Value::Null);
+    let click = json!({ "skill": "review", "accounts": [] });
+    library.update(f.cx, |l, cx| l.run(cmd::LIBRARY_SET_ACCOUNTS, click, cx).detach());
+    f.cx.run_until_parked();
+    assert!(f.host.resolve(cmd::LIBRARY_OVERVIEW, Ok(json!({}))));
+    f.cx.run_until_parked();
+    assert_eq!(looks(&f), before + 2);
+}
+
+/// Its chats have no such tools, whatever this window starts with.
+#[gpui::test]
+fn an_older_core_has_no_switch_for_chats(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    on(&mut f, Page::Helpers);
+    assert!(drawn(&mut f, "settings-agent-settings"));
+    f.host.answer(cmd::HELPER_SETTINGS, json!({ "maxHelpers": 4, "min": 1, "max": 64, "delegateAutoCompactTokens": 0 }));
+    tell(&mut f, crate::event::SETTINGS_CHANGED, Value::Null);
+    assert!(drawn(&mut f, "settings-helpers-inc") && !drawn(&mut f, "settings-agent-settings"));
+}
+
 const BOX: char = 'b';
 
 /// One environment, `dev-box`, that runs and is connected.
@@ -111,6 +189,9 @@ fn every_switch_and_choice_of_settings_sends_its_own_command(cx: &mut TestAppCon
     hit(&mut f, "settings-delegate-compact-0");
     let sizes = f.calls(cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS);
     assert_eq!(sizes, [json!({ "tokens": 450_000 }), json!({ "tokens": 400_000 }), json!({ "tokens": 0 })]);
+    hit(&mut f, "settings-agent-settings");
+    hit(&mut f, "settings-agent-settings");
+    assert_eq!(f.calls(cmd::SET_AGENT_SETTINGS), [json!({ "on": false }), json!({ "on": true })]);
 
     hit(&mut f, "settings-page-trust");
     hit(&mut f, "settings-trust-codex-hooks");

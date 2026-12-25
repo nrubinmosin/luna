@@ -111,6 +111,15 @@ fn compact_says(tokens: u32) -> String {
     })
 }
 
+fn agent_settings_say(on: bool) -> String {
+    let text = if on {
+        "On: a chat with Luna tools can look up how Luna is set, and change it where that gives nobody more. The log has each change."
+    } else {
+        "Off: chats have no tool that looks up or changes how Luna is set."
+    };
+    with_switch(text, on, starts::AGENT_SETTINGS)
+}
+
 /// `here`: This PC, where the switch is for the Library's hooks too.
 fn hooks_say(on: bool, here: bool) -> String {
     let text = match (on, here) {
@@ -366,11 +375,27 @@ impl SettingsPanel {
             .child(self.most_row(helpers.as_ref(), d, cx))
             .child(self.compact_row(helpers.as_ref(), d, cx))
             .child(self.closed_row(d, cx));
-        vec![
+        let chats = helpers.as_ref().is_none_or(|h| h.agent_settings.is_some());
+        let chats = chats.then(|| self::card(p, "Chats on This PC").child(self.agent_settings_row(helpers.as_ref(), d, cx)));
+        let mut parts = vec![
             sentence(p, d.narrow, &say).into_any_element(),
-            ui::note(p, "The same in every place: Luna sends this to its environments.").into_any_element(),
+            ui::note(p, "Limits and closed accounts are the same in every place: Luna sends them to its environments.").into_any_element(),
             card.into_any_element(),
-        ]
+        ];
+        parts.extend(chats.map(IntoElement::into_any_element));
+        parts
+    }
+
+    fn agent_settings_row(&self, helpers: Option<&HelperSettings>, d: &Draw<'_>, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let on = helpers.and_then(|h| h.agent_settings);
+        let about = on.map_or_else(|| self.not_known(cx), agent_settings_say);
+        let flip = self.act(cx, move |v, _, cx| {
+            if let Some(on) = on {
+                v.set_agent_settings(!on, cx);
+            }
+        });
+        let control = self.stop(ui::switch("settings-agent-settings", d.p, on.unwrap_or_default(), on.is_some(), flip), on.is_some());
+        ui::setting_row("settings-agent-settings-row", d.p, d.tips, "Let chats read and change Luna's settings", about, control)
     }
 
     fn most_row(&self, helpers: Option<&HelperSettings>, d: &Draw<'_>, cx: &Context<Self>) -> impl IntoElement + use<> {

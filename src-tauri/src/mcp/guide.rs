@@ -6,14 +6,14 @@
 //! may call: a lead's index names no such tool, and its sections drop the
 //! lines that do (`guide_text_as`).
 
-use super::tools::PERSONS_ONLY;
+use super::tools::{offered, PERSONS_ONLY};
 
 /// The guide: an opening, then `## ` sections, each the answer to some topics.
 pub(super) const GUIDE: &str = include_str!("../luna_guide.md");
 
 /// Each topic `luna_guide_get` takes, and the title of the section of the guide
 /// that answers it.
-pub(super) const TOPICS: [(&str, &str); 25] = [
+pub(super) const TOPICS: [(&str, &str); 27] = [
     ("luna_session_list", "Sessions"),
     ("luna_session_get", "Sessions"),
     ("luna_session_stop", "Sessions"),
@@ -38,6 +38,8 @@ pub(super) const TOPICS: [(&str, &str); 25] = [
     ("luna_library_list", "The Library"),
     ("luna_library_get", "The Library"),
     ("luna_library_propose", "The Library"),
+    ("luna_settings_get", "Settings"),
+    ("luna_setting_set", "Settings"),
     ("moving", "Moving to another account"),
 ];
 
@@ -68,19 +70,15 @@ pub(super) fn guide_text_as(topic: Option<&str>, persons: bool) -> Result<String
 }
 
 pub(super) fn guide_for_target(topic: Option<&str>, persons: bool, guest: bool) -> Result<String, String> {
-    let offered: Vec<&str> = TOPICS
-        .iter()
-        .map(|(topic, _)| *topic)
-        .filter(|t| super::tools::available(t, guest) && (persons || !PERSONS_ONLY.contains(t)))
-        .collect();
+    let offered: Vec<&str> = TOPICS.iter().map(|(topic, _)| *topic).filter(|t| offered(t, persons, guest)).collect();
     let sections = sections();
     let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) else {
         let groups: Vec<String> = sections
             .iter()
-            .map(|(title, _)| {
+            .filter_map(|(title, _)| {
                 let topics: Vec<&str> =
                     TOPICS.iter().filter(|(topic, section)| section == title && offered.contains(topic)).map(|(topic, _)| *topic).collect();
-                format!("{title}: {}", topics.join(", "))
+                (!topics.is_empty()).then(|| format!("{title}: {}", topics.join(", ")))
             })
             .collect();
         return Ok(format!("Pick a topic:\n{}", groups.join("\n")));
@@ -89,7 +87,7 @@ pub(super) fn guide_for_target(topic: Option<&str>, persons: bool, guest: bool) 
     let text = title.and_then(|title| sections.iter().find(|(t, _)| *t == title).map(|(_, text)| *text));
     let text = text.ok_or_else(|| format!("no topic {topic:?}; the topics: {}", offered.join(", ")))?;
     let mut answer = if persons { text.to_owned() } else { without_persons_tools(text) };
-    if super::tools::NATIVE.contains(&topic) {
+    if topic.starts_with("luna_library_incoming_") {
         answer.push_str("\n- Library edits from guests wait on This PC. The list includes untrusted diffs. A decision requests a window review. Only an operator click can accept. Requests expire in 120s. Edits stay queued.");
     }
     Ok(answer)

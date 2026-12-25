@@ -164,6 +164,7 @@ their usual CLI settings.
 | `luna_session_answer` with `allow`, or on a CLI's own list | descendants only, whatever mode either runs in |
 | `luna_session_spawn` | a background helper in the mode it names or the effective default, never in, below or above the data dir (links resolved, a worktree's project folder checked too: `agents/admission.rs`); what a Codex one asks comes to its caller |
 | `luna_notification_send`, `luna_power_set` | a person's chat only (`persons_chat_only`): a helper's word reaches the person through the chat above it |
+| `luna_settings_get`, `luna_setting_set` | a person's chat on This PC only, while **Let chats read and change Luna's settings** is on (`mcp/settings.rs`, `mcp/settings/set.rs`, [ADR-0050](../adr/0050-a-chat-gives-nothing-without-a-click.md)). A call's changes are made all or none, by one write, each against the value the chat read; one that would give anybody more than now is refused, whoever calls. An open page of the window reads again (`settings://changed`) |
 
 Every descendant is a background helper: a chat the window runs has no parent,
 so no agent interrupts, stops, deletes or approves for it.

@@ -1,6 +1,8 @@
 # ADR-0025: A helper reaches only its own subtree
 
-- **Status:** Accepted; narrows the accepted risk R1 of the
+- **Status:** Accepted, amended by
+  [ADR-0050](0050-a-chat-gives-nothing-without-a-click.md): the tools for
+  Luna's settings are a person's chat's too; narrows the accepted risk R1 of the
   [threat model](../security/threat-model.md#8-accepted-risks) and the reach
   [ADR-0012](0012-agents-over-mcp-with-notices.md) gave every tooled session
 - **Date:** 2026-11-13
