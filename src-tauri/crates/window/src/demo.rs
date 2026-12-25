@@ -368,7 +368,7 @@ impl Scene {
                 json!([{"serial":1,"id":"0123456789abcdef0123456789abcdef","name":"work","phase":"replacing","result":null}]),
             );
         }
-        if matches!(self.name, "settings-trust" | "settings-trust-browser" | "settings-updates-environments") {
+        if matches!(self.name, "settings-trust" | "settings-trust-browser" | "settings-updates-environments" | "settings-back-stopped") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
@@ -570,6 +570,7 @@ impl Scene {
                     | "settings-trust"
                     | "settings-trust-browser"
                     | "settings-updates-environments"
+                    | "settings-back-stopped"
             )
         {
             let guest = FakeHost::new();
@@ -676,7 +677,8 @@ impl Scene {
             } else {
                 guest.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
             }
-            if matches!(self.name, "settings-updates-environments" | "accounts-targets" | "accounts-stopped" | "accounts-add-elsewhere") {
+            let clis = matches!(self.name, "settings-updates-environments" | "settings-back-stopped");
+            if clis || matches!(self.name, "accounts-targets" | "accounts-stopped" | "accounts-add-elsewhere") {
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
                 *stopped.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
@@ -684,7 +686,7 @@ impl Scene {
                 stopped.answer(cmd::WINDOW_STATE, kept(&Default::default()));
                 mailbox.attachment(2, "staging".into(), stopped);
             }
-            if self.name.starts_with("environments") || self.name == "settings-updates-environments" {
+            if self.name.starts_with("environments") || clis {
                 crate::panels::demo::clis(&guest);
                 guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
             }

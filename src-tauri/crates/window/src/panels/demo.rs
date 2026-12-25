@@ -467,6 +467,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
         ("settings-restart", vec!["panel settings", "page updates", "settings-ask restart"]),
         ("settings-back", vec!["panel settings", "page updates", "settings-ask claude"]),
+        ("settings-back-stopped", vec!["panel settings", "page updates", "settings-ask claude staging"]),
         ("settings-updates-environments", vec!["panel settings", "page updates"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),

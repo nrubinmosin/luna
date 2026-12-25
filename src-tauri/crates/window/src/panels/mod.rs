@@ -956,7 +956,7 @@ pub(crate) fn describe(cx: &App) -> String {
 /// (Check a session), `library-hook <action> [text]` (view/hooks.rs),
 /// `shared-hook <action> [text]` (view/shared.rs),
 /// `library-page-end`, `library-confirm-layout`, `library-edit <n>` (Review's nth), `compare <system text>`,
-/// `page <key>`, `settings-ask restart|accounts-root|claude|codex` (a
+/// `page <key>`, `settings-ask restart|accounts-root|claude|codex [environment]` (a
 /// question of Settings put up), `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `yes` (the library's question up), and

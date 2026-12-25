@@ -167,6 +167,9 @@ a newer one is out.
 versions, and then says what it did or why it did nothing, in the core's words.
 If the current version is no longer the one you saw (a check installed another),
 it says so and the versions on the page are read again; look and press it again.
+If the environment you were asked about stops or is removed before you answer,
+or Luna's connection to it is lost or made anew, the question says so and
+changes nothing.
 Running sessions keep their version ([updates](updates.md#the-clis)). For an
 environment, see [its CLIs](updates.md#the-clis-of-a-docker-environment).
 

@@ -141,7 +141,7 @@ impl Store {
         self.rows().iter().find(|row| row.id == id)
     }
 
-    pub(super) fn named(&self, name: &str) -> Option<&Environment> {
+    pub(crate) fn named(&self, name: &str) -> Option<&Environment> {
         self.rows().iter().find(|row| row.name == name)
     }
 

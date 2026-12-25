@@ -304,8 +304,29 @@ fn a_pass_is_followed_where_it_runs(cx: &mut TestAppContext) {
     assert_eq!(phases(&mut f), ("downloading".into(), "idle".into()));
 }
 
+/// What a question about `dev-box` says once its ground is gone.
+const GONE: &str =
+    "dev-box, or Luna's connection to it, is no longer as it was when you were asked, so nothing is changed there. Look at it again.";
+
+/// The question up about a CLI of `dev-box`, once `dev-box` is gone from
+/// under it: it says so, and there is only a way out. Nothing is asked of a
+/// core.
+fn gone_from_under(f: &mut Fixture<'_>, s: &Entity<SettingsPanel>, guest: &FakeHost, cli: &str) {
+    let (title, body) = asked(f, s).expect("the question stays, and says why");
+    assert!(title.starts_with(&format!("Go back to {cli} ")), "{title}");
+    assert_eq!(body, GONE);
+    // A click that was on its way as it went.
+    s.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
+    f.cx.run_until_parked();
+    assert_eq!(asked(f, s).map(|(_, body)| body).as_deref(), Some(GONE));
+    assert!(!drawn(f, "settings-ask-yes"));
+    hit(f, "settings-ask-no");
+    assert_eq!(asked(f, s), None);
+    assert_eq!((done(guest), done(&f.host)), ((vec![], vec![]), (vec![], vec![])));
+}
+
 /// An environment that stops while the page is open: its versions and buttons
-/// go, and a question about it does nothing, there or on This PC.
+/// go, and a question about it says that it is gone.
 #[gpui::test]
 fn an_environment_that_stops_takes_its_buttons_with_it(cx: &mut TestAppContext) {
     let (mut f, guest, id) = with_environment(cx);
@@ -314,15 +335,101 @@ fn an_environment_that_stops_takes_its_buttons_with_it(cx: &mut TestAppContext) 
     let (check, back): (&'static str, &'static str) = (Box::leak(check.into()), Box::leak(back.into()));
     assert!(drawn(&mut f, check) && drawn(&mut f, back));
     hit(&mut f, back);
-    assert!(asked(&mut f, &s).is_some());
+    assert!(asked(&mut f, &s).unwrap().1.starts_with("On dev-box. "));
     guest_tells(&mut f, &guest, crate::event::CORE_STATE, json!({ "state": "stopped", "revision": 2 }));
     assert!(!drawn(&mut f, check) && !drawn(&mut f, back));
     assert!(drawn(&mut f, Box::leak(format!("settings-cli-claude-{id}-start").into())), "Start is there instead");
-    if asked(&mut f, &s).is_some() {
-        hit(&mut f, "settings-ask-yes");
-    }
-    assert_eq!((done(&guest), done(&f.host)), ((vec![], vec![]), (vec![], vec![])));
+    gone_from_under(&mut f, &s, &guest, "Claude Code");
     assert!(drawn(&mut f, "settings-cli-check-claude"), "This PC's stay");
+}
+
+/// Lost, and there again before the answer: what the person was asked about
+/// was read before, so it is not gone back from. Asked anew, it is.
+#[gpui::test]
+fn a_way_back_asked_about_before_contact_was_lost_is_asked_about_again(cx: &mut TestAppContext) {
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    let back = format!("settings-cli-rollback-claude-{id}");
+    hit(&mut f, &back);
+    let state = |state: &str, revision: u64| json!({ "state": state, "core": crate::demo::core(), "revision": revision });
+    guest_tells(&mut f, &guest, crate::event::CORE_STATE, state("down", 2));
+    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    guest.reconnect(3);
+    guest_tells(&mut f, &guest, crate::event::CORE_STATE, state("up", 3));
+    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    hit(&mut f, &back);
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!((done(&guest).1.len(), done(&f.host).1.len()), (1, 0));
+}
+
+/// The link goes, or is another, before the window hears of it: the click
+/// that comes between the two is not lost in silence either.
+#[gpui::test]
+fn a_way_back_clicked_before_the_window_hears_of_the_lost_link_says_so(cx: &mut TestAppContext) {
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    let back = format!("settings-cli-rollback-claude-{id}");
+    let tells = |f: &mut Fixture<'_>, state: &str, revision: u64| {
+        guest_tells(f, &guest, crate::event::CORE_STATE, json!({ "state": state, "core": crate::demo::core(), "revision": revision }));
+    };
+    let asks = |f: &mut Fixture<'_>| {
+        hit(f, &back);
+        assert!(asked(f, &s).unwrap().1.starts_with("On dev-box. "));
+    };
+    asks(&mut f);
+    guest.disconnect();
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    tells(&mut f, "down", 2);
+    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    guest.reconnect(3);
+    tells(&mut f, "up", 3);
+
+    asks(&mut f);
+    guest.reconnect(4);
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    tells(&mut f, "up", 4);
+    gone_from_under(&mut f, &s, &guest, "Claude Code");
+}
+
+/// The list read again takes no ground away: once `dev-box` is in it as it
+/// was, the question is back and does what it says. Out of it, it is gone.
+#[gpui::test]
+fn a_way_back_outlives_a_reading_of_the_list_but_not_its_environment(cx: &mut TestAppContext) {
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    let back = format!("settings-cli-rollback-claude-{id}");
+    let list = crate::Host::call(&*f.host, cmd::ENVIRONMENT_LIST, json!({}));
+    let list = futures::executor::block_on(list).unwrap();
+    hit(&mut f, &back);
+    f.host.defer(cmd::ENVIRONMENT_LIST);
+    f.connect(2);
+    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    assert!(f.host.resolve(cmd::ENVIRONMENT_LIST, Ok(list)));
+    f.cx.run_until_parked();
+    assert!(asked(&mut f, &s).unwrap().1.starts_with("On dev-box. "));
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!((asked(&mut f, &s), done(&guest).1.len(), done(&f.host).1.len()), (None, 1, 0));
+
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    hit(&mut f, &format!("settings-cli-rollback-claude-{id}"));
+    f.host.answer(cmd::ENVIRONMENT_LIST, json!({ "revision": 2, "available": true, "canCreate": true, "environments": [] }));
+    f.connect(2);
+    gone_from_under(&mut f, &s, &guest, "Claude Code");
+}
+
+/// This PC's own question is not an environment's: it stays as it is.
+#[gpui::test]
+fn a_way_back_on_this_pc_does_not_go_by_an_environment(cx: &mut TestAppContext) {
+    let (mut f, guest, _) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    hit(&mut f, "settings-cli-rollback-claude");
+    guest_tells(&mut f, &guest, crate::event::CORE_STATE, json!({ "state": "stopped", "revision": 2 }));
+    assert!(asked(&mut f, &s).unwrap().1.starts_with("On This PC. "));
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!((done(&guest).1.len(), done(&f.host).1.len()), (0, 1));
 }
 
 #[gpui::test]

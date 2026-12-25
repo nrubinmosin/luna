@@ -55,6 +55,8 @@ pub(super) enum Ask {
 #[derive(Clone)]
 pub(super) struct RollBack {
     place: Place,
+    /// What the place was called as it was asked.
+    on: String,
     provider: Provider,
     from: String,
     to: String,
@@ -900,7 +902,26 @@ impl SettingsPanel {
         let Some(versions) = clis[slot(p)].versions.as_ref() else { return };
         let (Some(from), Some((to, None))) = (versions.current(), versions.back_to()) else { return };
         let (from, to) = (from.version.clone(), to.to_owned());
-        self.question_up(Ask::RollBack(Box::new(RollBack { place, provider: p, from, to, scope })), window, cx);
+        let row = place.as_ref().and_then(|id| self.environments.read(cx).row(id));
+        let on = row.map_or("This PC", |row| row.name.as_str()).to_owned();
+        self.question_up(Ask::RollBack(Box::new(RollBack { place, on, provider: p, from, to, scope })), window, cx);
+    }
+
+    /// Why Go back, asked about an environment, does nothing now: it was
+    /// asked over a connection that is gone or replaced, so what the person
+    /// saw may be too. The link can go before the window hears of it, so the
+    /// scope is asked as well. This PC's core is always there to answer, or
+    /// its link says why.
+    fn no_way_back(&self, back: &RollBack, cx: &App) -> Option<String> {
+        let id = back.place.as_ref()?;
+        let up = self.environments.read(cx).row(id).is_some_and(|row| self.guest(row, cx).is_ok());
+        let there = up && self.guest_clis.get(id).is_some_and(|guest| guest.scope.same(&back.scope)) && back.scope.ensure_current().is_ok();
+        let RollBack { on, .. } = back;
+        (!there).then(|| {
+            format!(
+                "{on}, or Luna's connection to it, is no longer as it was when you were asked, so nothing is changed there. Look at it again."
+            )
+        })
     }
 
     /// Puts a question over the page, which takes the keyboard from it.
@@ -927,16 +948,29 @@ impl SettingsPanel {
         }
     }
 
-    /// `settings-ask <question>`: the question its button asks.
+    /// `settings-ask <question>`: the question its button asks. Of a CLI,
+    /// `claude <environment>` asks there; of an environment that is not up,
+    /// as it was asked before.
     #[cfg(any(test, luna_test, feature = "shots"))]
     pub(crate) fn drive_ask(&mut self, which: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match which {
             "restart" => self.ask_restart(window, cx),
             "accounts-root" => self.question_up(Ask::AccountsRoot { own: false }, window, cx),
-            _ => match Provider::ALL.into_iter().find(|p| p.key() == which) {
-                Some(provider) => self.ask_roll_back_of(None, provider, window, cx),
-                None => return false,
-            },
+            _ => {
+                let (cli, on) = which.split_once(' ').unwrap_or((which, ""));
+                let Some(provider) = Provider::ALL.into_iter().find(|p| p.key() == cli) else { return false };
+                let place = self.environments.read(cx).named(on).map(|row| row.id.clone());
+                if place.is_none() && !on.is_empty() {
+                    return false;
+                }
+                if place.is_none() || self.cli_scope(&place).is_some() {
+                    self.ask_roll_back_of(place, provider, window, cx);
+                } else {
+                    let scope = Attachment::capture(&self.models.host);
+                    let (from, to) = ("2.1.330".into(), "2.1.328".into());
+                    self.question_up(Ask::RollBack(Box::new(RollBack { place, on: on.into(), provider, from, to, scope })), window, cx);
+                }
+            }
         }
         true
     }
@@ -1108,8 +1142,9 @@ impl SettingsPanel {
 
     fn yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.ask.take() {
-            Some(Ask::RollBack(back)) => self.roll_back(back.scope, back.place, back.provider, back.from, cx),
             // It says why instead, where it came to that as it was clicked.
+            Some(Ask::RollBack(back)) if self.no_way_back(&back, cx).is_some() => self.ask = Some(Ask::RollBack(back)),
+            Some(Ask::RollBack(back)) => self.roll_back(back.scope, back.place, back.provider, back.from, cx),
             Some(Ask::Restart { revision }) if self.no_restart(revision, cx).is_some() => self.ask = Some(Ask::Restart { revision }),
             Some(Ask::Restart { revision }) => self.models.restart_core_at(revision, cx),
             Some(Ask::AccountsRoot { own: true }) => self.set_accounts_root(String::new(), cx),
@@ -1122,14 +1157,16 @@ impl SettingsPanel {
     fn question(&self, ask: &Ask, cx: &Context<Self>) -> Confirm {
         let (title, body, yes, danger) = match ask {
             Ask::RollBack(back) => {
-                let RollBack { place, provider, from, to, .. } = &**back;
-                let row = place.as_ref().and_then(|id| self.environments.read(cx).row(id));
-                let on = row.map_or("This PC", |row| row.name.as_str());
+                let RollBack { on, provider, from, to, .. } = &**back;
+                let title = format!("Go back to {} {to}?", provider.label());
+                if let Some(why) = self.no_way_back(back, cx) {
+                    return self.notice(title, why, cx);
+                }
                 let body = format!(
                     "On {on}. Sessions already running keep the version they run; the next ones start on {to}. {from} is not installed again. When a \
                      newer one is out, Luna takes that."
                 );
-                (format!("Go back to {} {to}?", provider.label()), body, "Go back", false)
+                (title, body, "Go back", false)
             }
             Ask::Restart { revision } => {
                 let title = "Restart what runs your sessions?".into();
@@ -1161,7 +1198,7 @@ impl SettingsPanel {
     }
 
     /// A question there is nothing left to say yes to: `why`, and a way out.
-    fn notice(&self, title: String, why: &'static str, cx: &Context<Self>) -> Confirm {
+    fn notice(&self, title: String, why: impl Into<SharedString>, cx: &Context<Self>) -> Confirm {
         Confirm { title: title.into(), body: why.into(), yes: Default::default(), danger: false, on_yes: None, on_no: self.no(cx) }
     }
 

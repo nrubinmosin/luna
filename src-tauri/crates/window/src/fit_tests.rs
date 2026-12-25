@@ -287,6 +287,7 @@ const OPENS: &[Opens] = &[
     popup("settings-updates", "settings-update-install", "settings"),
     popup("settings-restart", "settings-ask-yes", "settings-ask"),
     popup("settings-back", "settings-ask-yes", "settings-ask"),
+    popup("settings-back-stopped", "settings-ask-no", "settings-ask"),
     popup("settings-updates-environments", "settings-open-environments", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-row-0-3", "accounts"),
