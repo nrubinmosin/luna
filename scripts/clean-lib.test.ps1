@@ -194,6 +194,9 @@ try {
     $left = & { function docker { $global:LASTEXITCODE = 0; 'luna-env-fixture' }; Remove-Finding $gone @() }
     if ($left -notmatch 'still exists') { throw "A volume back since the list: $left" }
     Assert-There "record/test-build/provision-$a/acceptance.json"
+    New-File "record/test-build/provision-$a/run-ledger.json"
+    $ledger = & { function docker { $global:LASTEXITCODE = 0 }; Find-Record }
+    if ($ledger.Delete -or $ledger.Why -notmatch 'environment-tests.ps1 -Clean') { throw "A run's ledger: $($ledger.Why)" }
 
     # The tests' temp folders, by the names their sources give; no other luna* goes.
     New-Item -ItemType Directory -Force (Join-Path $scratch 'source/src/deep') | Out-Null

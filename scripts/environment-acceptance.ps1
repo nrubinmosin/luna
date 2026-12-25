@@ -615,10 +615,10 @@ services:
     $evidence.composeProject = $composeProject
     Assert-Engine
     Guest @('/usr/bin/docker', 'compose', '-f', 'acceptance.yml', 'up', '--no-build', '--pull', 'never') 60 | Out-Null
-    Save-AcceptanceWorkloadReceipt -Required
+    Save-AcceptanceWorkloadReceipt
     if ((Guest @('/usr/bin/cat', "$root/projects/acceptance-bind/result")) -cne "$nonce$nonce") { throw 'Compose child did not read both project binds' }
     Record-Acceptance 'composeRelativeAndAbsoluteProjectsBinds'
-    Remove-AcceptanceWorkload -KeepReceipt
+    Remove-AcceptanceWorkload
 }
 
 function Get-GuestControlProcess {

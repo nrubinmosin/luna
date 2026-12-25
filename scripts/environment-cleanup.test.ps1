@@ -88,132 +88,70 @@ $nativeReply = $true
 $nativePresent = $true
 Must-Refuse { Stop-NativeFixture } 'No verified idle stop'
 
-function Assert-Engine {}
-function Remove-AcceptanceWorkload { throw 'invalid workload receipt' }
-function Checkpoint { throw 'invalid checkpoint' }
-function Record-Acceptance($Name, $Value = $true) { $recorded[$Name] = $Value }
-function Docker-Checked([string[]]$Arguments, [int]$Seconds, [switch]$AllowFailure) {
-    $script:calls.Add(($Arguments -join ' '))
-    switch ($Arguments[0..1] -join ' ') {
-        'container inspect' {
-            @{ Id = $registryContainer; Image = $registryImage; Mounts = @(); Config = @{ Labels = @{ $testLabel = $nonce } }; Name = "/$registryName" } |
-                ConvertTo-Json -Depth 4 -Compress
-        }
-        'container rm' {}
-        'image inspect' {
-            @{ Code = 0; Out = (@{ Id = $Arguments[-1]; Config = @{ Labels = @{ $testLabel = $nonce } } } | ConvertTo-Json -Depth 4 -Compress) }
-        }
-        'image rm' {}
-        'image ls' { if ($Arguments[-1] -ceq "reference=$registryTag") { "sha256:$('c' * 64)" } }
-        'volume ls' {
-            if ($Arguments[-1] -ceq "name=^$foreign$") { throw 'foreign volume query failed' }
-            $volume
-        }
-        default { throw "Unexpected Docker command: $Arguments" }
-    }
-}
-
-$Case = 'EndToEnd'
-$stage = $PSScriptRoot
-$registry = $PSCommandPath # Exists, but the mocked checkpoint is broken.
-$registryName = 'registry-test'
-$registryTag = 'env-image-fixture:registry-test'
-$registryContainer = 'b' * 64
-$registryImage = "sha256:$('c' * 64)"
-$imageId = "sha256:$('d' * 64)"
-$image = 'env-luna:provision-test'
-$Sidecar = $false
-$volume = 'p-test'
-$foreign = 'foreign-test'
-$suffix = '-luna-test'
-$nonce = 'a' * 32
-$testLabel = 'fixture-label'
-$partialId = $updateImageId = $updateTag = $fixtureTag = $null
-$evidence = @{ composeProject = 'acceptance-test' }
-$recorded = @{}
-$calls = [Collections.Generic.List[string]]::new()
-$cleanup = [Collections.Generic.List[string]]::new()
-$retainedVolumes = [Collections.Generic.List[string]]::new()
-$retainedImages = [Collections.Generic.List[string]]::new()
-
+# The core's refusal right after a failure is asked again, no other answer.
 & {
-    Set-StrictMode -Version Latest
-    $evidence = [ordered]@{ assertions = [ordered]@{}; backend = 'fixture'; kernel = 'fixture' }
-    # An early failure has neither a Compose project nor a creation receipt.
-    Must-Refuse { Invoke-FixtureCleanup } 'invalid checkpoint'
-    if ($calls -cnotcontains "container rm -f $registryContainer" -or ($cleanup -join ' ') -match 'Compose|engine:') {
-        throw 'Missing Compose evidence blocked independent cleanup'
+    function Stop-NativeFixture { $script:tries++; if ($tries -le $refusals) { throw $answer } }
+    $answer = 'Provision test driver failed: fixture core 1234 refused the idle stop: busy'
+    $refusals = 2
+    $script:tries = 0
+    Stop-NativeFixtureWithin 30 1
+    if ($tries -ne 3) { throw "Not asked until it agreed: $tries" }
+    $refusals = [int]::MaxValue
+    Must-Refuse { Stop-NativeFixtureWithin 0 1 } 'refused the idle stop'
+    foreach ($answer in 'cannot prove fixture core 1234 is idle and of this build', 'No verified idle stop of the staged native core') {
+        $script:tries = 0
+        Must-Refuse { Stop-NativeFixtureWithin 30 1 } $answer
+        if ($tries -ne 1) { throw "Asked again: $answer" }
     }
-    $calls.Clear()
-    $cleanup.Clear()
-    $retainedVolumes.Clear()
-    Must-Refuse { Remove-ManagementFixtures } 'invalid checkpoint'
-    $evidence.assertions.confirmedRemoval = $true
-    Remove-ManagementFixtures
 }
 
-Must-Refuse { Invoke-FixtureCleanup } 'invalid checkpoint'
-foreach ($expected in "container rm -f $registryContainer", "image rm --no-prune $registryImage", "image rm --no-prune $imageId") {
-    if ($calls -cnotcontains $expected) { throw "Fault prevented independent cleanup: $expected" }
+# The run's own end: what stays fails a run that passed, and is kept for the
+# next one to look at.
+function Record-Acceptance($Name, $Value = $true) { $recorded[$Name] = $Value }
+function Clear-Run([string]$Folder, [switch]$Apply, [switch]$Idle) {
+    if ($Folder -cne $stage -or !$Apply) { throw 'Cleanup did not clear its own run' }
+    $asked.Add([bool]$Idle)
+    $stays
 }
-if ($recorded.cleanup.retainedVolumes -cnotcontains $volume -or ($recorded.cleanup.failures -join ' ') -notmatch 'foreign volume query failed') {
-    throw 'Volume inventory did not survive independent cleanup failures'
-}
-
-$registryImage = $registryContainer = $null
-$calls.Clear()
+function Save-RunLedger($Folder, $Ledger) { $saved.Add($Ledger.ended) }
+$SignedInHold = 'signed in'
+$stage = $PSScriptRoot
+$evidence = @{ backend = 'fixture'; kernel = 'fixture' }
+$recorded = @{}
+$asked = [Collections.Generic.List[bool]]::new()
+$saved = [Collections.Generic.List[bool]]::new()
+$cleanup = [Collections.Generic.List[string]]::new()
+$runLedger = @{ ended = $false }
+$Case = 'EndToEnd'
+$stays = @()
+Invoke-FixtureCleanup 3>$null
+if ($saved.Count -or $recorded.cleanup.left.Count) { throw 'A clean end left a word' }
+$stays = @('a volume left: No matching creation stamp')
+Must-Refuse { Invoke-FixtureCleanup 3>$null } 'No matching creation stamp'
+if (!$saved[0] -or $recorded.cleanup.left[0] -cne $stays[0]) { throw 'What stays was not written down' }
 $cleanup.Clear()
-Must-Refuse { Invoke-FixtureCleanup } 'tag retained'
-if ($recorded.cleanup.retainedImages -cnotcontains $registryTag -or ($calls | Where-Object { $_ -like "image rm*$registryTag*" })) {
-    throw 'Registry tag without an image ID was not inventoried safely'
+$Case = 'ProviderProbe'
+$stays = @('a volume left: signed in')
+$guest = @{ State = @{ Running = $true } }
+$registry = $PSCommandPath
+function Checkpoint { @{ image_id = 'image'; record = @{ id = 'probe'; containerId = 'guest' } } }
+function Assert-Container { $guest }
+function Driver($Command) {
+    if ($Command[0] -ceq 'status') { return @{ welcome = @{ sessions = $sessions } } }
+    if ($Command[0] -cne 'stop-idle') { throw 'Cleanup asked for an unsealed stop' }
+    $guest.State.Running = $false
 }
+$sessions = 1
+Must-Refuse { Invoke-FixtureCleanup 3>$null } 'active sessions'
+$cleanup.Clear()
+$sessions = 0
+Invoke-FixtureCleanup 3>$null
+$stays = @('a volume left: No matching creation stamp; signed in')
+Must-Refuse { Invoke-FixtureCleanup 3>$null } 'No matching creation stamp; signed in'
+$cleanup.Clear()
+if ("$asked" -cne 'False False False True True') { throw "Only a guest stopped idle gives up a probe's things: $asked" }
 
 function Until($What, [scriptblock]$Ready) { if (!(& $Ready)) { throw "Timed out waiting for $What" } }
-& {
-    Set-StrictMode -Version Latest
-    $owner = 'owner'
-    $flavor = 'flavor'
-    $roleLabel = 'role'
-    $cleanup = [Collections.Generic.List[string]]::new()
-    $retainedVolumes = [Collections.Generic.List[string]]::new()
-    $proxy = '3' * 64
-    $bridge = '4' * 64
-    $resource = "luna-env-$nonce"
-    $removed = [Collections.Generic.List[string]]::new()
-    function Assert-RemovalReceipt($Expected, $Seen) {
-        if ($Expected -cne $Seen) { throw 'Unclaimed object' }
-    }
-    function Assert-Container($Receipt, $EnvId, $Role, $Image) {
-        if ($Receipt -cne $proxy -or $EnvId -cne $nonce -or $Role -cne $which -or $Image -cne $imageId) { throw 'Wrong proxy' }
-        @{ Name = "/$resource-proxy$suffix" }
-    }
-    function Docker-Checked([string[]]$Arguments) {
-        switch ($Arguments[0..1] -join ' ') {
-            'container ls' { $proxy }
-            'network ls' { $bridge }
-            'network inspect' {
-                @{ Id = $bridge; Name = "$resource-bridge$suffix"; Driver = 'bridge'
-                   Labels = @{ owner = $nonce; flavor = 'test'; role = 'bridge' } } | ConvertTo-Json -Compress
-            }
-            'network rm' { $removed.Add($Arguments[-1]) }
-            'container rm' { $removed.Add($Arguments[-1]) }
-            'volume ls' { $Arguments[-1] }
-            default { throw "Unexpected cleanup command: $Arguments" }
-        }
-    }
-    Remove-FixtureSidecar @{}
-    foreach ($which in 'proxy', 'install', 'unclaimed') {
-        $retainedVolumes.Clear()
-        $removed.Clear()
-        $p = @{ id = $proxy; installer = $which -ceq 'install'; image = $imageId }
-        if ($which -ceq 'unclaimed') { $p.id = $null }
-        Remove-FixtureSidecar @{ record = @{ id = $nonce }; sidecar = @{ process = $p; network = $bridge } }
-        if ($retainedVolumes.Count -ne 3 -or !$removed.Contains($bridge) -or $removed.Contains($proxy) -ne ($which -cne 'unclaimed')) {
-            throw "Incorrect $which cleanup inventory: $cleanup"
-        }
-    }
-    if ($cleanup.Count -ne 1 -or $cleanup[0] -notlike "*$proxy*Unclaimed object*") { throw 'Unclaimed sidecar missing from evidence' }
-}
 & {
     . "$PSScriptRoot/environment-probe.ps1"
     $name = 'fixture'

@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 const FRESH: Duration = Duration::from_secs(20);
 const BEAT: Duration = Duration::from_secs(4);
 const UNKNOWN: &str = "A Docker environment is busy or its state cannot be confirmed.";
+// Every check of an idle stop answers with that one sentence; the log says
+// which of them it was.
+fn unproved(why: &str) -> String {
+    crate::log::info("core", &format!("an idle stop was refused: {why}"));
+    UNKNOWN.into()
+}
 const FAILED: &str = "The control observer stopped. Luna will retry.";
 const RETRY: Duration = Duration::from_secs(2);
 const FIRST_CONTACT_GRACE: Duration = Duration::from_secs(15);
@@ -318,7 +324,12 @@ impl Fleet {
 
     fn checks(&self) -> Result<Checks, String> {
         if self.holds() {
-            return Err(UNKNOWN.into());
+            let read = self.checked.is_some_and(|t| t.elapsed() < FRESH);
+            return Err(unproved(if read {
+                "an environment gave no fresh proof that it is idle"
+            } else {
+                "the environments were not read lately"
+            }));
         }
         let mut checks = Checks::default();
         for target in self.targets.values() {
@@ -518,7 +529,7 @@ pub(super) fn confirm() -> Result<Vec<Sealed>, String> {
     let before = (!checks.live.is_empty()).then(revision);
     let seals = decide(checks)?;
     if before.is_some_and(|version| version != revision()) || !seals.iter().all(Sealed::valid) {
-        return Err(UNKNOWN.into());
+        return Err(unproved("the settings changed meanwhile, or a seal ran out"));
     }
     Ok(seals)
 }
@@ -536,7 +547,10 @@ fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
             replies.push(recv);
         }
         for answer in replies {
-            if let Some(sealed) = answer.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| UNKNOWN)?? {
+            if let Some(sealed) = answer
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(|_| unproved("a guest did not answer in time"))??
+            {
                 seals.push(sealed);
             }
         }
@@ -544,7 +558,7 @@ fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
     if seals.iter().all(Sealed::valid) {
         Ok(seals)
     } else {
-        Err(UNKNOWN.into())
+        Err(unproved("a seal ran out"))
     }
 }
 
@@ -767,7 +781,7 @@ impl Delivery {
     }
 
     fn before_seal(&self) -> Result<(), String> {
-        self.settled().then_some(()).ok_or_else(|| UNKNOWN.into())
+        self.settled().then_some(()).ok_or_else(|| unproved("a guest's settings were still on their way"))
     }
 
     fn update(
@@ -987,13 +1001,13 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                             live.seal().map(Some)
                         }
                     }
-                    (false, None) => {
-                        Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
+                    (false, None) => Driver::observe(&entry, false, &mut false)
+                        .map_err(|_| unproved("a stopped guest could not be looked at"))
+                        .and_then(|found| match found {
                             None => Ok(None),
-                            Some(_) => Err(UNKNOWN.into()),
-                        })
-                    }
-                    _ => Err(UNKNOWN.into()),
+                            Some(_) => Err(unproved("a guest taken for stopped runs")),
+                        }),
+                    _ => Err(unproved("the link to a guest was lost")),
                 };
                 if !matches!(decision, Ok(None)) {
                     report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();

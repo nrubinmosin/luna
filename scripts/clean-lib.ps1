@@ -134,9 +134,12 @@ function Test-ThroughLink([string]$Root, [string]$Path) {
     $false
 }
 
-# Why a folder with environment-tests.ps1's record stays: it names the volumes a
-# run left behind, so it goes only once they have.
+# Why a folder with environment-tests.ps1's ledger or record stays: what the run
+# left is found by them, so it goes only once that has.
 function Get-RecordHold([string]$Folder) {
+    if (Test-Path -LiteralPath (Join-Path $Folder 'run-ledger.json')) {
+        return 'its run left something: ./scripts/environment-tests.ps1 -Clean lists it'
+    }
     $record = Join-Path $Folder 'acceptance.json'
     if (-not (Test-Path -LiteralPath $record)) { return }
     try { $volumes = @(docker volume ls --format '{{.Name}}' 2>$null); $asked = -not $LASTEXITCODE }

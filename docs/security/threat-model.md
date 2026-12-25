@@ -1235,19 +1235,37 @@ minutes. External engine clients retain the management races above.
 
 The [acceptance case](../testing.md#docker-environment-acceptance) uses one
 throwaway test window, signed test fixtures on a loopback registry, and a
-networkless Compose service. It matches run labels and immutable Docker
-create receipts again at cleanup. It stops its published guest only through
-sealed idle maintenance. A guest that cannot be proven idle is left running
-and reported. The staged native core also rechecks idleness with starts
-sealed and is left running and reported if the check cannot be verified.
-The case does not pass `--force` for workload or management removal.
-After Stop, Start and Stop succeed, Settings confirms removal of the
-disposable environment, including its named volume. Fallback cleanup
-retains any remaining named volumes because the engine supplies no
-ID-based conditional removal. A run-specific image tag without a recorded
-ID is reported and never removed by tag. These checks do not protect
-against a concurrent engine client or make guest-writable volume contents
-trustworthy.
+networkless Compose service. After Stop, Start and Stop succeed, Settings
+confirms removal of the disposable environment, including its named volume.
+
+What a live run still has at its end, or had when it was killed, the scripts
+remove (`scripts/environment-leftovers.ps1`), also with `--force` and while
+it runs: its guests hold fakes. They act on the engine the run's ledger names
+and prove each object again right before its removal:
+
+| Object | Removed only when |
+|---|---|
+| Container | it carries the run's random ID, or the test build's label with an environment ID from the run's registry or ledger; and its ID is in that registry, it has the exact name the script gave it, or its image does not have that label (a container started by hand from the run's image does) |
+| Network | it carries the same labels, which come from its creation alone |
+| Volume | its name and label are the test build's; its owner, role, random creation stamp and creation time match the receipt in the registry or ledger; no container uses it |
+| Image | it carries the run's ID, every tag is, whole, a name the scripts give with that ID, every digest is of such a tag or a reference the run wrote in its ledger when it published the image, and no container uses it |
+| Buildx builder | its name holds the run's whole ID; the run's own Buildx configuration removes it |
+
+Whatever fails a proof stays, and is printed with the reason and the command
+that would remove it. A ledger that is torn, names no known case, or was
+written in another folder removes nothing, and neither does one of another
+engine. The scripts take a registry that cannot be read, or is not the run's,
+for no proof at all. The run with real accounts is held apart: nothing of it
+goes unless its guest stopped through sealed idle maintenance, and its
+volumes never do. The Windows core of a run that passed ends through the same
+idle check; that of a failed or killed run is ended by pid, found by its path
+in the run's folder.
+
+These checks do not protect against a concurrent engine client: Docker
+removes a volume by name alone, so one that takes the name between the look
+and the removal goes. Nor do they make guest-writable volume contents
+trustworthy, or stop a program of this user that forges a ledger, which could
+as well call Docker itself.
 
 ### B9. Host image selector to the environment channel and registry
 

@@ -170,11 +170,9 @@ under `test-build` and builds the Debian 13 image from `docker/env-luna`.
 It does not launch a window or sign a CLI in. It provisions the longest
 supported test name, checks the real socket, runtime, mounts and guest
 accounts for both providers, and checks that the partial tree, executable
-and management container survive interrupted checkpoints and restart. The
-runner removes fixture containers and the image only by their recorded IDs.
-Docker has no ID-conditional volume removal, so it reports and leaves the
-disposable named volumes in place. Its host evidence stays in
-`test-build/provision-*`.
+and management container survive interrupted checkpoints and restart. It
+removes what it made ([testing.md](testing.md#what-a-run-leaves)); its host
+evidence stays in `test-build/provision-*`.
 
 ### What is kept where
 
@@ -187,7 +185,7 @@ away after each run: it goes by age since it was last used, or past a size.
 | Checkout copies, `luna-checkout-*` volumes | until the run ends. A run killed outright leaves its own: `clean.ps1` takes it |
 | Build images `luna-linuxcheck`, `luna-winbuild`, `luna-linux-core-runtime`, `luna-fuzz` | the one each checkout's Dockerfile names. The next image build removes another's tag once no build used it for 7 days |
 | Cargo targets of each worktree: `test-build/target`, `test-build/fake-cli-release-target`, `src-tauri/target`, `src-tauri/fuzz/target` | `clean.ps1` takes one not built for 7 days |
-| What a script writes in each worktree's `test-build/`, by its exact name: `*.log`, `provision-*`, `acceptance-artifacts-*`, the staging folders (`windows-tests`, `live-tests`, `notices`, ...), the script tests' folders, and each set under `shots/` holding only pictures as `gpui-shots.ps1` names them (the list is at the top of `scripts/clean-lib.ps1`) | `clean.ps1` takes what was not made or written for 14 days. A `provision-*` whose `acceptance.json` names a volume that still exists stays |
+| What a script writes in each worktree's `test-build/`, by its exact name: `*.log`, `provision-*`, `acceptance-artifacts-*`, the staging folders (`windows-tests`, `live-tests`, `notices`, ...), the script tests' folders, and each set under `shots/` holding only pictures as `gpui-shots.ps1` names them (the list is at the top of `scripts/clean-lib.ps1`) | `clean.ps1` takes what was not made or written for 14 days. A `provision-*` whose `acceptance.json` names a volume that still exists stays, and so does one with a `run-ledger.json`: its run left something in Docker ([testing.md](testing.md#what-a-run-leaves)) |
 | The Windows tests' temp folder, `luna-windows-tests-<id>` in the system's temp (one for each staging folder: many tests need a folder outside any checkout) | gone after a run that passed. A failed one's stays until the next run empties it; `clean.ps1` takes it after 14 days |
 | A test's folder in the system's temp, `luna-<name>-<process id>`, by the names the sources under `src-tauri/` give | `clean.ps1` takes one not made or written for 14 days with no process under that id, and names a younger one |
 | `test-build/accounts` (sign-ins), and everything else: notes, `*.txt` and patches, a git checkout or a folder holding one, any other name | until a person removes it |

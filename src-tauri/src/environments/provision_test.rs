@@ -219,9 +219,14 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
     use std::{process::Command, time::Duration};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let stage = exe.parent().ok_or("no provisioning fixture directory")?;
-    // A cold image build is mostly downloads, so it alone may take longer.
+    // A cold image build is mostly downloads, and a driver call may create an
+    // environment on a loaded PC: these two may take longer.
     let build = mode == "docker" && args.starts_with(&["buildx".into(), "build".into()]);
-    let limit = if build { 1200 } else { 360 };
+    let limit = match mode {
+        _ if build => 1200,
+        "driver" => 600,
+        _ => 360,
+    };
     let timeout = seconds.parse::<u64>().ok().filter(|n| (1..=limit).contains(n)).ok_or("invalid fixture deadline")?;
     let mut command = match mode {
         "docker" => Docker::new(stage.join("docker-config"))?.fixture_command(&args.iter().map(String::as_str).collect::<Vec<_>>()),

@@ -249,16 +249,38 @@ entry, host chat list, management container and volumes.
 
 The bounded `test-build/provision-*/acceptance.json` records results as they
 are checked, with the daemon identity, Docker kernel/backend and fixture
-resource IDs. Cleanup only addresses that run's receipts, verifies the
-labels again, and leaves any remaining named volumes in place. A failure
-before Compose starts skips only the Compose cleanup. The test does not prune.
-Inspect the cleanup record if a workload was left running. The test window
-and the Windows core of a run are ended with it, by pid, when they do not end
-by themselves. A script that is killed cleans up nothing: look then for a
-test window and a core left running from that run's `test-build/provision-*`
-folder, and for its containers. A run with the fakes proves Luna and the Docker integration,
+resource IDs. A run with the fakes proves Luna and the Docker integration,
 not real provider permissions or login. Signing uses fixtures only, not the
 production key or a GHCR publication.
+
+#### What a run leaves
+
+A run of any case takes away what it made, whether it passed or failed: its
+window and Windows core (by pid, when they do not end by themselves), its
+Buildx builder, containers, networks, volumes and images. A script that is
+killed cleans up nothing, so each run first writes `run-ledger.json` in its
+`test-build/provision-*` folder, and drops it once nothing is left. The next
+run in the same checkout clears what a dead run's ledger leads to. To do that
+without a run:
+
+```powershell
+./scripts/environment-tests.ps1 -Clean          # lists it
+./scripts/environment-tests.ps1 -Clean -Apply   # removes it
+```
+
+Things are found by the labels that carry the run's random ID, by the registry
+in its folder and by the environment IDs in its ledger, and looked at again
+right before each removal (`scripts/environment-leftovers.ps1`). What proves
+each kind to be the run's is in the
+[threat model](security/threat-model.md), at the end of B8. Whatever fails a
+check stays, and is printed with the reason and the command that removes it:
+a volume whose run was killed before its receipt was written, one Compose made
+inside the guest, a container you started from the run's image, and that
+image with it. A run that is still going is skipped, and said to be. The test
+does not prune.
+
+`EndToEnd` pulls the Ryuk image when this PC has none, and removes it at its
+end; a run killed in between leaves that image, which nothing marks as its own.
 
 #### Operator probe with real providers
 
@@ -292,8 +314,9 @@ output that merely claims a call.
 
 End both chats and delete the two throwaway accounts using **Menu →
 Accounts** before confirming cleanup. The script checks that their guest
-directories are gone. The named volume is retained even on failure. If
-interrupted before deletion, treat the volume as holding live credentials
+directories are gone. Its volumes are retained, even on failure, and
+nothing else of it is removed unless its guest was stopped idle: neither the
+next run nor `-Clean` takes it, both print it. If interrupted before deletion, treat the volume as holding live credentials
 and revoke those sessions before reusing or disposing of it. Do not share the raw
 logs, credential files, device codes, or tokens. The existing native
 [live suite](#3-live) is independent of this procedure.

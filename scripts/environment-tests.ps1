@@ -1,6 +1,15 @@
 #Requires -Version 7.4
+# The live tests of the Docker environments (docs/testing.md). A run removes
+# what it made, and what an earlier run that was killed left.
+#
+#   ./scripts/environment-tests.ps1 -Case Switch     one case
+#   ./scripts/environment-tests.ps1 -Clean           lists what killed runs left
+#   ./scripts/environment-tests.ps1 -Clean -Apply    removes it
+[CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
-    [Parameter(Mandatory)][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
+    [Parameter(Mandatory, ParameterSetName = 'Clean')][switch]$Clean,
+    [Parameter(ParameterSetName = 'Clean')][switch]$Apply,
+    [Parameter(Mandatory, ParameterSetName = 'Run')][ValidateSet('Provision', 'Image', 'Switch', 'Update', 'EndToEnd', 'ProviderProbe')][string]$Case,
     [switch]$Build,
     [switch]$BackgroundProbe,
     [switch]$SkipApprovalTiming,
@@ -11,12 +20,32 @@ param(
 )
 . "$PSScriptRoot/lib.ps1"
 . "$PSScriptRoot/release-lib.ps1"
+. "$PSScriptRoot/environment-cleanup.ps1"
+. "$PSScriptRoot/environment-leftovers.ps1"
+# In one spelling: what follows compares it in both ways.
+if (!$Clean) { $Case = Resolve-RunCase $Case }
 
 if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw "$Case needs a Windows x64 host with Docker Desktop Linux"
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an ordinary Windows terminal' }
+if ($Clean) {
+    # No staged test build here to run Docker under, so the CLI itself, on
+    # the engine Luna uses.
+    function Docker-Checked([string[]]$Arguments, [int]$Seconds = 20, [switch]$AllowFailure) {
+        $r = Invoke-DockerWithin (@('--host', $LeftoverHost) + $Arguments) $Seconds
+        if ($AllowFailure) { return $r }
+        if ($r.Code) { throw "docker $($Arguments[0]) failed ($($r.Code)): $($r.Err)" }
+        $r.Out
+    }
+    function Assert-Engine { if ((Docker-Checked @('info', '--format', '{{.ID}}')) -cne $engine) { throw 'The Docker engine changed' } }
+    $engine = Docker-Checked @('info', '--format', '{{.ID}}')
+    $left = @(Invoke-RunSweep (Join-Path $RepoRoot 'test-build') -Apply:$Apply)
+    foreach ($line in $left) { Write-Warning $line }
+    if ($Apply -and $left) { throw 'Some of it stays; each line above says why' }
+    return
+}
 if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
 if ($SkipApprovalTiming -and $Case -cne 'EndToEnd') { throw '-SkipApprovalTiming requires EndToEnd' }
 if ($ProxyAnswers -and !$SkipApprovalTiming) { throw '-ProxyAnswers requires -SkipApprovalTiming' }
@@ -153,22 +182,21 @@ function Docker-Checked([string[]]$Arguments, [int]$Seconds = 20, [switch]$Allow
     $r.Out
 }
 
+# What the creation of an environment may take. Beside other builds one was
+# still going after three minutes, with nothing wrong in Luna.
+$creationSeconds = 600
+
 function Driver([string[]]$Arguments, [string]$Refused, [string]$Interrupt) {
+    # Anything else that takes this long is stuck, and the cleanup waits for it.
+    $limit = $Arguments[0] -cin 'create', 'create-signed' ? $creationSeconds : 180
     if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report }
-    $r = Invoke-ProvisionProcess 'driver' $Arguments 180 $Interrupt
+    $r = Invoke-ProvisionProcess 'driver' $Arguments $limit $Interrupt
+    Save-RunEnvironments $stage $runLedger
     $json = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
     if ($Refused) {
         if ($r.Code -ne 1 -or $json.error -notlike "*$Refused*") { throw "Expected $Refused, got $($json.error)" }
     } elseif ($r.Code) { throw "Provision test driver failed: $($json.error)" }
     $json
-}
-
-function Test-VolumeStamp($Metadata, [string]$Receipt) {
-    $stamp = $Metadata.Labels.'io.github.nrubinmosin.luna.creation'
-    if ($stamp -cnotmatch '^[0-9a-f]{32}$') { throw 'No random creation stamp on the volume' }
-    # ConvertFrom-Json may have parsed the timestamp as a DateTime.
-    $created, $recorded = $Receipt -split '/', 2
-    $stamp -ceq $recorded -and [DateTimeOffset]$Metadata.CreatedAt -eq [DateTimeOffset]$created
 }
 
 function Checkpoint {
@@ -252,7 +280,9 @@ function Invoke-Switch {
     function Until([string]$What, [scriptblock]$Ready, [int]$Seconds = 25) {
         $wait = [Diagnostics.Stopwatch]::StartNew()
         do {
-            if (& $Ready) { return }
+            $met = & $Ready
+            Save-RunEnvironments $stage $runLedger
+            if ($met) { return }
             if ($window.HasExited) { throw "The test window exited while waiting for $What" }
             Start-Sleep -Milliseconds 300
         } while ($wait.Elapsed.TotalSeconds -lt $Seconds)
@@ -316,7 +346,7 @@ function Invoke-Switch {
         Until 'environment made in the panel' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
             (Checkpoint).ready
-        } 180
+        } $creationSeconds
         $entry = Checkpoint
         $id = $entry.record.containerId
         $null = Assert-Container $id $entry.record.id 'container'
@@ -789,9 +819,10 @@ function Invoke-Switch {
         $window.Dispose()
         # Address only this fixture's core. The core seals starts and checks
         # idleness again before accepting the stop. One that refuses is ended
-        # all the same: it would outlive the run with nobody to stop it.
+        # all the same: it would outlive the run with nobody to stop it. After
+        # a failure the refusal is expected, and asked for once.
         try {
-            Stop-NativeFixture
+            Stop-NativeFixtureWithin ($failed ? 0 : 60)
         } catch {
             $refused = "Native fixture core under ${stage}: $_"
             try {
@@ -830,27 +861,16 @@ if ($Case -in 'EndToEnd', 'ProviderProbe') {
 }
 $id = $null
 $imageId = $null
-$partialId = $null
 $fixtureName = "partial-$nonce$suffix"
 $cleanup = [Collections.Generic.List[string]]::new()
-$retainedVolumes = [Collections.Generic.List[string]]::new()
-$retainedImages = [Collections.Generic.List[string]]::new()
-$registryContainer = $null
-$registryImage = $null
 $registryName = "registry-$nonce$suffix"
 $builder = "luna-provision-$nonce"
-$builderCreated = $false
-$registryTag = $null
-$fixtureTag = $null
-$updateTag = $null
 $updateImageId = $null
-. "$PSScriptRoot/environment-cleanup.ps1"
 . "$PSScriptRoot/environment-acceptance.ps1"
 if ($Case -in 'Image', 'Update', 'EndToEnd') {
     . "$PSScriptRoot/env-image-verify.ps1"
 }
-function Save-AcceptanceWorkloadReceipt([switch]$Required) {
-    if (!$evidence.Contains('composeProject') -or $evidence.assertions.Contains('composeCreationReceipt')) { return }
+function Save-AcceptanceWorkloadReceipt {
     Assert-Engine
     $project = $evidence.composeProject
     $filters = @('--filter', "label=$composeLabel=$nonce", '--filter', "label=com.docker.compose.project=$project")
@@ -861,7 +881,6 @@ function Save-AcceptanceWorkloadReceipt([switch]$Required) {
         $_.Actor.Attributes.$composeLabel -ceq $nonce -and $_.Actor.Attributes.'com.docker.compose.project' -ceq $project
     } | ForEach-Object { $_.Actor.ID } | Sort-Object -Unique)
     $seen = Docker-Checked (@('container', 'ls', '-aq', '--no-trunc') + $filters)
-    if (!$seen -and !$Required) { return }
     if ($receipts.Count -ne 1) { throw 'Compose workload has no unique Docker create receipt; left in place' }
     $receipt = $receipts[0]
     Assert-RemovalReceipt $receipt $seen
@@ -869,11 +888,8 @@ function Save-AcceptanceWorkloadReceipt([switch]$Required) {
     # reconnect and update have had time to fill the daemon's event buffer.
     Record-Acceptance 'composeCreationReceipt' $receipt
 }
-function Remove-AcceptanceWorkload([switch]$KeepReceipt) {
-    if ($evidence.assertions['composeCleaned']) { return }
-    Save-AcceptanceWorkloadReceipt
+function Remove-AcceptanceWorkload {
     $receipt = $evidence.assertions['composeCreationReceipt']
-    if (!$receipt) { return }
     $project = $evidence.composeProject
     $seen = Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$receipt")
     Assert-RemovalReceipt $receipt $seen
@@ -885,9 +901,12 @@ function Remove-AcceptanceWorkload([switch]$KeepReceipt) {
     }
     Assert-Engine
     Docker-Checked @('container', 'rm', $receipt) | Out-Null
-    if ($KeepReceipt) { Record-Acceptance 'composeCleaned' }
+    Record-Acceptance 'composeCleaned'
 }
-$probeFailed = $false
+foreach ($line in Invoke-RunSweep (Join-Path $RepoRoot 'test-build') -Apply) { Write-Warning $line }
+# Before anything is made: a run that is killed cleans up nothing itself.
+$runLedger = New-RunLedger $stage $nonce $engine $Case
+$runFailed = $false
 try {
     if ($Case -in 'Image', 'Update', 'EndToEnd') {
         # A run-owned builder keeps the image work under the local CPU cap
@@ -895,7 +914,6 @@ try {
         Assert-Engine
         Docker-Checked @('buildx', 'create', '--name', $builder, '--driver', 'docker-container',
             '--driver-opt', 'cpu-period=100000', '--driver-opt', 'cpu-quota=400000') | Out-Null
-        $builderCreated = $true
         $buildArgs = @('buildx', 'build', '--builder', $builder, '--quiet', '--platform', 'linux/amd64',
             '--provenance=false', '--sbom=false', '--load', '--label', "$testLabel=$nonce")
         $registryContext = Join-Path $stage 'registry'
@@ -951,6 +969,8 @@ http:
         $imageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $fixtureTag)
         Assert-EnvImageDigest $imageId
         $digest = Get-EnvImageDigest $metadata
+        $runLedger.published += "$address/env-luna@$digest"
+        Save-RunLedger $stage $runLedger
         $pushed = Docker-Checked @('image', 'push', $fixtureTag) 120
         if ($pushed -cnotmatch "(?m)digest: $digest size:") { throw 'The loopback registry stored a different platform manifest' }
         $fixture = Join-Path $assetDir 'image-fixture.json'
@@ -965,6 +985,8 @@ http:
             $updateImageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $updateTag)
             Assert-EnvImageDigest $updateImageId
             $updateDigest = Get-EnvImageDigest $metadata2
+            $runLedger.published += "$address/env-luna@$updateDigest"
+            Save-RunLedger $stage $runLedger
             $pushed = Docker-Checked @('image', 'push', $updateTag) 120
             if ($updateDigest -ceq $digest -or $pushed -cnotmatch "(?m)digest: $updateDigest size:") {
                 throw 'The update fixture did not publish its distinct platform digest to loopback'
@@ -1026,7 +1048,7 @@ http:
     }
 
     if (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^${foreign}$")) { throw "Foreign test volume name in use: $foreign" }
-    Docker-Checked @('volume', 'create', '--label', "$testLabel=$nonce", $foreign) | Out-Null
+    New-RunVolume $stage $runLedger $foreign
     Driver @('create', $collision, $imageId) -Refused 'already in use' | Out-Null
     $reserved = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $foreign) | ConvertFrom-Json
     if ($reserved.Labels.$testLabel -cne $nonce -or $reserved.Labels.$owner) { throw 'Foreign volume ownership changed' }
@@ -1134,24 +1156,19 @@ http:
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
     Write-Host "Provision passed for $name using $id (evidence in $stage)"
 } catch {
-    $probeFailed = $BackgroundProbe
+    $runFailed = $true
     if ($Case -ceq 'EndToEnd' -and !$evidence.assertions.Contains('failed')) {
         $failure = $_.Exception.Message
         Record-Acceptance 'failed' $failure.Substring(0, [Math]::Min($failure.Length, 360))
     }
     throw
 } finally {
-    if ($builderCreated) {
-        try {
-            Assert-Engine
-            Docker-Checked @('buildx', 'rm', $builder) | Out-Null
-        } catch { $cleanup.Add("Buildx fixture ${builder}: $_") }
-    }
     try {
         if (Test-Path -LiteralPath $bindFolder) { Remove-Item -LiteralPath $bindFolder -Recurse }
     } catch { $cleanup.Add("Bind fixture ${bindFolder}: $_") }
     try { Invoke-FixtureCleanup } catch {
-        if (!$probeFailed) { throw }
-        Write-Warning "Fixture cleanup also failed: $_"
+        # The run's own error is what the caller has to hear.
+        if (!$runFailed) { throw }
+        Write-Warning $_
     }
 }
