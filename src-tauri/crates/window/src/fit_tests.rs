@@ -911,9 +911,10 @@ fn library_split_has_usable_content_at_the_smallest_size(cx: &mut TestAppContext
     }
 }
 
+/// No scene of `part` of the `PATH_PARTS` puts a path of Docker's own store on
+/// screen: what the window lays out is read as it is laid out.
 #[cfg(debug_assertions)]
-#[test]
-fn demo_scenes_do_not_render_docker_engine_paths() {
+fn renders_no_engine_path(part: usize) {
     use gpui::{
         DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem, PlatformTextSystem, RenderGlyphParams,
         TestDispatcher, TextRenderingMode,
@@ -967,7 +968,7 @@ fn demo_scenes_do_not_render_docker_engine_paths() {
     let text = Arc::new(CheckedText::default());
     let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), Some("demo paths"), text.clone());
     cx.executor().allow_parking();
-    for scene in &demo::scenes() {
+    for scene in &part_of(demo::scenes(), part, PATH_PARTS) {
         let (_, vcx) = open(&mut cx, scene, SIZES[0]);
         let leaked = text.engine_path.lock().unwrap().take();
         assert!(leaked.is_none(), "{} rendered a Docker engine path: {leaked:?}", scene.name);
@@ -983,33 +984,75 @@ fn fit_scenes() -> Vec<Scene> {
     scenes
 }
 
-/// The check itself, in parts that cargo runs side by side: test `n` takes
-/// the `n`th of `SHARDS` runs of scenes, at every size. A run keeps the order
-/// of the scenes: what one leaves behind in the app can decide what a later
-/// one draws.
-macro_rules! fit_shards {
-    ($($test:ident $n:literal),* $(,)?) => {
-        const SHARDS: usize = [$($n),*].len();
+/// Run `n` of `of` runs of `scenes`, in their order: all of them together are
+/// every scene, each once.
+fn part_of(mut scenes: Vec<Scene>, n: usize, of: usize) -> Vec<Scene> {
+    let count = scenes.len();
+    scenes.truncate(count * (n + 1) / of);
+    scenes.drain(..count * n / of);
+    scenes
+}
+
+/// A check over the scenes in parts that cargo runs side by side, each a test
+/// that `$test!` writes: test `n` takes the `n`th of `$parts` runs of scenes.
+/// A run keeps the order of the scenes: what one leaves behind in the app can
+/// decide what a later one draws.
+macro_rules! in_parts {
+    ($parts:ident, $test:ident: $($name:ident $n:literal),* $(,)?) => {
+        const $parts: usize = [$($n),*].len();
         // Numbered from 0 on, or a scene is left to no test.
         const _: () = {
             let numbers = [$($n),*];
             let mut i = 0;
-            while i < SHARDS {
+            while i < $parts {
                 assert!(numbers[i] == i);
                 i += 1;
             }
         };
-        $(
-            #[cfg(debug_assertions)]
-            #[gpui::test]
-            fn $test(cx: &mut TestAppContext) {
-                every_control_is_in_reach(cx, $n);
-            }
-        )*
+        $( $test!($name, $n); )*
     };
 }
 
-fit_shards!(
+macro_rules! fit_test {
+    ($name:ident, $n:literal) => {
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn $name(cx: &mut TestAppContext) {
+            every_control_is_in_reach(cx, $n);
+        }
+    };
+}
+
+macro_rules! engine_path_test {
+    ($name:ident, $n:literal) => {
+        #[cfg(debug_assertions)]
+        #[test]
+        fn $name() {
+            renders_no_engine_path($n);
+        }
+    };
+}
+
+in_parts!(PATH_PARTS, engine_path_test:
+    demo_scenes_do_not_render_docker_engine_paths_00 0,
+    demo_scenes_do_not_render_docker_engine_paths_01 1,
+    demo_scenes_do_not_render_docker_engine_paths_02 2,
+    demo_scenes_do_not_render_docker_engine_paths_03 3,
+    demo_scenes_do_not_render_docker_engine_paths_04 4,
+    demo_scenes_do_not_render_docker_engine_paths_05 5,
+    demo_scenes_do_not_render_docker_engine_paths_06 6,
+    demo_scenes_do_not_render_docker_engine_paths_07 7,
+    demo_scenes_do_not_render_docker_engine_paths_08 8,
+    demo_scenes_do_not_render_docker_engine_paths_09 9,
+    demo_scenes_do_not_render_docker_engine_paths_10 10,
+    demo_scenes_do_not_render_docker_engine_paths_11 11,
+    demo_scenes_do_not_render_docker_engine_paths_12 12,
+    demo_scenes_do_not_render_docker_engine_paths_13 13,
+    demo_scenes_do_not_render_docker_engine_paths_14 14,
+    demo_scenes_do_not_render_docker_engine_paths_15 15,
+);
+
+in_parts!(SHARDS, fit_test:
     every_control_of_every_scene_is_in_reach_on_small_screens_00 0,
     every_control_of_every_scene_is_in_reach_on_small_screens_01 1,
     every_control_of_every_scene_is_in_reach_on_small_screens_02 2,
@@ -1042,6 +1085,20 @@ fn the_fit_lists_name_scenes_that_are_checked() {
     }
 }
 
+/// The parts of each split check, put end to end, are its scenes: a new one
+/// falls into one of them.
+#[test]
+fn the_parts_of_a_split_check_hold_every_scene() {
+    fn names(scenes: Vec<Scene>) -> Vec<(&'static str, bool)> {
+        scenes.iter().map(|s| (s.name, s.theme == ThemePref::Light)).collect()
+    }
+    let splits: [(fn() -> Vec<Scene>, usize); 2] = [(demo::scenes, PATH_PARTS), (fit_scenes, SHARDS)];
+    for (scenes, parts) in splits {
+        let together: Vec<_> = (0..parts).flat_map(|n| names(part_of(scenes(), n, parts))).collect();
+        assert_eq!(together, names(scenes()));
+    }
+}
+
 #[cfg(debug_assertions)]
 fn every_control_is_in_reach(cx: &mut TestAppContext, shard: usize) {
     // A sign-in terminal's parser has a thread of its own.
@@ -1049,10 +1106,7 @@ fn every_control_is_in_reach(cx: &mut TestAppContext, shard: usize) {
     let mut problems = Vec::new();
     let mut known_seen = BTreeSet::new();
     let mut scrolled_away = BTreeSet::new();
-    let mut scenes = fit_scenes();
-    let count = scenes.len();
-    scenes.truncate(count * (shard + 1) / SHARDS);
-    scenes.drain(..count * shard / SHARDS);
+    let scenes = part_of(fit_scenes(), shard, SHARDS);
     for scene in &scenes {
         let acts =
             scene.act.is_some() || scene.window_act.is_some() || scene.menu.is_some() || scene.click.is_some() || !scene.drive.is_empty();

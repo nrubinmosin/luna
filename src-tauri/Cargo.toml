@@ -219,6 +219,17 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
+# Tests run with their dependencies optimized: the window crate's layout tests
+# spend their time in GPUI and what it lays out with. Luna's own crates are
+# built as in any dev build, and debug_assertions and overflow checks stay on
+# everywhere. `cargo build` and clippy use the dev profile, so they are not
+# touched; a first `cargo test`, and one after a dependency moves, compiles
+# longer. A dependency keeps only the debug information a backtrace needs,
+# which takes some of that back.
+[profile.test.package."*"]
+opt-level = 1
+debug = "line-tables-only"
+
 [profile.release]
 strip = true
 lto = true

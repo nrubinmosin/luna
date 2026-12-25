@@ -35,6 +35,15 @@ lock is held that much less. GitHub's runners and every release build use
 for measuring speed or load (`lib.ps1` `Get-TestProfile`). The screenshot
 harness and the test Linux core are `quick` everywhere.
 
+Tests built in cargo's `test` profile (the gate's and `linux-check.ps1`'s Linux
+tests, `gpui-shots.ps1 -Fit`, the macOS workflow) have their dependencies
+optimized (`[profile.test.package."*"]`, with debug information for backtraces
+alone), since the window's layout tests spend their time in GPUI. Luna's own
+crates are built as in any dev build, with `debug_assertions` and overflow checks
+on everywhere. The first such run in a target folder, and the first after a
+dependency moves, compiles longer for it; `cargo build` and clippy are not
+affected.
+
 ## First clone
 
 ```powershell
@@ -467,8 +476,9 @@ PR merged on the operator's yes. `./scripts/ci-wait.ps1` reads the outcome:
 | --- | --- |
 | `scripts` | `gate.ps1 -Group scripts` for the US English and changelog fragment checks and PowerShell tests, the tests of the shell checks and `check-private.sh --tree`, then the commit-message check and, on a push, `check-private.sh` over the pushed range and the branch name |
 | `rust-linux` | `gate.ps1 -Group rust` in `docker/linux-check.Dockerfile`'s image |
-| `windows-build` | `gate.ps1 -Group windows,release`, `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
-| `windows-tests` | runs those executables on a `windows-2025` runner |
+| `windows-lint` | `gate.ps1 -Group windows,release` |
+| `windows-build` | `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
+| `windows-tests` | runs those executables on a `windows-2025` runner, and fails in its last step when `windows-lint` did not succeed: the `master` ruleset asks for it and not for `windows-lint` |
 
 Run `./scripts/gate.ps1 -Group release` to check the app library and binary
 and their window crate in the Windows release profile; `-Windows` includes it.

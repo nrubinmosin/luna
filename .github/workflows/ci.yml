@@ -102,8 +102,8 @@ jobs:
   # and for CI, so a failure here reproduces with the same command at home.
   rust-linux:
     runs-on: ubuntu-24.04
-    # The window crate's scene fit test alone takes 25 to 46 minutes, depending
-    # on the runner.
+    # About 20 minutes, half of them compiling the tests, whose dependencies are
+    # optimized. A slow runner takes much longer.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,8 +111,18 @@ jobs:
           persist-credentials: false
       - run: ./scripts/gate.ps1 -Group rust
 
-  # Clippy over the Windows-only code, a release-flavor compile check, and the
-  # unit tests built as Windows executables (scripts/windows-tests.ps1).
+  # Clippy over the Windows-only code and a release-flavor compile check, beside
+  # the build of the Windows tests rather than ahead of it.
+  windows-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/gate.ps1 -Group windows,release
+
+  # The unit tests built as Windows executables (scripts/windows-tests.ps1).
   # Then the third-party notices the installer and the release carry, made as
   # the release makes them: on a Linux host, as a user that is not root, which
   # reads what root's containers hand back, as Docker on Windows never shows.
@@ -123,7 +133,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ./scripts/gate.ps1 -Group windows,release
       - run: ./scripts/windows-tests.ps1 -Build
       - run: ./scripts/third-party-notices.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -133,8 +142,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The master ruleset asks for this job and not for windows-lint, and counts a
+  # skipped job as passed: so it runs whatever the lint ended in, and fails in
+  # its last step for a lint that did not succeed.
   windows-tests:
-    needs: windows-build
+    needs: [windows-build, windows-lint]
+    if: ${{ !cancelled() && needs.windows-build.result == 'success' }} # lang-check: allow
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -151,3 +164,8 @@ jobs:
       - run: ./scripts/environment-cleanup.test.ps1
       # The runner workspace and runner.temp can be on the ReFS work drive.
       - run: ./scripts/repair-windows-data.test.ps1 -TestBuild "$env:SystemDrive\test-build"
+      - name: The Windows lint and release check passed
+        if: ${{ !cancelled() && needs.windows-lint.result != 'success' }} # lang-check: allow
+        run: |
+          Write-Host "windows-lint ended in ${{ needs.windows-lint.result }}: see that job"
+          exit 1
