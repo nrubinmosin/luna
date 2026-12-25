@@ -451,7 +451,7 @@ pub(super) fn fresh_status(said: &Said) -> Option<Status> {
 /// holds: a notice a draft keeps back is worked out again at every look, and the
 /// same answer is the same file. Two answers are two files however close together
 /// they come, as a name of 128 bits of their contents cannot land one on the other.
-pub(super) fn note_file(id: &str, text: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn note_file(id: &str, text: &str) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
     let dir = notes_dir();
     let digest: String = Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();

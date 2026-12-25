@@ -9,6 +9,7 @@ use crate::agents::spawn::account::allowed_account_dirs;
 use crate::agents::spawn::places;
 use crate::agents::teardown::unread_until;
 use crate::boundary::AbsPath;
+use crate::mcp::size;
 use crate::provider::Provider;
 use crate::throttle::now_ms;
 use serde::{Deserialize, Serialize};
@@ -306,7 +307,7 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
     };
     let prefix = text.as_deref().filter(|t| cli_id_prefix(t));
     let wanted = q.state.as_ref().filter(|s| !s.is_empty());
-    let mut matched = rows.into_iter().filter_map(|(id, name, parent, told, found)| {
+    let matched = rows.into_iter().filter_map(|(id, name, parent, told, found)| {
         if !found {
             let prefix = prefix?;
             if !cli_session_id(&id)?.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
@@ -327,17 +328,26 @@ pub fn session_list(caller: &str, q: &SessionQuery) -> Result<SessionPage, Strin
         Some((id, name, parent, told, state, ask))
     });
     let mut sessions = Vec::new();
-    for (id, name, parent, told, state, ask) in matched.by_ref().skip(from).take(limit) {
-        sessions.push(SessionSummary {
+    let mut next_cursor = None;
+    // What one answer carries, less the rest of this one.
+    let mut room = size::ANSWER.saturating_sub(size::of_value(&unknown) + size::of_value(&caller) + 100).max(size::ANSWER / 4);
+    for (id, name, parent, told, state, ask) in matched.skip(from) {
+        let row = SessionSummary {
             ask_id: ask.and_then(|a| a.id).filter(|_| told),
             turns_ended: crate::activity::turn_state(&id).map(|t| t.turns_ended).unwrap_or(0),
             name,
             parent,
             state,
             id,
-        });
+        };
+        let size = size::of_value(&row);
+        if sessions.len() == limit || (size > room && !sessions.is_empty()) {
+            next_cursor = Some((from + sessions.len()).to_string());
+            break;
+        }
+        room = room.saturating_sub(size);
+        sessions.push(row);
     }
-    let next_cursor = matched.next().is_some().then(|| (from + sessions.len()).to_string());
     Ok(SessionPage { me: caller.to_string(), sessions, next_cursor, unknown })
 }
 
@@ -737,6 +747,34 @@ mod tests {
             assert_eq!(claude["permissionMode"], "plan");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_page_of_sessions_ends_where_one_answer_does() {
+        let register_one = |id: &str, parent: Option<&str>| {
+            register(id, Provider::Claude, "/p", "/acc/anthropic/one", parent, parent.is_none(), serde_json::json!({}));
+        };
+        register_one("big-me", None);
+        let ids: Vec<String> = (0..120).map(|n| format!("big-{n:03}")).collect();
+        for id in &ids {
+            register_one(id, Some("big-me"));
+            crate::agents::registry::set_name(id, &"\u{e9}\"\\".repeat(80));
+        }
+        let (mut got, mut cursor, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let page = session_list("big-me", &SessionQuery { limit: Some(PAGE_MAX), cursor, ..Default::default() }).unwrap();
+            let size = size::of_answer(&json!(page));
+            assert!(size <= size::ANSWER, "{size}");
+            got.extend(page.sessions.into_iter().map(|s| s.id));
+            (cursor, pages) = (page.next_cursor, pages + 1);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(got == ids && pages > 1, "{} in {pages}", got.len());
+        for id in ids.iter().map(String::as_str).chain(["big-me"]) {
+            crate::agents::teardown::forget(id);
+        }
     }
 
     #[test]

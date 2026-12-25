@@ -61,6 +61,8 @@ pub use answer::{answer_asking, Given};
 #[cfg(test)]
 pub(crate) use ask::DETAIL_MAX;
 pub use ask::{on_hook, resolve_option, state_of, Ask, AskQuestion, AskSource};
+#[cfg(test)]
+pub(crate) use delivery::with_no_notes;
 pub use delivery::{notes_dir, send};
 pub use handover::{carried_into, opening_lapsed, started_in, take_over};
 pub use held::held_count;
@@ -103,6 +105,7 @@ pub(crate) use registry::{
     carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
 };
 pub use registry::{helpers_owing, key_generation, ownership_of};
+pub(crate) use said::note_file;
 pub use spawn::account::account_usage;
 #[cfg(any(test, luna_test))]
 pub use spawn::spawn;
@@ -110,7 +113,7 @@ pub use spawn::{spawn_asking, Constraint, SpawnParams};
 #[cfg(test)]
 pub use teardown::news_for;
 pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_began, turn_folder_skills, AtStake};
-pub use wait::{report_replies, report_reply, wait, wait_many, ReportPart};
+pub use wait::{report_reply, wait, wait_many, ReportPart};
 
 use held::held_sender;
 use notifier::notifier;

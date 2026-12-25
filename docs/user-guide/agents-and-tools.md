@@ -547,8 +547,11 @@ yours unless the parent runs unrestricted
   all; `reply: "all"` returns everything, `"none"` nothing. `luna_report_get` gives the report
   alone and, with `ack: true`, collects the answer so no notice follows. The report is the
   message the CLI marked as its turn's final answer, or, without that mark, the longest of the
-  turn, which a read then marks (`reportGuessed`). Past 60,000 characters a read is cut:
-  `rest` says how many messages it left out, and its cursor goes on from there.
+  turn, which a read then marks (`reportGuessed`).
+- No answer of a tool is longer than 30,000 bytes, which both CLIs take whole. What has no room
+  is never dropped unsaid: `luna_message_list` says how many messages are left (`rest`) and where
+  to go on (`cursor`, or `restSince` after `last`), and anything else names a file with all of it.
+  A wait on several sessions keeps a row for each, whatever is long in it a file away.
 - `luna_session_wait` takes several sessions (`ids`, `mode: "any"` or `"all"`) and says
   which finished; the terminal comes only with `screen: true`. `luna_session_list` gives
   compact rows a page at a time with filters. `luna_session_get` accepts `include` for details. Accounts

@@ -290,7 +290,26 @@ const LONG_TEXT: usize = 8000;
 /// Where long messages are put for the sessions they are for, and the answers
 /// and notes Luna writes for its callers.
 pub fn notes_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    if NO_NOTES.get() {
+        // Below a file, where no folder can be made.
+        return std::env::current_exe().unwrap().join("agents");
+    }
     crate::paths::data_dir().join("agents")
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_NOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `then` with a notes folder nothing can be written in, for this thread.
+#[cfg(test)]
+pub(crate) fn with_no_notes<T>(then: impl FnOnce() -> T) -> T {
+    NO_NOTES.set(true);
+    let done = then();
+    NO_NOTES.set(false);
+    done
 }
 
 /// `text` as it is to be typed or passed: itself, or past LONG_TEXT a line

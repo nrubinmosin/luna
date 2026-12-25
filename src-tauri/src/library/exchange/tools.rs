@@ -4,7 +4,6 @@ use super::*;
 use crate::settings::RunsOn;
 use serde_json::{json, Value};
 
-const TEXT_BYTES: usize = 60_000;
 type Diagnostics = BTreeMap<String, &'static str>;
 
 pub(super) fn read_source(dirs: &Dirs) -> Result<(Option<Dir>, Manifest, Diagnostics)> {
@@ -156,7 +155,8 @@ fn item_at(dirs: &Dirs, key: &str, path: Option<&str>) -> Result<Value> {
     for (name, encoded) in &content.0 {
         let bytes = STANDARD.decode(encoded)?;
         files.push(json!({"path":display_path(key,name), "size":bytes.len()}));
-        if *name == path && bytes.len() <= TEXT_BYTES {
+        // One too long for an answer goes to a file as it is answered (mcp/size.rs).
+        if *name == path {
             read = host::decode(&bytes);
         }
     }
@@ -347,13 +347,13 @@ mod tests {
         f.skill("demo", "Read me");
         let demo = f.dirs.skills().join("demo");
         fs::write(demo.join("image"), [0, 255]).unwrap();
-        fs::write(demo.join("large"), vec![b'a'; TEXT_BYTES + 1]).unwrap();
+        fs::write(demo.join("large"), vec![b'a'; MAX_FILE]).unwrap();
         let found = get_at(&f.dirs, "skills/demo", None).unwrap();
         assert!(found["text"].as_str().unwrap().contains("Read me"));
         assert_eq!(found["version"], source(&f.dirs).unwrap().1.hashes["skills/demo"]);
-        for path in ["image", "large"] {
+        for (path, text) in [("image", None), ("large", Some(MAX_FILE))] {
             let found = get_at(&f.dirs, "skills/demo", Some(path)).unwrap();
-            assert!(found.get("text").is_none());
+            assert_eq!(found["text"].as_str().map(str::len), text, "any text whole, and nothing of a binary file");
             assert!(found["files"].as_array().unwrap().iter().any(|file| file["path"] == path && file["size"].as_u64().unwrap() > 0));
         }
         fs::write(demo.join("large"), vec![b'a'; MAX_FILE + 1]).unwrap();

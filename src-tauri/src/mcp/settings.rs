@@ -5,6 +5,7 @@
 //! Every struct of the settings is taken apart in `rows`: a new field in one
 //! does not compile until somebody has said whether a chat may read it.
 
+use super::size;
 use crate::accounts::AccountInfo;
 use crate::boundary::AccountPath;
 use crate::library::exchange::legible;
@@ -59,12 +60,6 @@ const CLAUDE_FOLDERS: &str = "claudeTrustedFolders/";
 const FOLDERS: usize = 200;
 const FOLDER_CHARS: usize = 1000;
 
-/// The most bytes of one answer, what does not fit told as a count. Codex
-/// keeps 10,000 tokens of a tool's result, at four bytes each, and cuts the
-/// rest out of its middle; Claude Code takes 25,000 (docs/cli-compatibility.md).
-/// Below the smaller, as Codex counts the quotes of the text escaped.
-const ANSWER: usize = 30_000;
-
 struct Row {
     name: String,
     value: Value,
@@ -95,7 +90,7 @@ impl Row {
         if let Some(Folders { lists, shown, all }) = self.folders {
             told["lists"] = lists.into();
             told["value"] = json!({ "folders": [], "more": all });
-            let mut room = room.saturating_sub(size(&told));
+            let mut room = room.saturating_sub(size::of_value(&told));
             let shown = fitting(shown, &mut room);
             let more = all - shown.len();
             told["value"] = if more == 0 { json!(shown) } else { json!({ "folders": shown, "more": more }) };
@@ -104,15 +99,10 @@ impl Row {
     }
 }
 
-/// The bytes a value takes in an answer, with what stands between two.
-fn size(value: &Value) -> usize {
-    value.to_string().len() + 1
-}
-
 /// Those of `values` there is room for. One too long is passed over, never cut.
 fn fitting(values: impl IntoIterator<Item = Value>, room: &mut usize) -> Vec<Value> {
     let fits = |value: &Value| {
-        let left = room.checked_sub(size(value));
+        let left = room.checked_sub(size::of_value(value));
         *room = left.unwrap_or(*room);
         left.is_some()
     };
@@ -413,7 +403,7 @@ fn picked(rows: Vec<Row>, names: &[String], room: usize) -> Result<Value, String
     let all = rest.len();
     // The lists come last and share what the other rows leave, a part of it
     // kept for each: there are three at most.
-    let kept = folders.len() * ANSWER / 10;
+    let kept = folders.len() * size::ANSWER / 10;
     let mut others = room.saturating_sub(kept);
     let mut rows = fitting(rest.into_iter().map(|row| row.told(0)), &mut others);
     let left = all - rows.len();
@@ -421,7 +411,7 @@ fn picked(rows: Vec<Row>, names: &[String], room: usize) -> Result<Value, String
     let lists = folders.len();
     for (i, row) in folders.into_iter().enumerate() {
         let row = row.told(room / (lists - i));
-        room = room.saturating_sub(size(&row));
+        room = room.saturating_sub(size::of_value(&row));
         rows.push(row);
     }
     Ok(answered(json!({ "settings": rows }), left))
@@ -437,7 +427,7 @@ fn answer(settings: Settings, mut around: Around, names: &[String]) -> Result<Va
     let missing = std::mem::take(&mut around.missing);
     let without_skills = missing.contains_key("skills/");
     let missing = Value::from(missing);
-    let mut answer = picked(rows(settings, around), names, ANSWER.saturating_sub(size(&missing)))?;
+    let mut answer = picked(rows(settings, around), names, size::ANSWER.saturating_sub(size::of_value(&missing)))?;
     if without_skills {
         answer["skills"] = Value::Null;
     }
@@ -473,7 +463,7 @@ mod tests {
         let item = |skill, name: &str| Item { skill, name: name.into(), roles: json!(["chat", "lead"]) };
         let items = vec![item(true, "review"), item(true, "unused"), item(false, "team.md")];
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        picked(rows(serde_json::from_str(settings).unwrap(), around(items)), &names, ANSWER)
+        picked(rows(serde_json::from_str(settings).unwrap(), around(items)), &names, size::ANSWER)
     }
 
     fn value(answer: &Value, name: &str) -> Value {
@@ -526,7 +516,7 @@ mod tests {
         assert!(e.contains(r#""maxhelpers", "skills/none/", "skill""#), "{e}");
         assert!(shown(SET, &[&"x".repeat(9000)]).unwrap_err().len() < 300, "a long name is cut");
         // A group there is nothing of is an empty answer.
-        let none = picked(rows(Settings::default(), around(Vec::new())), &["skills/".into()], ANSWER).unwrap();
+        let none = picked(rows(Settings::default(), around(Vec::new())), &["skills/".into()], size::ANSWER).unwrap();
         assert_eq!(none, json!({ "settings": [] }));
     }
 
@@ -573,9 +563,9 @@ mod tests {
         let long = "x".repeat(FOLDER_CHARS + 1);
         // The long one first: it is left out for its length, not for its place.
         let few = [long.clone(), "/p/a".into(), "x".repeat(FOLDER_CHARS)];
-        assert_eq!(told(&few, ANSWER), json!({ "folders": few[1..], "more": 1 }));
+        assert_eq!(told(&few, size::ANSWER), json!({ "folders": few[1..], "more": 1 }));
         let many: Vec<String> = [long].into_iter().chain((0..FOLDERS + 5).map(|n| format!("/p/{n}"))).collect();
-        let value = told(&many, ANSWER);
+        let value = told(&many, size::ANSWER);
         assert_eq!((value["folders"].as_array().unwrap().len(), &value["more"]), (FOLDERS, &json!(6)));
         assert_eq!(value["folders"][0], "/p/0");
         assert_eq!(told(&few[1..2], 0), json!({ "folders": [], "more": 1 }), "no room is not no folders");
@@ -589,12 +579,12 @@ mod tests {
         let set = json!({ "codexTrustedRoots": paths("codex"), "library": { "folders": rules } }).to_string();
         let settings = || serde_json::from_str::<Settings>(&set).unwrap();
         let skills = || (0..400).map(|n| Item { skill: true, name: format!("skill-{n}"), roles: json!(["chat"]) }).collect();
-        let fits = |answer: &Value| assert!(answer.to_string().len() <= ANSWER, "{}", answer.to_string().len());
+        let fits = |answer: &Value| assert!(answer.to_string().len() <= size::ANSWER, "{}", answer.to_string().len());
 
         let mut trusting = around(Vec::new());
         trusting.trusted = Some(("home".into(), paths("claude"), false));
         let names = ["codexTrustedRoots", "folders", "claudeTrustedFolders/home"];
-        let lists = picked(rows(settings(), trusting), &names.map(String::from), ANSWER).unwrap();
+        let lists = picked(rows(settings(), trusting), &names.map(String::from), size::ANSWER).unwrap();
         fits(&lists);
         for name in names {
             let value = value(&lists, name);
@@ -602,7 +592,7 @@ mod tests {
             assert!(given >= 8 && value["more"] == 150 - given, "each gets its share: {name} {given}");
         }
 
-        let some = picked(rows(settings(), around(skills())), &["skills/".into(), "folders".into()], ANSWER).unwrap();
+        let some = picked(rows(settings(), around(skills())), &["skills/".into(), "folders".into()], size::ANSWER).unwrap();
         fits(&some);
         let given = some["settings"].as_array().unwrap().len();
         assert!(given > 200 && some["more"] == 801 - given, "{given} {}", some["more"]);

@@ -9,9 +9,9 @@ use crate::agents::lost::undelivered_note;
 use crate::agents::notifier::job_end_stood;
 use crate::agents::notifier::lines::{news_for_parent, real_turn_past, verdict, Verdict};
 use crate::agents::owed::{background_stopped_note, hand_over_scope, last_shown, looked, AnswerScope, Owed, QUEUED_GRACE_MS};
-use crate::agents::read::{failure_of, transcript_found, transcript_path, MAX_TEXT};
+use crate::agents::read::{failure_of, transcript_found, transcript_path};
 use crate::agents::registry::{authorize_view, in_scope, is_dev, reg, waits_on_helpers};
-use crate::agents::said::{answer_file, answer_text, replies_since, said_since, Said};
+use crate::agents::said::{answer_text, replies_since, said_since, Said};
 use crate::provider::Provider;
 use crate::throttle::now_ms;
 use serde::Serialize;
@@ -210,9 +210,8 @@ fn state_then_floor(
 }
 
 /// The wait itself, and whether what it returns answers what was asked. With
-/// `alone` that answer is handed over here, the reply cut to fit a result; a
-/// `wait_many` hands over and cuts for all its sessions at once, when it has
-/// its response (`alone` false).
+/// `alone` that answer is handed over here; a `wait_many` hands over for all
+/// its sessions at once, when it has its response (`alone` false).
 #[allow(clippy::too_many_arguments)]
 fn wait_for(
     caller: &str,
@@ -447,7 +446,7 @@ fn wait_for(
             // Taken over while its words were read: none of them go out.
             reach()?;
             let failed = failed.or_else(failure);
-            let reply = reply_with_report(id, &words, alone);
+            let reply = reply_with_report(id, &words);
             let transcript_missing = says && reply.is_none() && !transcript_found(pty, id);
             let bare = outcome == "turn_done" && (reply.is_none() || failed.is_some() || halted.is_some());
             let screen = (outcome == "waiting" || bare).then(|| screen_of(pty, id)).flatten();
@@ -645,7 +644,7 @@ pub fn wait_many(
     // (session, the count it answered by, the debt a job's end settles), for
     // the hand-over below.
     let mut answers: Vec<_> = Vec::new();
-    let mut results: Vec<WaitedOne> = unique
+    let results: Vec<WaitedOne> = unique
         .iter()
         .copied()
         .zip(got)
@@ -697,7 +696,6 @@ pub fn wait_many(
             WaitedOne { id: id.to_string(), waited }
         })
         .collect();
-    share_replies(&mut results);
     let finished: Vec<String> =
         results.iter().filter(|r| !matches!(r.waited.outcome, "timeout" | "pending" | REFUSED)).map(|r| r.id.clone()).collect();
     // One refused will not finish: it is over all the same.
@@ -717,36 +715,6 @@ pub fn wait_many(
         return Err(LET_GO.into());
     }
     Ok(WaitedMany { outcome, finished, results })
-}
-
-/// Holds several replies, whole as `reply_of` gives them to a `wait_many`, to
-/// what one tool result carries (MAX_TEXT): the short ones whole, the rest cut to
-/// an even share of what is left, each naming a file with the whole of it, as a
-/// reply cut by itself does.
-fn share_replies(results: &mut [WaitedOne]) {
-    let mut order: Vec<usize> = (0..results.len()).filter(|&i| results[i].waited.reply.is_some()).collect();
-    let length = |r: &WaitedOne| r.waited.reply.as_ref().map_or(0, |t| t.chars().count());
-    order.sort_by_key(|&i| length(&results[i]));
-    let mut left = MAX_TEXT;
-    let mut others = order.len();
-    for i in order {
-        let share = left / others;
-        others -= 1;
-        let n = length(&results[i]);
-        if n <= share {
-            left -= n;
-            continue;
-        }
-        left -= share;
-        let r = &mut results[i];
-        if let Some(whole) = r.waited.reply.take() {
-            let head: String = whole.chars().take(share).collect();
-            r.waited.reply = Some(format!(
-                "{head}\n\n[cut at {share} characters, several sessions sharing this result; {}]",
-                answer_file(&r.id, &Said::one_turn(vec![whole]))
-            ));
-        }
-    }
 }
 
 /// Whether the call a `wait` by `caller` answers has been let go without a
@@ -802,7 +770,7 @@ enum Holding {
 /// the caller's question found its transcript, report first (`answer_text`);
 /// with no question out, its last message. None when it said nothing, or the
 /// prompt is the last word of a turn that has not `stopped` short
-/// (`own_words`). `cut` as in `reply_text`.
+/// (`own_words`).
 fn replies_of(
     pty: &crate::pty::PtyManager,
     id: &str,
@@ -828,30 +796,18 @@ pub struct ReportPart {
     pub file: Option<String>,
 }
 
-/// A wait's reply as its report alone (`luna_session_wait`'s default), held to
-/// what one result carries as a whole reply is: a report past MAX_TEXT is cut,
-/// naming a file with the whole of it. Nothing to do without a reply.
-pub fn report_reply(id: &str, w: &mut Waited) {
+/// A wait's reply as its report alone (`luna_session_wait`'s default). Nothing
+/// to do without a reply. What one result has no room for is cut as it is
+/// answered, naming a file with the whole (mcp/size.rs).
+pub fn report_reply(w: &mut Waited) {
     if let (Some(r), Some(_)) = (&w.report, &w.reply) {
-        w.reply = reply_text(id, &Said::one_turn(vec![r.text.clone()]), true);
+        w.reply = Some(r.text.clone());
     }
-}
-
-/// `report_reply` for a wait on several: each reply its report, and all of
-/// them held together to one result's limit (`share_replies`), each cut one
-/// naming a file with its whole.
-pub fn report_replies(results: &mut [WaitedOne]) {
-    for r in results.iter_mut() {
-        if let (Some(report), Some(_)) = (&r.waited.report, &r.waited.reply) {
-            r.waited.reply = Some(report.text.clone());
-        }
-    }
-    share_replies(results);
 }
 
 /// `reply_text` and its `ReportPart`; None for no messages.
-fn reply_with_report(id: &str, replies: &Said, cut: bool) -> Option<(String, ReportPart)> {
-    let text = reply_text(id, replies, cut)?;
+fn reply_with_report(id: &str, replies: &Said) -> Option<(String, ReportPart)> {
+    let text = reply_text(replies)?;
     let report = crate::agents::said::report_text(replies)?;
     let rest = replies.len().saturating_sub(1);
     let file = (rest > 0).then(|| crate::agents::said::note_file(id, &answer_text(replies))).flatten();
@@ -859,19 +815,9 @@ fn reply_with_report(id: &str, replies: &Said, cut: bool) -> Option<(String, Rep
     Some((text, ReportPart { text: report, rest, guessed, file: file.map(|p| p.to_string_lossy().into_owned()) }))
 }
 
-/// Messages as one reply in a tool result; None for no messages. `cut` keeps it
-/// to what one result carries, naming a file with the whole; a `wait_many`
-/// shares that out itself (`share_replies`).
-pub(super) fn reply_text(id: &str, replies: &Said, cut: bool) -> Option<String> {
-    if replies.is_empty() {
-        return None;
-    }
-    let text = answer_text(replies);
-    if !cut || text.chars().count() <= MAX_TEXT {
-        return Some(text);
-    }
-    let head: String = text.chars().take(MAX_TEXT).collect();
-    Some(format!("{head}\n\n[cut at {MAX_TEXT} characters; {}]", answer_file(id, replies)))
+/// Messages as one reply in a tool result; None for no messages.
+pub(super) fn reply_text(replies: &Said) -> Option<String> {
+    (!replies.is_empty()).then(|| answer_text(replies))
 }
 
 #[cfg(test)]
@@ -881,7 +827,7 @@ mod tests {
     use crate::agents::notifier::{held_for_wait, WAIT_HOLD_MS};
     use crate::agents::owed::{hand_over, last_shown, owe_from, retried, shown, Owed};
     use crate::agents::persist::ties_of;
-    use crate::agents::read::{transcripts, MAX_TEXT};
+    use crate::agents::read::transcripts;
     use crate::agents::registry::{reg, register};
     use crate::agents::teardown::forget;
 
@@ -1097,28 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_answer_is_cut_once_and_its_file_has_the_whole() {
-        let (caller, done, busy, dir) = several("long");
-        let account = dir.to_string_lossy().into_owned();
-        let long = "z".repeat(MAX_TEXT + 500);
-        let path = crate::claude::session::transcript_file(&account, &account, "sid-done");
-        std::fs::write(
-            &path,
-            format!("{}\n", serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": long }] } })),
-        )
-        .unwrap();
-        crate::background::test_turn_ended(&busy);
-        let call = crate::mcp::Call::new();
-        let w = wait_many(&caller, std::slice::from_ref(&done), false, "turn_done", 20, None, &call).unwrap();
-        let reply = w.results[0].waited.reply.as_ref().unwrap();
-        assert_eq!(reply.matches("[cut at").count(), 1, "once");
-        let file = reply.rsplit("; Report ").next().unwrap().rsplit_once(":1–").unwrap().0;
-        assert_eq!(std::fs::read_to_string(file).unwrap(), long, "the whole of it");
-        let _ = std::fs::remove_file(file);
-        leave(&[&caller, &done, &busy], &dir);
-    }
-
-    #[test]
     fn a_wait_on_several_is_refused_whole() {
         let none = serde_json::json!({});
         register("mw-me", Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, none);
@@ -1128,105 +1052,6 @@ mod tests {
         assert!(wait_many("mw-me", &["mw-me".into()], false, "turn_done", 1, None, &call).err().unwrap().contains("your own"));
         assert!(wait_many("mw-me", &["x".into()], false, "soon", 1, None, &call).err().unwrap().contains("unknown until"));
         forget("mw-me");
-    }
-
-    #[test]
-    fn a_report_reply_is_held_to_the_limit_alone_and_shared() {
-        let report = |text: String| ReportPart { text, rest: 2, guessed: false, file: None };
-        let waited = |text: String| Waited {
-            outcome: "turn_done",
-            state: "idle",
-            ask: None,
-            turns_ended: 1,
-            reply: Some("the whole reply".into()),
-            report: Some(report(text)),
-            failed: None,
-            stopped: None,
-            transcript_missing: false,
-            screen: None,
-            undelivered: None,
-            background_stopped: None,
-            said: Vec::new(),
-            job_debt: None,
-            scope: None,
-            lost: Vec::new(),
-        };
-        // One report past the limit: cut, and the cut names a file with all of it.
-        let long = "R".repeat(MAX_TEXT + 100);
-        let mut w = waited(long.clone());
-        report_reply("rl-one", &mut w);
-        let reply = w.reply.unwrap();
-        assert!(reply.chars().count() < MAX_TEXT + 300 && reply.contains("[cut at"), "{}", reply.len());
-        let file = reply.rsplit("; Report ").next().unwrap().rsplit_once(":1–").unwrap().0;
-        assert_eq!(std::fs::read_to_string(file).unwrap(), long);
-        let _ = std::fs::remove_file(file);
-        // A short one is itself; no reply stays none.
-        let mut w = waited("Short.".into());
-        report_reply("rl-one", &mut w);
-        assert_eq!(w.reply.as_deref(), Some("Short."));
-        let mut w = Waited { reply: None, ..waited("Short.".into()) };
-        report_reply("rl-one", &mut w);
-        assert!(w.reply.is_none());
-        // Several: their reports together within one result.
-        let mut results: Vec<WaitedOne> =
-            (0..3).map(|i| WaitedOne { id: format!("rl-{i}"), waited: waited(format!("{i}").repeat(MAX_TEXT / 2)) }).collect();
-        report_replies(&mut results);
-        let total: usize = results.iter().filter_map(|r| r.waited.reply.as_ref()).map(|t| t.chars().count()).sum();
-        assert!(total < MAX_TEXT + 1000, "{total}");
-        for r in &results {
-            let text = r.waited.reply.as_ref().unwrap();
-            assert!(text.contains("several sessions sharing this result"), "{}", &text[text.len() - 80..]);
-            let file = text.rsplit("; Report ").next().unwrap().rsplit_once(":1–").unwrap().0;
-            assert_eq!(std::fs::read_to_string(file).unwrap().chars().count(), MAX_TEXT / 2, "the whole report");
-            let _ = std::fs::remove_file(file);
-        }
-    }
-
-    #[test]
-    fn several_long_replies_share_one_result() {
-        let one = |id: &str, reply: Option<String>| WaitedOne {
-            id: id.into(),
-            waited: Waited {
-                outcome: "turn_done",
-                state: "idle",
-                ask: None,
-                turns_ended: 1,
-                reply,
-                report: None,
-                failed: None,
-                stopped: None,
-                transcript_missing: false,
-                screen: None,
-                undelivered: None,
-                background_stopped: None,
-                said: Vec::new(),
-                job_debt: None,
-                scope: None,
-                lost: Vec::new(),
-            },
-        };
-        let mut results = [
-            one("s-short", Some("short".into())),
-            one("s-none", None),
-            one("s-long", Some("x".repeat(MAX_TEXT))),
-            one("s-long2", Some("y".repeat(MAX_TEXT))),
-        ];
-        share_replies(&mut results);
-        assert_eq!(results[0].waited.reply.as_deref(), Some("short"), "room left for the short one whole");
-        assert_eq!(results[1].waited.reply, None);
-        for r in &results[2..] {
-            let text = r.waited.reply.as_ref().unwrap();
-            assert!(text.contains("several sessions sharing this result"), "{}", &text[text.len() - 80..]);
-            let file = text.rsplit("; Report ").next().unwrap().rsplit_once(":1–").unwrap().0;
-            assert_eq!(std::fs::read_to_string(file).unwrap().chars().count(), MAX_TEXT, "the whole of it");
-            let _ = std::fs::remove_file(file);
-        }
-        let total: usize = results.iter().filter_map(|r| r.waited.reply.as_ref()).map(|t| t.chars().count()).sum();
-        assert!(total < MAX_TEXT + 1000, "{total}");
-
-        let mut small = [one("s-a", Some("a".repeat(100))), one("s-b", Some("b".repeat(100)))];
-        share_replies(&mut small);
-        assert_eq!(small[0].waited.reply.as_ref().unwrap().len(), 100, "what fits is left alone");
     }
 
     #[test]

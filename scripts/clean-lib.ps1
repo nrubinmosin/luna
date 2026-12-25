@@ -20,7 +20,7 @@ $TargetPlaces = 'test-build/target', 'test-build/fake-cli-release-target', 'src-
 $hex = '[0-9a-f]{32}'
 $GeneratedFolders = "provision-$hex", 'provision-artifacts', "bind-$hex", "acceptance-artifacts-$hex", "image-baseline-$hex",
     'environment-test', "fake-cli-$hex", "w13a2?-$hex-work", 'probe-signin', "probe-check-$hex",
-    "(check-text|linux-cargo|clean-test|repair-test)-$hex", 'trim-target-[A-Za-z0-9]{6}', 'test-accounts-selftest-[0-9a-f]{8}',
+    "(check-text|linux-cargo|clean-test|repair-test|windows-filter)-$hex", 'trim-target-[A-Za-z0-9]{6}', 'test-accounts-selftest-[0-9a-f]{8}',
     '(check-changes|live-tests-lib|notices-lib|release-lib|supply-chain)-tests', 'notices', 'live-tests', 'windows-tests',
     'windows-tests-package'
 $GeneratedFiles = '.*\.log', "w13a2?-$hex-proxy", "windows-tests-$hex\.json"

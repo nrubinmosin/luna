@@ -89,6 +89,7 @@ $steps = @(
                 @{ Name = 'nothing private in the tracked files'; File = 'scripts/check-private.sh'; Args = '--tree' }
                 @{ Name = 'fake CLI exclusion tests'; File = 'scripts/fake-cli-exclusion.test.sh' }
                 @{ Name = 'fake CLI build isolation tests'; File = 'scripts/fake-cli-build.test.ps1' }
+                @{ Name = 'Windows test filter tests'; File = 'scripts/windows-tests.test.ps1' }
                 @{ Name = 'Linux Cargo lock-wait stream test'; File = 'scripts/linux-cargo.test.ps1'; Args = '-Shell', $shell }
                 @{ Name = 'trim-target tests'; File = 'scripts/trim-target.test.sh' }
                 @{ Name = 'stale build image tests'; File = 'scripts/build-images.test.ps1' }

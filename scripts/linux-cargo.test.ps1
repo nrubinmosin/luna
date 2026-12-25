@@ -40,9 +40,46 @@ try {
     Remove-Item -LiteralPath $scratch.FullName
 }
 
+# What linux-check.ps1 -Filter runs, on a made-up cargo that knows two tests and one it ignores.
+$bash = Join-Path (Split-Path -Parent $Shell) ($IsWindows ? 'bash.exe' : 'bash')
+$cargo = @'
+set -e
+cargo() {
+    local all="$*"
+    case "$all" in
+        *' --no-run') echo built ;;
+        *' -- --list') printf 'live::signs_in: test\nmcp::size::fits: test\nrelay::ends: test\n\n3 tests, 0 benchmarks\n' ;;
+        *' -- --list --ignored') printf 'live::signs_in: test\n\n1 test, 0 benchmarks\n' ;;
+        *) echo "ran${all#*--tests}" ;;
+    esac
+}
+'@
+foreach ($case in @(
+        @{ Filter = @(); Code = 0; Said = 'ran' }
+        @{ Filter = @('relay'); Code = 0; Said = 'built ran -- relay' }
+        # As `pwsh -File` hands them over, and as a session does.
+        @{ Filter = @('relay,size::fits'); Code = 0; Said = 'built ran -- relay size::fits' }
+        @{ Filter = @('relay', 'mcp::'); Code = 0; Said = 'built ran -- relay mcp::' }
+        @{ Filter = @('relay,rely'); Code = 1; Said = 'built -Filter rely matches no test that runs' }
+        # In what the list says beside the names, and in no name.
+        @{ Filter = @('benchmarks'); Code = 1; Said = 'built -Filter benchmarks matches no test that runs' }
+        @{ Filter = @('relay,live::'); Code = 1; Said = 'built -Filter live:: matches no test that runs' })) {
+    $said = & $bash -c (ConvertTo-BashScript "$cargo`n$(Get-LinuxTestScript $case.Filter)")
+    if ($LASTEXITCODE -ne $case.Code -or "$said" -cne $case.Said) {
+        throw "-Filter $($case.Filter -join ' + '): expected '$($case.Said)' ($($case.Code)), got '$said' ($LASTEXITCODE)"
+    }
+}
+foreach ($refused in 'relay,', '', 'a b', '$(id)') {
+    foreach ($filter in @('relay', $refused), @($refused)) {
+        $threw = try { $null = Get-LinuxTestScript $filter; $false } catch { $true }
+        if (-not $threw) { throw "-Filter took '$refused'" }
+    }
+}
+$global:LASTEXITCODE = 0
+Write-Output 'Linux test filter test passed'
+
 # A Windows checkout's copy step, run here on a made-up checkout, and what the
 # run after it is given.
-$bash = Join-Path (Split-Path -Parent $Shell) ($IsWindows ? 'bash.exe' : 'bash')
 $scratch = New-Item -ItemType Directory -Force (Join-Path $RepoRoot "test-build/linux-cargo-$([guid]::NewGuid().ToString('n'))")
 $kept = 'Cargo.toml', '.claude/settings.json', 'src-tauri/src/lib.rs', 'src-tauri/crates/target.rs'
 $left = '.git/HEAD', '.claude/worktrees/other/Cargo.toml', 'test-build/rm-luna-test.exe', 'src-tauri/target/debug/luna', 'src-tauri/fuzz/target/fuzzed'

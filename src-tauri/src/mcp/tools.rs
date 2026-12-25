@@ -195,8 +195,8 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         {
             "name": "luna_message_list",
             "description": say(
-                "Transcript (yours; scope all: any). since: cursor; last: newest N (default 1; all after since). Past 60k chars, rest: count left. toolCalls: call markers (Claude). screen: terminal. id: Luna ID or full CLI session ID.",
-                "Your helper's transcript. since: cursor; last: newest N (default 1; all after since). Past 60k chars, rest: count left. toolCalls: call markers (Claude). screen: terminal. id: Luna ID or full CLI session ID."
+                "Transcript (yours; scope all: any). since: cursor; last: newest N (default 1; all after since). rest: N more at cursor/restSince. toolCalls: call markers (Claude). screen: terminal. id: Luna ID or full CLI session ID.",
+                "Your helper's transcript. since: cursor; last: newest N (default 1; all after since). rest: N more at cursor/restSince. toolCalls: call markers (Claude). screen: terminal. id: Luna ID or full CLI session ID."
             ),
             "inputSchema": s(json!({ "id": string, "since": count, "last": count, "toolCalls": flag, "screen": flag, "scope": scope }), &["id"]),
             "annotations": reads

@@ -61,7 +61,7 @@ with **Luna tools** ticked (off by default), a lead (a helper spawned with
 | Instructions: what Luna is, how a spawn and its notice go, where the guide is | chats with Luna tools, leads; Claude Code and Codex | every request: Claude Code puts a server's instructions in its system prompt; whether Codex shows them to its model was not checked | 153 | the **Luna tools** box; a spawn's `tools`. The text: not editable yet (below) |
 | Tool descriptions and their schemas. A chat gets 23 on This PC and 19 in a guest. A lead gets 19 and 17, and its tools reach only the sessions under it. | the same | Claude Code keeps the ten tools that drive helpers loaded. Tool search loads accounts, runs, the guide, notifications, power, Luna's settings and all Library tools on demand. Codex 0.178.0 defers MCP tools when tool search is available, using its own policy. [Codex source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2802-L2807) | 3,023 for a chat and 2,352 for a lead on This PC. In a guest, 2,598 and 2,214. The estimate includes deferred schemas. | the same |
 | `luna_guide_get` answers | whoever asks; a lead's index and sections leave out the tools it is not offered | per call, as a tool result; nothing asks a session to read any | the index ~165 on This PC and ~139 in guests, a topic's section about 171 to 1,370 ([Measured sizes](#measured-sizes)) | read only when the model asks |
-| Tool results | the caller | per call | as large as what was asked: a message read is cut at 60,000 characters (~15,000 tokens); a wait or report gives the report and a count of the rest | the call's own arguments (`last`, `reply`, `since`) |
+| Tool results | the caller | per call | as large as what was asked: 30,000 bytes at most (~7,500 tokens), the rest by a cursor or in a file it names; a wait or report gives the report and a count of the rest | the call's own arguments (`last`, `reply`, `since`) |
 
 ## What a session is told of its role
 
@@ -187,10 +187,10 @@ included. Checked by `context_page.rs`.
 | `guide-sessions` | 5,487 | 1,372 |
 | `guide-accounts` | 1,392 | 348 |
 | `guide-spawning` | 2,914 | 729 |
-| `guide-getting` | 1,662 | 416 |
+| `guide-getting` | 2,172 | 543 |
 | `guide-answering` | 2,998 | 750 |
 | `guide-restart` | 1,013 | 253 |
 | `guide-working` | 2,215 | 554 |
 | `guide-library` | 717 | 179 |
-| `guide-settings` | 2,506 | 627 |
+| `guide-settings` | 2,504 | 626 |
 | `guide-moving` | 2,280 | 570 |

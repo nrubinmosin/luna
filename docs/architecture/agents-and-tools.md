@@ -599,16 +599,32 @@ person's. `send` into a session on a blocking dialog refuses.
 
 - `read` comes from the transcript (Claude Code: user/assistant without
   `tool_result`; Codex: `response_item` messages) with a byte cursor over whole
-  lines. A result is held to 60,000 characters (`MAX_TEXT`; Claude Code cuts an
-  MCP result past 25,000 tokens): from `since` it keeps the oldest messages
-  that fit and moves the cursor to where they end; with `last` the newest;
-  `leftOut` counts the rest.
+  lines. Held to one answer's size (below): from `since` it keeps the oldest
+  messages that fit and moves the cursor to where they end; with `last` the
+  newest, and `restSince` is where the ones left out begin; `rest` counts them.
+  A message with no room by itself is cut and names a file with the whole.
+- **Every answer is held to 30,000 bytes** (`mcp/size.rs` `ANSWER`), as Codex
+  keeps 10,000 tokens of a result, at four bytes each, and cuts out its middle,
+  and Claude Code puts one past 25,000 tokens or 50,000 characters in a file
+  ([CLI compatibility](../cli-compatibility.md)). Counted is the text the CLI is
+  handed: the JSON with its escapes, in bytes, and the screens beside it. A tool
+  with a cursor ends its page there (`read`, `luna_session_list`). All others
+  pass `size::answered` on the way out: screens keep their last lines and
+  replies their start, sharing the room; a wait on several keeps each session's
+  row and takes what is long out of it (`rows`); then the longest field goes, a
+  list down to the rows that fit and anything else entirely, since a Library text
+  that ends early could be written back as the whole. `leftOut` counts what is
+  missing by field. The whole is in a private file beside the notices' answers
+  (`said::note_file`), which the answer names; where none can be written, a cut
+  reply names `luna_message_list`. An error is held to 8,000 bytes,
+  as Claude Code keeps 5,000 characters of each end of one over some 11,000.
+  `luna_settings_get` counts what it leaves out and writes no file (ADR-0050).
 - `screen` is the pty's output drawn by `vt100` at the pty's size, the
   terminal kept per session (`pty::Drawn`): the last 40 lines a person would
   see.
 - `wait(turn_done)` counts turn ends (the record's `turnsEnded`, `activity::Life`) and
-  returns everything said past the debt's transcript offset, report first;
-  past `MAX_TEXT` it names a file with the whole answer. `wait_many` (`ids`,
+  returns everything said past the debt's transcript offset, report first.
+  `wait_many` (`ids`,
   `mode: any|all`) is one `wait` per id on its own thread, at most 16 distinct
   ids. A wait lasts `timeoutSec`, 600 s unless set, held to 1 to 1,800 s.
 - `send` waits up to 12 s after Enter for a turn to begin.
@@ -738,7 +754,8 @@ turn, stopped on a prompt (once per stop) or exited.
   the whole; it starts the autoDelete count over (`looked`), and with `ack` a
   report of all of an owed answer, its turn over, hands it over as a whole read
   does (`hand_over`, undone by a cancel); else nothing. It reads as a read does: its cursor stops before a line still
-  being written, the report is cut at 60,000 characters, and a `since` that finds
+  being written, a report too long for one answer is cut and its file holds it
+  whole, which an `ack` collects too, and a `since` that finds
   nothing finds nothing (only a read with no cursor falls back to a resumed
   conversation's last word).
 - A `wait` still out for that answer (`waits`) delivers it instead; if it has

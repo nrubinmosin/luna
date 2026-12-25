@@ -144,8 +144,14 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   `failed` is a turn error; `stopped` is a Luna stop; `transcriptMissing` means reply unknown.
   `reportGuessed` marks a report picked without the CLI's final-answer marker.
   Cancellation leaves the answer owed. Read HTML-escaped Claude wait code via `luna_message_list`.
-- A completed wait, `luna_report_get` with `ack: true`, or a full uncut read collects the
-  finished answer. Follow cursors for cut messages. Requests before collection share the answer.
+- A completed wait, `luna_report_get` with `ack: true`, or a read of all of it collects the
+  finished answer. Requests before collection share the answer.
+- Any tool's answer is at most 30,000 bytes, which both CLIs take whole, and says what it had no
+  room for. `rest` counts the messages left out: of `luna_message_list`, read on with `since` as
+  `cursor` has it, or after `last` as `restSince` has it; of a wait or `luna_report_get`, `file`
+  has them all. `nextCursor` gives the next rows. `[cut: N more characters; whole: <path>]`
+  ends a text cut short. `leftOut` has, by field, the `rows` or `bytes` that are not here and the
+  `file` with all of that field. Read such a file in parts.
 
 ## Answering and steering
 - A session in state `question` or `waiting` has an `ask`: the questions with their options, or
@@ -234,12 +240,12 @@ The Library holds the skills and instructions Luna gives its sessions. Read an i
 - `luna_settings_get`: how Luna is set on This PC, as rows of `name`, `value` and `change`. With no
   `names`: every row but the skills', and how many `skills` there are. `names` takes whole names
   and prefixes that end in `/`: `skills/`, `skills/<name>/`, `accounts/`, `instructions/`, `cli/`.
-  `missing`: the prefixes that could not be read, and why. `more`: how many rows were left out, as
-  an answer is held to 30,000 bytes: ask for fewer at a time.
+  `missing`: the prefixes that could not be read, and why. `more`: how many rows there was
+  no room for: ask for fewer at a time.
 - `askByName` in it: rows that list folders of the user's projects, given for their whole name only,
   never a prefix, and Claude Code's for one account in a request. Ask only when the task needs it.
   `lists` in such a row says what they are. `value` is the list, or `{folders, more}` where `more`
-  others were left out (past 200, over 1,000 characters, or no room). `\u{202e}` in one stands for a
+  others were left out (past 200, over 1,000 characters, or no room): Luna's window has them all. `\u{202e}` in one stands for a
   character that does not show; its backslashes are doubled then.
 - `change` says who changes it. `now`: you, with `luna_setting_set`. `now or asks`: you too, at
   once if nobody gets or may do more by it (fewer helpers, an account helpers may not use, a skill

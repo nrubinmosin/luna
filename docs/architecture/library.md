@@ -1289,8 +1289,8 @@ argument for the target, source directory, submitting session or review
 decision. List and get use the calling core's held exchange reader. The
 version is the existing item digest. For an excluded item, the reader
 reports the diagnostic and can enumerate safe file sizes without reading
-content. Each textual response returns at most 60,000 file bytes. A system
-text the person changed comes with Luna's own beside it (`luna`), unless the two
+content. A text too long for one answer is in a file the answer names
+(`mcp/size.rs`). A system text the person changed comes with Luna's own beside it (`luna`), unless the two
 say the same but for line ends (`says_lunas`).
 
 Proposals apply the patch in memory against that item's current digest,

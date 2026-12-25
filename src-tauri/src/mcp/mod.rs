@@ -14,6 +14,7 @@ mod args;
 mod dispatch;
 mod guide;
 mod settings;
+pub(crate) mod size;
 mod tools;
 pub(crate) use tools::names as tool_names;
 
@@ -1139,6 +1140,18 @@ mod tests {
         let many: Vec<String> = (0..17).map(|i| format!("wm-{i}")).collect();
         assert!(wait(json!({ "ids": many })).contains("16 at most"), "a thread each: bounded");
         assert!(wait(json!({ "ids": ["nobody"] })).contains("unknown session"));
+    }
+
+    #[test]
+    fn an_error_that_quotes_a_long_argument_is_held_to_what_is_kept_of_one() {
+        tooled("long-error");
+        let id = "\u{e9}\"\\".repeat(20_000);
+        let body = json!({ "jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": { "name": "luna_session_get", "arguments": { "id": id } } });
+        let r = handle("long-error", &body.to_string()).unwrap()["result"].clone();
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(r["isError"] == true && text.len() < 10_000 && text.starts_with("unknown session"), "{}", text.len());
+        let file = text.rsplit_once("; whole: ").unwrap().1.trim_end_matches(']');
+        assert!(std::fs::read_to_string(file).unwrap().contains(&id));
     }
 
     #[test]

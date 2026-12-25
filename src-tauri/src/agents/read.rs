@@ -6,14 +6,11 @@ use crate::agents::delivery::screen_of;
 use crate::agents::lost::{lost_count, lost_whole, undelivered_note};
 use crate::agents::owed::{background_stopped_note, hand_over_scope, looked, queue_settled, seen, AnswerScope};
 use crate::agents::registry::{authorize_view, label, reg};
+use crate::mcp::size;
 use crate::provider::Provider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-
-/// The most of a session's words one tool result carries: Claude Code cuts
-/// an MCP result past 25,000 tokens.
-pub(super) const MAX_TEXT: usize = 60_000;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Message {
@@ -57,10 +54,13 @@ pub struct Reading {
     pub messages: Vec<Message>,
     /// Pass back as `since` to read only what came after.
     pub cursor: u64,
-    /// Messages MAX_TEXT left out of this result: read from `since` on,
-    /// the ones after `cursor`, still to read; with `last`, older ones.
+    /// Messages this result had no room for (mcp/size.rs): read from `since`
+    /// on, the ones after `cursor`, still to read; with `last`, older ones,
+    /// which a read from `rest_since` on gives.
     #[serde(skip_serializing_if = "is_zero")]
     pub rest: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_since: Option<u64>,
     /// See `state_of`.
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,13 +82,14 @@ pub struct Reading {
     /// final answer (`said::report_guessed`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub report_guessed: bool,
-    /// Of a report read with `rest`: a file holding all it said, report first.
+    /// Of a report read with `rest`, or with a report too long for one result:
+    /// a file holding all it said, report first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// The answer owed for this report was collected (`ack`): no notice follows.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub acked: bool,
-    /// A message was cut to MAX_TEXT (its text says where the whole is).
+    /// A message was cut, and no file has it whole.
     #[serde(skip)]
     pub cut: bool,
 }
@@ -286,10 +287,11 @@ type Messages = (Vec<Message>, u64);
 
 /// The conversation of a session from `since` (a cursor from an earlier read;
 /// None = from the start), trimmed to the last `last` messages when asked,
-/// and to MAX_TEXT: read on from `since`, to the oldest that fit, the cursor
-/// put back to where they end; with `last`, to the newest. A read that hands
-/// over all the session said since the caller asked it something collects
-/// that answer, as a `wait` would. `report` reads the report alone (`report_read`).
+/// and to what one result carries (mcp/size.rs): read on from `since`, to the
+/// oldest that fit, the cursor put back to where they end; with `last`, to the
+/// newest. One that has no room by itself is cut, and says which file has it.
+/// A read that hands over all the session said since the caller asked it
+/// something collects that answer, as a `wait` would.
 #[allow(clippy::too_many_arguments)]
 pub fn read(
     caller: &str,
@@ -323,8 +325,8 @@ pub fn read(
     };
     let (mut messages, mut cursor) = messages_at(from);
     let found = messages.len();
-    // Left out at the front (`last`, or MAX_TEXT keeping the newest) and at
-    // the back (MAX_TEXT keeping the oldest).
+    // Left out at the front (`last`, or the room keeping the newest) and at
+    // the back (the room keeping the oldest).
     let (mut front, mut back) = (0, 0);
     if let Some(n) = last {
         let n = n.max(1);
@@ -333,13 +335,34 @@ pub fn read(
             messages.drain(..front);
         }
     }
-    let size = |m: &Message| m.text.chars().count();
-    let mut rest = 0;
-    let mut text_cut = false;
-    if messages.iter().map(size).sum::<usize>() > MAX_TEXT {
+    let turns_ended = ts.map(|t| t.turns_ended).unwrap_or(0);
+    let (state, ask) = state_of(id);
+    // Ahead of the hand-over, which takes it off. With an answer still to come
+    // it stays for the notice; with none owed this read is all that tells it.
+    let (undelivered, lost_ids) = undelivered_note(caller, id);
+    let (background_stopped, said) = background_stopped_note(caller, id);
+    let mut reading = Reading {
+        transcript_missing: messages.is_empty() && !transcript_found(pty, id),
+        messages: Vec::new(),
+        cursor,
+        rest: 0,
+        rest_since: None,
+        state,
+        ask,
+        turns_ended,
+        screen: with_screen.then(|| screen_of(pty, id)).flatten(),
+        undelivered,
+        background_stopped,
+        report_guessed: false,
+        file: None,
+        acked: false,
+        cut: false,
+    };
+    let room = reading.room();
+    if messages.iter().map(size::of_value).sum::<usize>() > room {
         // As many as fit, and the first one taken whatever its size.
         let fit = |sizes: &mut dyn Iterator<Item = usize>| {
-            let (mut room, mut keep) = (MAX_TEXT, 0);
+            let (mut room, mut keep) = (room, 0);
             for n in sizes {
                 if n > room && keep > 0 {
                     break;
@@ -350,36 +373,37 @@ pub fn read(
             keep
         };
         if last.is_some() {
-            let keep = fit(&mut messages.iter().rev().map(size));
-            rest = messages.len() - keep;
-            front += rest;
-            messages.drain(..rest);
+            let keep = fit(&mut messages.iter().rev().map(size::of_value));
+            reading.rest = messages.len() - keep;
+            if let Some(p) = path.as_ref().filter(|_| reading.rest > 0) {
+                reading.rest_since = Some(if front == 0 { from } else { cursor_after(p, from, cursor, found, front, &messages_at) });
+            }
+            front += reading.rest;
+            messages.drain(..reading.rest);
         } else {
-            let keep = fit(&mut messages.iter().map(size));
-            rest = messages.len() - keep;
-            back = rest;
-            if rest > 0 {
+            let keep = fit(&mut messages.iter().map(size::of_value));
+            back = messages.len() - keep;
+            reading.rest = back;
+            if back > 0 {
                 messages.truncate(keep);
                 if let Some(p) = &path {
                     cursor = cursor_after(p, from, cursor, found, keep, &messages_at);
                 }
             }
         }
-        for m in messages.iter_mut() {
-            if let Some(cut) = cut_to_max(&m.text) {
-                m.text = cut;
-                text_cut = true;
-            }
+        // Only one taken whatever its size is over it, and is alone then.
+        for m in messages.iter_mut().filter(|m| size::of_value(m) > room) {
+            let file = size::kept(id, &m.text);
+            reading.cut |= file.is_none();
+            cut_to(m, room, file.as_deref());
         }
     }
-    let turns_ended = ts.map(|t| t.turns_ended).unwrap_or(0);
-    let (state, ask) = state_of(id);
     // All of the answer: every message past where the question found the
-    // transcript is in this result, whole, the session's own word last. A
-    // read begun past that point, a `last` that left some of them out, a
-    // read cut short, is not the answer, and the notice still comes.
+    // transcript is in this result, or in the file it names, the session's own
+    // word last. A read begun past that point, a `last` that left some of them
+    // out, a read cut short, is not the answer, and the notice still comes.
     let whole = owed.is_some_and(|o| {
-        !text_cut
+        !reading.cut
             && back == 0
             && from <= o.cursor
             && messages.last().is_some_and(|m| m.role == "assistant")
@@ -393,12 +417,8 @@ pub fn read(
         && owed.is_some_and(|o| {
             (turns_ended > o.baseline || o.wake.silent == Some(turns_ended)) && (!o.queued || queue_settled(&key, o, turns_ended))
         });
-    // Ahead of the hand-over, which takes it off. With an answer still to come
-    // it stays for the notice; with none owed this read is all that tells it.
-    let (undelivered, lost_ids) = undelivered_note(caller, id);
-    let (background_stopped, said) = background_stopped_note(caller, id);
-    let lost = undelivered.is_some() && lost_whole(caller, id);
-    if lost || settles || (undelivered.is_some() && owed.is_none()) {
+    let lost = reading.undelivered.is_some() && lost_whole(caller, id);
+    if lost || settles || (reading.undelivered.is_some() && owed.is_none()) {
         let count = if lost { lost_count(caller, id) } else { turns_ended };
         let scope = owed.map(|o| AnswerScope::read(caller, id, o, known.provider, count, Some(cursor)));
         transcript_path(pty, id);
@@ -408,22 +428,7 @@ pub fn read(
     } else {
         seen(caller, id, turns_ended);
     }
-    Ok(Reading {
-        transcript_missing: messages.is_empty() && !transcript_found(pty, id),
-        messages,
-        cursor,
-        rest,
-        state,
-        ask,
-        turns_ended,
-        screen: with_screen.then(|| screen_of(pty, id)).flatten(),
-        undelivered,
-        background_stopped,
-        report_guessed: false,
-        file: None,
-        acked: false,
-        cut: text_cut,
-    })
+    Ok(Reading { messages, cursor, ..reading })
 }
 
 /// The report of what the session said since `since`, else since the caller
@@ -433,8 +438,8 @@ pub fn read(
 /// answer collected: a notice owed still comes, its file holding the whole.
 ///
 /// Read as any read is: the cursor handed back is where the reader stopped,
-/// before a line still being written; a report past MAX_TEXT is cut as any
-/// message is (`cut_to_max`); a cursor past the transcript's end reads it from
+/// before a line still being written; a report that has no room is cut as any
+/// message is (`cut_to`); a cursor past the transcript's end reads it from
 /// the top. An explicit `since` that finds nothing is nothing: only a read
 /// with no cursor of its own takes, as a notice does (`said::replies_since`),
 /// the last word of a conversation that went on in a transcript of its own.
@@ -463,42 +468,39 @@ fn report_read(caller: &str, id: &str, provider: Provider, since: Option<u64>) -
     let previous = since.is_none().then(|| owed.and_then(|o| o.request_match)).flatten();
     let replies = crate::agents::said::said_of(found).asked_after(crate::agents::owed::requests_of(caller, id), previous);
     let report_guessed = crate::agents::said::report_guessed(&replies);
-    let mut cut = false;
     // The rest it said is a file away, report first, for a caller that wants it.
-    let file = (replies.len() > 1)
-        .then(|| crate::agents::said::note_file(id, &crate::agents::said::answer_text(&replies)))
-        .flatten()
-        .map(|p| p.to_string_lossy().into_owned());
-    let messages: Vec<Message> = crate::agents::said::report_text(&replies)
-        .map(|text| {
-            let text = match cut_to_max(&text) {
-                Some(shorter) => {
-                    cut = true;
-                    shorter
-                }
-                None => text,
-            };
-            Message { role: "assistant".into(), text, after_cli: false, joined: false, final_answer: false }
-        })
-        .into_iter()
-        .collect();
+    let whole = || size::kept(id, &crate::agents::said::answer_text(&replies));
+    let text = crate::agents::said::report_text(&replies);
     let (state, ask) = state_of(id);
-    Reading {
-        transcript_missing: messages.is_empty() && !transcript_found(pty, id),
-        rest: replies.len().saturating_sub(messages.len()),
-        messages,
+    let mut reading = Reading {
+        transcript_missing: text.is_none() && !transcript_found(pty, id),
+        rest: replies.len().saturating_sub(text.iter().len()),
+        rest_since: None,
+        messages: Vec::new(),
         cursor,
         state,
         ask,
         turns_ended: crate::activity::turn_state(id).map(|t| t.turns_ended).unwrap_or(0),
         screen: None,
         undelivered: None,
-        background_stopped: None,
+        background_stopped: background_stopped_note(caller, id).0,
         report_guessed,
-        file,
+        file: (replies.len() > 1).then(whole).flatten(),
         acked: false,
-        cut,
+        cut: false,
+    };
+    let message = |text| Message { role: "assistant".into(), text, after_cli: false, joined: false, final_answer: false };
+    if let Some(mut message) = text.map(message) {
+        if size::of_value(&message) > reading.room() {
+            reading.file = reading.file.or_else(whole);
+            reading.cut = reading.file.is_none();
+            // Named twice: beside the message too, which takes room.
+            let room = reading.room();
+            cut_to(&mut message, room, reading.file.as_deref());
+        }
+        reading.messages.push(message);
     }
+    reading
 }
 
 /// What a test runs between an ack's look at the debt and its taking it.
@@ -511,8 +513,9 @@ pub(super) static BEFORE_ACK: Mutex<Option<fn()>> = Mutex::new(None);
 /// all of it and nothing moved while it was read: the same debt (by revision)
 /// and turn count before and after, the turn over, the read begun where the
 /// question found the transcript and ended at its end (no line still being
-/// written), and the report whole, not cut. Anything else leaves it owed, and
-/// `acked` says which. A cancel after the response puts the debt back.
+/// written), and the report whole, here or in the file named. Anything else
+/// leaves it owed, and `acked` says which. A cancel after the response puts the
+/// debt back.
 pub fn report_get(caller: &str, id: &str, since: Option<u64>, ack: bool, call: &crate::mcp::Call) -> Result<Reading, String> {
     let known = authorize_view(caller, id)?;
     let key = (caller.to_string(), id.to_string());
@@ -562,17 +565,22 @@ pub fn report_get(caller: &str, id: &str, since: Option<u64>, ack: bool, call: &
     Ok(reading)
 }
 
-/// A message's text cut to MAX_TEXT characters, saying how much more there is
-/// and where it is whole; None when it fits.
-fn cut_to_max(text: &str) -> Option<String> {
-    let n = text.chars().count();
-    (n > MAX_TEXT).then(|| {
-        let more = n - MAX_TEXT;
-        format!(
-            "{}\n\n[cut: {more} more characters; transcript via luna_session_get include:[\"paths\"]]",
-            text.chars().take(MAX_TEXT).collect::<String>()
-        )
-    })
+impl Reading {
+    /// The bytes one result has for messages beside all this, the places for
+    /// the counts still to come among it: a quarter of it at least. What else
+    /// is too long goes to a file as it is answered.
+    fn room(&self) -> usize {
+        size::ANSWER.saturating_sub(size::of_answer(&serde_json::json!(self)) + 150).max(size::ANSWER / 4)
+    }
+}
+
+/// A message cut to `room`, saying how much more of it there is and where it is
+/// whole: `file`, else its transcript.
+fn cut_to(message: &mut Message, room: usize, file: Option<&str>) {
+    let text = std::mem::take(&mut message.text);
+    let room = room.saturating_sub(size::of_value(message));
+    let at = file.map_or(r#"transcript via luna_session_get include:["paths"]"#.into(), |file| format!("whole: {file}"));
+    message.text = size::cut(&text, room, &at);
 }
 
 /// Where a read from `from`, which found `found` messages up to `end` and
@@ -678,7 +686,7 @@ mod tests {
     }
 
     /// `luna_report_get` reads as a read does: the reader's cursor, never past a
-    /// line still being written; a long report cut at MAX_TEXT; an explicit
+    /// line still being written; a long report cut to what a result carries; an explicit
     /// cursor that finds nothing finds nothing.
     #[test]
     fn an_ack_collects_only_a_whole_report_of_an_unmoved_debt() {
@@ -706,9 +714,14 @@ mod tests {
         // A line still being written: not all of it.
         asked(format!("{done}{}", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"and"#));
         assert!(!ack().acked && owed(), "a partial line is still to come");
-        // A report cut to the limit: not all of it.
-        asked(format!("{}{}", line("user", "Do it."), line("assistant", &"x".repeat(MAX_TEXT + 10))));
-        assert!(!ack().acked && owed(), "a cut report is not the answer");
+        // A report no result has room for: its file is the answer.
+        let long = "x".repeat(size::ANSWER + 10);
+        asked(format!("{}{}", line("user", "Do it."), line("assistant", &long)));
+        let got = crate::agents::with_no_notes(ack);
+        assert!(!got.acked && owed() && got.messages[0].text.contains("luna_session_get"), "no file: not all of it");
+        let got = ack();
+        assert!(got.acked && !owed(), "the whole is in the file it names");
+        assert_eq!(std::fs::read_to_string(got.file.unwrap()).unwrap(), long);
         // Asked again since, a turn on the way: the new debt is not this one's.
         asked(done.clone());
         owe_from(caller, id, crate::activity::turn_state(id).map(|t| t.turns_ended).unwrap_or(0), done.len() as u64);
@@ -754,7 +767,7 @@ mod tests {
             let content = if role == "user" { serde_json::json!(text) } else { serde_json::json!([{ "type": "text", "text": text }]) };
             format!("{}\n", serde_json::json!({ "type": role, "message": { "role": role, "content": content } }))
         };
-        let long = format!("REPORT {}", "x".repeat(MAX_TEXT + 500));
+        let long = format!("REPORT {}", "x".repeat(size::ANSWER + 500));
         let whole = format!("{}{}{}", line("user", "Do it."), line("assistant", "Working."), line("assistant", &long));
         let half = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"half"#;
         std::fs::write(&path, format!("{whole}{half}")).unwrap();
@@ -763,8 +776,12 @@ mod tests {
         let r = report_read("rr-caller", id, Provider::Claude, None);
         assert_eq!(r.messages.len(), 1);
         assert!(r.messages[0].text.starts_with("REPORT "), "the report");
-        assert!(r.messages[0].text.contains("[cut: 507 more characters;"), "cut at MAX_TEXT like any read");
-        assert!(r.messages[0].text.contains(r#"luna_session_get include:["paths"]"#));
+        let answer = size::of_answer(&serde_json::json!(r));
+        assert!(answer <= size::ANSWER && answer > size::ANSWER - 200, "as much as fits: {answer}");
+        let file = r.file.unwrap();
+        let (kept, more) = r.messages[0].text.split_once("\n\n[cut: ").unwrap();
+        assert_eq!(more, format!("{} more characters; whole: {file}]", long.len() - kept.len()));
+        assert!(std::fs::read_to_string(file).unwrap().starts_with(&format!("{long}\n\n---\n")), "the report whole, then the rest");
         assert_eq!(r.rest, 1, "the other message it said");
         assert_eq!(r.cursor, whole.len() as u64, "before the line still being written, not the file's end");
 
@@ -780,6 +797,65 @@ mod tests {
 
         transcripts().lock().unwrap().remove(id);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Whatever a conversation holds, one answer is what the CLIs take whole,
+    /// and what a caller gets by going on as each says adds up to all of it.
+    #[test]
+    fn the_parts_of_a_long_conversation_add_up_to_it() {
+        let (caller, id) = ("pg-caller", "pg-helper");
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        register(id, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", Some(caller), false, serde_json::json!({}));
+        let path = std::env::temp_dir().join(format!("luna-parts-{}.jsonl", std::process::id()));
+        transcripts().lock().unwrap().insert(id.to_string(), path.clone());
+        // Quotes, backslashes and line ends, which take two bytes in an answer,
+        // and letters that do in any text. The one amid them has room in none.
+        let said: Vec<String> =
+            (0..90).map(|n| format!("{n}: {}", "\"C:\\\u{e9}\u{6f22}\"\n".repeat(if n == 40 { 9000 } else { 20 + n * 3 }))).collect();
+        let line = |text: &String| serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": text }] } });
+        std::fs::write(&path, said.iter().map(|text| format!("{}\n", line(text))).collect::<String>()).unwrap();
+        let read = |since: Option<u64>, last: Option<usize>| {
+            let mut got = read(caller, id, since, last, false, false, &crate::mcp::Call::new()).unwrap();
+            let size = size::of_answer(&serde_json::json!(got));
+            assert!(size <= size::ANSWER, "{size}");
+            for m in &mut got.messages {
+                if let Some((_, file)) = m.text.split_once("; whole: ") {
+                    m.text = std::fs::read_to_string(file.trim_end_matches(']')).unwrap();
+                }
+            }
+            (got.messages.iter().map(|m| m.text.trim_end().to_owned()).collect::<Vec<_>>(), got.cursor, got.rest, got.rest_since)
+        };
+        let said: Vec<String> = said.iter().map(|text| text.trim_end().to_owned()).collect();
+
+        let (mut got, mut cursor, mut pages) = (Vec::new(), 0, 0);
+        loop {
+            let (messages, at, rest, rest_since) = read(Some(cursor), None);
+            got.extend(messages);
+            assert_eq!((rest, rest_since), (said.len() - got.len(), None), "counted, and `cursor` says where they are");
+            (cursor, pages) = (at, pages + 1);
+            if rest == 0 {
+                break;
+            }
+        }
+        assert!(got == said && pages > 5, "{} in {pages}", got.len());
+
+        // The newest first asked for: the ones left out are read from `restSince`.
+        let (newest, _, rest, since) = read(None, Some(60));
+        assert_eq!((newest.len() + rest, &newest[..]), (60, &said[said.len() - newest.len()..]));
+        let (mut older, mut at) = (Vec::new(), since.unwrap());
+        while older.len() < rest {
+            let (messages, cursor, ..) = read(Some(at), None);
+            older.extend(messages);
+            at = cursor;
+        }
+        assert_eq!(older[..rest], said[30..30 + rest]);
+        // What fits says nothing of a rest.
+        assert_eq!(read(None, Some(2)).2, 0);
+
+        transcripts().lock().unwrap().remove(id);
+        let _ = std::fs::remove_file(&path);
+        forget(id);
+        forget(caller);
     }
 
     #[test]

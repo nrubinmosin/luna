@@ -1,9 +1,9 @@
 //! What never reached a helper: text queued for it that it went without, or a
 //! first turn a core's going cut off before it got anywhere.
 
-use crate::agents::read::MAX_TEXT;
 use crate::agents::registry::{label, parent_of, reg};
 use crate::agents::said::note_file;
+use crate::mcp::size;
 
 /// Whether what `caller` is to hear of `id` is all there will be: it was asked, a core
 /// went before it got started, and nothing has that but Luna (`background::never_started`).
@@ -127,7 +127,7 @@ pub(super) fn undelivered_note(caller: &str, id: &str) -> (Option<String>, Vec<S
             )
         }
         Some(path) => undelivered_line(&lost, false, Some(&path)).trim_start().to_string(),
-        None => text.chars().take(MAX_TEXT).collect::<String>(),
+        None => size::cut(&text, size::ANSWER / 4, "no file could be written for them"),
     };
     (Some(note), ids)
 }

@@ -4,7 +4,7 @@
 use super::args::arguments_fit;
 use super::guide::guide_text_as;
 use super::tools::{names_as, REMOVED};
-use super::{content, Call};
+use super::{content, size, Call};
 use crate::agents;
 use crate::boundary::AbsPath;
 use serde_json::{json, Map, Value};
@@ -136,7 +136,7 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
 }
 
 fn failure(text: String) -> Value {
-    json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+    json!({ "content": [{ "type": "text", "text": size::error(text) }], "isError": true })
 }
 
 /// A call of a tool there is not, with the tools the caller is offered.
@@ -423,7 +423,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             })
             .map(|mut w| {
                 if reply_mode(a) == "report" {
-                    agents::report_reply(&id, &mut w);
+                    agents::report_reply(&mut w);
                 }
                 let report = w.report.clone();
                 let mut v = json!(w);
@@ -484,7 +484,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         _ => Err(unknown_tool(caller, name)),
     };
     match out {
-        Ok(v) => json!({ "content": content(v) }),
+        Ok(v) => json!({ "content": size::answered(if id.is_empty() { "answer" } else { &id }, v) }),
         Err(e) => failure(e),
     }
 }
@@ -536,9 +536,9 @@ fn reply_mode(a: &Value) -> &str {
 }
 
 /// A wait's result as its `reply` and `screen` ask, its reply already its
-/// report where that is asked (`agents::report_reply`, held to the limit
-/// there): with it, `rest` (how many more messages there are) and `file`
-/// (all of them); no reply with `none`; the screen only with `screen: true`.
+/// report where that is asked (`agents::report_reply`): with it, `rest` (how
+/// many more messages there are) and `file` (all of them); no reply with
+/// `none`; the screen only with `screen: true`.
 /// `report` is the agent layer's report part of this result, taken off it
 /// before it was turned into JSON.
 pub(super) fn as_asked(v: &mut Value, report: Option<agents::ReportPart>, a: &Value) {
@@ -597,7 +597,7 @@ fn wait_several(caller: &str, a: &Value, this: &Call) -> Result<Value, String> {
         this,
     )?;
     if reply_mode(a) == "report" {
-        agents::report_replies(&mut w.results);
+        w.results.iter_mut().for_each(|r| agents::report_reply(&mut r.waited));
     }
     let reports: Vec<Option<agents::ReportPart>> = w.results.iter().map(|r| r.waited.report.clone()).collect();
     let mut v = json!(w);

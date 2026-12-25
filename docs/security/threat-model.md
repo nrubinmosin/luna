@@ -1430,8 +1430,12 @@ Arguments that bound what a row grants:
   the dialog Luna reads once it holds the typing slot (`agents/answer.rs`, `background/ask.rs`).
 - `luna_session_wait`: 600 s unless `timeoutSec` says otherwise, 1 to 1,800 s;
   `ids` up to 16 distinct targets, each checked, `mode` `any` or `all`, no
-  `afterTurn` with them. Transcript reads and whole wait replies hold to
-  60,000 characters of text (`agents/wait.rs`, `agents/read.rs`).
+  `afterTurn` with them.
+- Every tool's answer holds to 30,000 bytes and an error to 8,000
+  (`mcp/size.rs`). What has no room is written owner-only to the folder the
+  notices' answers are in (`said::note_file`), swept with them after a week, and
+  the answer names the file: it holds nothing its caller was not being given.
+  `luna_settings_get` writes none: folders it has no room for are only counted.
 - `luna_report_get` with `ack: true` collects only an answer owed to the
   caller, once the whole report is read and the debt, turn and transcript
   still match; a canceled response puts the debt back (`agents/read.rs`).

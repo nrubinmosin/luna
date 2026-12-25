@@ -311,6 +311,118 @@ $Script
     }
 }
 
+# The bash that builds the workspace's tests and runs them, or those whose names
+# contain any of $Filter. Each of those must be in the name of one that runs, not
+# only of ignored ones, or what it was to run would be missed with nothing said. The strings are split at commas:
+# `pwsh -File` hands a list over whole.
+function Get-LinuxTestScript([string[]]$Filter = @()) {
+    $cargo = 'cargo test --locked --workspace --lib --bins --tests'
+    if ($Filter.Count -eq 0) { return $cargo }
+    $filters = @($Filter -split ',' | ForEach-Object { $_.Trim() })
+    # They go into the script as they are.
+    if (@($filters -cnotmatch '^[a-zA-Z0-9_:]+$').Count) { throw '-Filter needs a test name fragment in each position' }
+    @"
+$cargo --no-run
+list() { $cargo -- --list "`$@" 2>/dev/null | sed -n 's/: test`$//p'; }
+ignored=`$(list --ignored)
+names=`$(list | grep -vxF -e "`$ignored" || true)
+for part in $($filters -join ' '); do
+    case "`$names" in
+        *"`$part"*) ;;
+        *) echo "-Filter `$part matches no test that runs"; exit 1 ;;
+    esac
+done
+$cargo -- $($filters -join ' ')
+"@
+}
+
+# The tests behind `#[cfg(debug_assertions)]`, on themselves, their module or
+# their file: Linux's builds and CI's `rust-linux` hold them, and no Windows
+# build for tests does (Get-TestProfile). Read off the sources, so no build is
+# needed to name them: a module is where its file is (no `#[path]`), and an end
+# of one in a file is at its own indent, as rustfmt leaves it. A test that a
+# macro makes is not found. Each as its crate and the name its executable lists.
+function Get-DebugOnlyTests([string]$Workspace = (Join-Path $RepoRoot 'src-tauri')) {
+    $gate = '^\s*#!?\[cfg\((?!.*\bnot\().*\bdebug_assertions\b'
+    foreach ($manifest in Get-Item (Join-Path $Workspace 'Cargo.toml'), (Join-Path $Workspace 'crates/*/Cargo.toml') -ErrorAction SilentlyContinue) {
+        $source = Join-Path $manifest.DirectoryName 'src'
+        if (-not (Test-Path -LiteralPath $source)) { continue }
+        $crate = if ((Get-Content -LiteralPath $manifest.FullName -Raw) -match '(?m)^name\s*=\s*"([^"]+)"') { $Matches[1] }
+        # By module, those with a gate in them; a gated `mod x;` adds x's files.
+        # (PSBase, as a module may be called `keys`.)
+        $files = [Collections.Generic.Dictionary[string, string]]::new()
+        $lib = Test-Path -LiteralPath (Join-Path $source 'lib.rs')
+        foreach ($file in [IO.Directory]::EnumerateFiles($source, '*.rs', 'AllDirectories')) {
+            $module = [IO.Path]::GetRelativePath($source, $file) -replace '\.rs$'
+            # An executable over the library, whose tests are the library's.
+            if ($lib -and $module -match '^(main$|bin\b)') { continue }
+            $module = $module -replace '[\\/]', '::' -replace '(^|::)(lib|main|mod)$'
+            $files[$module] = $file
+        }
+        $todo = [Collections.Generic.Queue[object]]::new()
+        foreach ($module in $files.PSBase.Keys) {
+            if ([IO.File]::ReadAllText($files[$module]).Contains('debug_assertions')) { $todo.Enqueue(@($module, $false)) }
+        }
+        $names = [Collections.Generic.HashSet[string]]::new()
+        while ($todo.Count) {
+            $module, $all = $todo.Dequeue()
+            # The modules open around a line, each with its indent and gate.
+            $in = [Collections.Generic.Stack[object]]::new()
+            $in.Push(@{ Name = $module; Indent = -1; Gated = $all })
+            $gated = $false; $test = $false
+            foreach ($line in [IO.File]::ReadAllLines($files[$module])) {
+                if ($line -match '^\s*#!?\[') {
+                    if ($line -match $gate) { if ($line.TrimStart().StartsWith('#!')) { $in.Peek().Gated = $true } else { $gated = $true } }
+                    elseif ($line -match '^\s*#\[(\w+::)*test\b') { $test = $true }
+                    continue
+                }
+                if ($line -match '^\s*(//|$)') { continue }
+                $here = $in.Peek()
+                if ($line -match '^( *)\}' -and $Matches[1].Length -eq $here.Indent) { [void]$in.Pop() }
+                elseif ($line -match '^( *)(?:pub(?:\([^)]*\))? )?mod (\w+)( \{$|;)') {
+                    $inner = @($here.Name, $Matches[2] -ne '') -join '::'
+                    $gated = $gated -or $here.Gated
+                    if ($Matches[3] -ne ';') { $in.Push(@{ Name = $inner; Indent = $Matches[1].Length; Gated = $gated }) }
+                    elseif ($gated) {
+                        foreach ($child in $files.PSBase.Keys) { if ($child -ceq $inner -or $child.StartsWith("${inner}::")) { $todo.Enqueue(@($child, $true)) } }
+                    }
+                } elseif ($test -and ($gated -or $here.Gated) -and $line -match '^\s*(?:pub(?:\([^)]*\))? )?(?:async )?fn (\w+)') {
+                    [void]$names.Add((@($here.Name, $Matches[1] -ne '') -join '::'))
+                }
+                $gated = $false; $test = $false
+            }
+        }
+        foreach ($name in $names) { [pscustomobject]@{ Crate = $crate; Name = $name } }
+    }
+}
+
+# What windows-tests.ps1 -Filter says of its $Filters, the build holding $Names
+# and lacking $DebugOnly: Refused, why the run cannot be (a fragment that is in
+# no test's name there), or Missing, the tests it leaves out unasked.
+function Get-FilterFaults([string[]]$Filters, [string[]]$Names, [string[]]$DebugOnly, [string]$Dir) {
+    $of = { param($Part, $All) @($All | Where-Object { $_ -and $_.Contains($Part) }) }
+    $some = { param($All) (@($All | Select-Object -First 3) -join ', ') + $(if ($All.Count -gt 3) { ", and $($All.Count - 3) more" }) }
+    $lacking = @($DebugOnly | Where-Object { $_ -cnotin $Names })
+    $refused = foreach ($part in $Filters) {
+        if (& $of $part $Names) { continue }
+        $behind = @(& $of $part $lacking)
+        if (-not $behind) {
+            "-Filter $part matches no test in $Dir (one that a macro makes behind debug_assertions is not told apart: ./scripts/linux-check.ps1 -Filter $part has those)"
+            continue
+        }
+        "-Filter $part names only tests that need debug_assertions, which no Windows build for tests has, in CI either: " +
+        "$(& $some $behind). Run them with ./scripts/linux-check.ps1 -Filter $part, or push and read CI's rust-linux"
+    }
+    $missing = @($lacking | Where-Object { $name = $_; $Filters.Where({ $name.Contains($_) }, 'First') })
+    [pscustomobject]@{
+        Refused = @($refused) -join "`n"
+        Missing = if ($missing) {
+            "NOT RUN: at least $($missing.Count) that -Filter names need debug_assertions, which this build lacks: $(& $some $missing). " +
+            "./scripts/linux-check.ps1 -Filter $($Filters -join ',') runs them, and so does CI's rust-linux"
+        }
+    }
+}
+
 # The Rust toolchain is pinned in rust-toolchain.toml, the Docker images and
 # Cargo.toml. Agreement keeps rustup from fetching another toolchain at build
 # time. Each base image also needs a digest to pin its contents.

@@ -2488,10 +2488,7 @@ mod tests {
         let (known, o, path) = job_over_helper("jr-s", "jr-c", &format!("{prompt}{result}"));
         let pty = crate::pty::manager();
         // As `wait` puts it for `job_done`.
-        assert_eq!(
-            reply_text("jr-s", &said_since(pty, "jr-s", Provider::Claude, o.cursor), true).as_deref(),
-            Some("Here are the real results.")
-        );
+        assert_eq!(reply_text(&said_since(pty, "jr-s", Provider::Claude, o.cursor)).as_deref(), Some("Here are the real results."));
         // The same as the notice brings: nothing is settled without its report.
         let mut stood = o;
         stood.held = Some((3, now_ms() - BACKGROUND_GRACE_MS));
@@ -2501,7 +2498,7 @@ mod tests {
         assert!(line.contains("it wrote 1 message since your last notice"), "{line}");
         // Nothing since: nothing to hand over, not an old message.
         let (_, o2, path2) = job_over_helper("jr-q", "jr-c", "");
-        assert_eq!(reply_text("jr-q", &said_since(pty, "jr-q", Provider::Claude, o2.cursor), true), None);
+        assert_eq!(reply_text(&said_since(pty, "jr-q", Provider::Claude, o2.cursor)), None);
         for id in ["jr-s", "jr-q"] {
             crate::background::gone_for_test(id);
             forget(id);

@@ -15,7 +15,9 @@
 #   -Dir <path>                             another folder (relative to the repo root)
 #   -Filter <name>,<name>                    run tests whose names contain any filter;
 #                                            one that no test's name contains fails
-#                                            before any test is run
+#                                            before any test is run. Tests behind
+#                                            debug_assertions are in no build here:
+#                                            it says which of them a filter names
 #   -Package <crate>,<crate>                 build those crates' tests alone (gpui-pre-windows
 #                                            only when it is one of them), into a folder of
 #                                            their own, test-build\windows-tests-package;
@@ -193,8 +195,9 @@ if ($Run) {
             # Each fragment names a test, or what it was to run would be
             # missed with nothing said: a test's path is not always its file's.
             $names = @(foreach ($exe in $exes) { @(& $exe.FullName --list) -clike '*: test' -creplace ': test$' })
-            $nothing = @($filters | Where-Object { $part = $_; -not $names.Where({ $_.Contains($part) }, 'First') })
-            if ($nothing) { throw "-Filter $($nothing -join ', ') matches no test in $Dir" }
+            $debugOnly = @(Get-DebugOnlyTests | Where-Object { -not $packages -or $_.Crate -in $packages } | ForEach-Object Name)
+            $faults = Get-FilterFaults $filters $names $debugOnly $Dir
+            if ($faults.Refused) { throw $faults.Refused }
         }
         foreach ($exe in $exes) {
             Write-Output "== $($exe.Name)"
@@ -230,4 +233,5 @@ if ($Run) {
     }
     if ($filtered -and $passed -eq 0) { throw "no tests passed for -Filter $($filters -join ',')" }
     Write-Output "Windows unit tests: $passed passed, $ignored ignored, in $($exes.Count) executables"
+    if ($filtered -and $faults.Missing) { Write-Output $faults.Missing }
 }
