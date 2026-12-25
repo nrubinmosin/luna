@@ -242,6 +242,31 @@ fn a_taken_name_is_freed_before_the_update_is_finished() {
     assert!(s.hint.contains("in Docker Desktop first, then finish the update") && !s.hint.contains("Forget"), "{}", s.hint);
 }
 
+/// The link says what is in the way at a mismatch; the control line's trouble
+/// is of the same cause and names another.
+#[test]
+fn a_mismatch_is_not_put_on_docker() {
+    let case = row(json!({"offeredDigest":"new"}));
+    let row: Environment = serde_json::from_value(case.row).unwrap();
+    for (state, said) in [(LinkState::Mismatch, false), (LinkState::Down, true)] {
+        let link = CoreState { state, core: None, error: None, revision: 1 };
+        let s = standing(&Seen {
+            row: &row,
+            revision: 1,
+            docker: &Docker::Up,
+            doing: None,
+            at: None,
+            failed: None,
+            start_failed: None,
+            link: Some(&link),
+            control: Some("Check Docker Desktop."),
+            accounts: Some(1),
+            held: false,
+        });
+        assert_eq!(s.why.iter().any(|why| why.contains("Check Docker Desktop")), said, "{state:?}");
+    }
+}
+
 /// The buttons whose words are not the act's own.
 #[test]
 fn what_is_done_again_is_called_so() {

@@ -164,7 +164,7 @@ pub fn stop_from_args() -> bool {
     if std::env::args().nth(1).as_deref() != Some("--stop-core") {
         return false;
     }
-    if !crate::corelink::shut_down() {
+    if crate::corelink::shut_down().is_err() {
         std::process::exit(STILL_RUNNING);
     }
     true

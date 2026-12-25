@@ -24,7 +24,11 @@ const WAITING_TEXTS_CORE: &str = "waiting_texts_core";
 const HOOKS_CORE: &str = "library_hooks_core";
 /// What a core can take beyond the first v4 envelope, each kept with the hash of
 /// the core that can.
-pub(super) const CAPABILITIES: [&str; 3] = [ENVIRONMENT_CORE, WAITING_TEXTS_CORE, HOOKS_CORE];
+const CAPABILITIES: [&str; 3] = [ENVIRONMENT_CORE, WAITING_TEXTS_CORE, HOOKS_CORE];
+/// Which Luna put the core in (`build_mark`).
+const BUILD: &str = "core_build";
+/// All that is kept with an entry of the core in it.
+pub(super) const OF_THE_CORE: [&str; 4] = [ENVIRONMENT_CORE, WAITING_TEXTS_CORE, HOOKS_CORE, BUILD];
 const PART: u8 = 12;
 const SLICE: usize = 64 * 1024;
 use crate::library::exchange;
@@ -435,7 +439,21 @@ pub(super) fn capabilities(core_hash: &str) -> Extra {
     // Older hosts preserve extra registry fields. Tying the capability to
     // the executable prevents an older host's Refresh from carrying it to
     // a core that only accepts the original v4 envelope.
-    CAPABILITIES.map(|capability| (capability.to_owned(), core_hash.into())).into()
+    let mut kept: Extra = CAPABILITIES.map(|capability| (capability.to_owned(), core_hash.into())).into();
+    kept.insert(BUILD.into(), build_mark(core_hash).into());
+    kept
+}
+
+/// This build's core as an entry names it, with the hash for the reason above.
+fn build_mark(core_hash: &str) -> String {
+    format!("{core_hash} {} {}", env!("CARGO_PKG_VERSION"), env!("LUNA_CORE_FP"))
+}
+
+/// Whether the core in it is this build's, as far as the entry tells: a
+/// stopped environment has no core to ask. One that says nothing was put in
+/// by a Luna from before the mark, so by another build.
+pub(super) fn has_this_builds_core(entry: &Entry) -> bool {
+    entry.extra.get(BUILD).and_then(serde_json::Value::as_str) == Some(build_mark(&entry.core_hash).as_str())
 }
 
 /// Of a core another build may have installed: the seed alone.
@@ -973,10 +991,16 @@ mod tests {
         entry.extra.clear();
         record_environment_seed(&mut entry);
         assert!(!takes_waiting_texts(&entry) && !takes_hooks(&entry), "installed before the texts were");
+        assert!(!has_this_builds_core(&entry), "an earlier Luna put it in");
         entry.extra.extend(capabilities(&entry.core_hash));
         assert!(environment_seed(&entry) && takes_waiting_texts(&entry) && takes_hooks(&entry));
+        assert!(has_this_builds_core(&entry));
+        let ours = entry.extra.insert(BUILD.into(), format!("{} 0.1.0 0123456789abcdef", entry.core_hash).into()).unwrap();
+        assert!(!has_this_builds_core(&entry), "another build that keeps the mark put it in");
+        entry.extra.insert(BUILD.into(), ours);
         entry.core_hash = "a".repeat(64);
         assert!(!takes_waiting_texts(&entry) && !takes_hooks(&entry), "an older host put another core in");
+        assert!(!has_this_builds_core(&entry), "an older host keeps the mark and changes the core");
     }
 
     #[test]

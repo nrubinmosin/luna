@@ -261,6 +261,7 @@ const OPENS: &[Opens] = &[
     popup("environments", "environment-folder-remove-0", "environments"),
     popup("environments-no-folders", "environment-folder-add", "environments"),
     popup("environments-none", "environment-create", "environments"),
+    popup("environments-old-core", "environments-need-core", "environments"),
     popup("environments-name", "environment-new-name", "environment-new"),
     popup("environments-more", "environment-remove", "environment-more-list"),
     popup("environments-making", "environment-cancel-create", "environments"),

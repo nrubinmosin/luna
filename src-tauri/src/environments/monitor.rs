@@ -25,6 +25,8 @@ const RETRY: Duration = Duration::from_secs(2);
 const FIRST_CONTACT_GRACE: Duration = Duration::from_secs(15);
 const UNVERIFIED: &str = "Unable to verify guest control. Check Docker Desktop, then look at it in Environments.";
 const DESKTOP_UNAVAILABLE: &str = "Docker Desktop is unavailable.";
+/// Where Docker is known not to be at fault. Also said once contact is lost.
+const NO_CONTACT: &str = "Luna has no contact with this environment. It keeps trying.";
 
 #[derive(Default)]
 struct EngineOutage {
@@ -160,6 +162,7 @@ impl Observation {
             ObserveError::Control(why) => reason_for(why),
             ObserveError::EngineUnavailable => DESKTOP_UNAVAILABLE,
         };
+        let reason = if engine_absent && reason == NO_CONTACT { UNVERIFIED } else { reason };
         self.idle_until = None;
         self.reason = Some(reason);
         let engine_unverified = engine_absent || matches!(error, ObserveError::EngineUnavailable);
@@ -171,7 +174,7 @@ impl Observation {
             None
         } else if starting && !self.was_connected {
             let first = *self.first_unverified.get_or_insert(started);
-            (started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE).then_some(UNVERIFIED)
+            (started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE).then_some(reason)
         } else {
             self.first_unverified = None;
             match error {
@@ -887,8 +890,17 @@ fn reason_for(error: &str) -> &'static str {
         super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
         "Guest control needs an update." => "Guest control needs an update.",
         DESKTOP_UNAVAILABLE => DESKTOP_UNAVAILABLE,
+        super::driver::EXPOSED => super::driver::EXPOSED,
+        super::driver::PAUSED => super::driver::PAUSED,
+        why if not_dockers(why) => NO_CONTACT,
         _ => UNVERIFIED,
     }
+}
+
+/// The errors known to say nothing of Docker: the guest's relay closed, other
+/// work had the environment, or `docker exec` passed on the guest's own word.
+fn not_dockers(why: &str) -> bool {
+    matches!(why, super::control::CLOSED | super::store::BUSY | super::driver::OBSERVATION_CHANGED) || why.starts_with("docker exec ")
 }
 
 fn inactive_delay(id: &EnvironmentId, previous: Duration) -> Duration {
@@ -1119,17 +1131,17 @@ mod tests {
         let busy = ObserveError::Control(super::super::store::BUSY.into());
         report.failed(&id, now, &busy, false, false);
         assert_eq!(report.warned, None);
-        assert_eq!(report.reason, Some(UNVERIFIED));
+        assert_eq!(report.reason, Some(NO_CONTACT));
         assert!(!report.fresh_idle());
         report.failed(&id, now + FIRST_CONTACT_GRACE, &busy, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
         report.set(&id, now, None, Some(LOST));
         assert_eq!(report.warned, Some(LOST));
         report.connected = true;
         report.set(&id, now, None, None);
         report.disconnected();
         report.failed(&id, now, &busy, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
         let mut report = Observation::default();
         report.failed(&id, now, &ObserveError::Control("Invalid guest control response.".into()), false, false);
         assert_eq!(report.warned, Some(super::super::control::INVALID));
@@ -1146,7 +1158,7 @@ mod tests {
         report.failed(&id, now, &busy, false, false);
         assert_eq!(report.warned, None);
         report.failed(&id, now + FIRST_CONTACT_GRACE, &busy, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
         for hard in [super::super::control::INVALID, super::super::driver::INVALID_ENGINE_INFO, super::super::driver::UNSUPPORTED_ENGINE] {
             report.failed(&id, now, &hard.to_owned().into(), false, true);
             assert_eq!(report.warned, Some(hard));
@@ -1172,7 +1184,32 @@ mod tests {
         report.failed(&id, now + FIRST_CONTACT_GRACE, &ObserveError::EngineUnavailable, false, false);
         assert_eq!(report.warned, None);
         report.failed(&id, now, &closed, false, false);
-        assert_eq!(report.warned, Some(UNVERIFIED));
+        assert_eq!(report.warned, Some(NO_CONTACT));
+    }
+
+    #[test]
+    fn docker_is_left_out_only_where_it_is_known_not_to_be_at_fault() {
+        for docker in [
+            "Docker command did not finish in time (container inspect, limit 15s)",
+            "docker container failed (exit code: 1): no such container",
+            super::super::driver::INVALID_ENGINE_INFO,
+            super::super::driver::UNSUPPORTED_ENGINE,
+            "invalid Docker response",
+            "an error nobody listed",
+        ] {
+            assert_eq!(reason_for(docker), UNVERIFIED, "{docker}");
+        }
+        for other in [
+            super::super::control::CLOSED,
+            super::super::store::BUSY,
+            super::super::driver::OBSERVATION_CHANGED,
+            "docker exec failed (exit code: 1): the guest core does not match",
+        ] {
+            assert_eq!(reason_for(other), NO_CONTACT, "{other}");
+        }
+        for own in [super::super::driver::EXPOSED, super::super::driver::PAUSED] {
+            assert_eq!(reason_for(own), own);
+        }
     }
 
     #[test]

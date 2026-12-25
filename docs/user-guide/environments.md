@@ -117,7 +117,8 @@ An environment whose core is of another version cannot be used from this window
 until it is updated; the page says so, and what runs in it goes on. Chats left
 open in it hold the update, and this window cannot open them to end them: stop
 the environment's container in Docker Desktop, which ends what runs in it, then
-choose **Update…**. It runs after the update, with its chats still in the list.
+choose **Update…**, which stays on its page while it is stopped. It runs after
+the update, with its chats still in the list.
 Where Luna has found no update for it yet, **Check again** looks for one.
 
 Replacing the container ends the connection on purpose. The page and the

@@ -906,7 +906,18 @@ impl Render for EnvironmentsPanel {
         let body = if store.unread.is_some() && entries.is_empty() {
             body.child(ui::note(&p, "What you have in Docker is not touched. It shows here once the list can be read."))
         } else if store.list.is_none() && entries.is_empty() {
-            body.child(ui::note(&p, "Reading the environments…"))
+            let core = self.models.core.read(cx);
+            // No core to read them from until the person restarts it.
+            let restart = crate::banner::said(core.link(), core.was_up()).is_some_and(|said| said.restart);
+            body.child(if restart {
+                let how = format!(
+                    "Your environments show here once Luna's core is restarted: close this page, then {} in the bar at the top.",
+                    crate::banner::RESTART
+                );
+                ui::note(&p, how).selector(|| "environments-need-core".into())
+            } else {
+                ui::note(&p, "Reading the environments…")
+            })
         } else if entries.is_empty() {
             body.child(self.first(&p, cx))
         } else {

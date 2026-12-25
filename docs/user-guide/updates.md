@@ -84,9 +84,17 @@ checks the version and build again when the guest connects. If Luna cannot
 verify that exact core, it does not substitute a different release or use
 an unsigned download.
 
-A window-only update can leave the previous native core running with
-your sessions. If Environments says that they need the new core,
-finish your sessions, choose **Quit** on **This PC**, then reopen Luna.
+An update stops the sessions of This PC, not those in environments. While a
+chat is open in an environment, the core from before the update stays, and a bar
+at the top of the updated Luna says so. Choose **Restart the core** there:
+chats in environments keep running, and Environments shows its list after it.
+Then [update each environment](environments.md#updating). While Luna works on
+an environment, the core does not restart, and the bar says so: let that finish
+and press it again.
+
+An update that changes the window alone keeps the core as well, with no bar.
+If Environments then says that it needs this version of the core, finish your
+sessions, choose **Quit** on **This PC**, then reopen Luna.
 If you open a different build during an environment operation, Luna
 leaves the busy core running. The version mismatch stays on screen after
 the operation finishes. Close and reopen the window to check again.

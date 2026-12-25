@@ -97,6 +97,9 @@ pub(super) enum ObserveError {
 pub(super) const OBSERVATION_CHANGED: &str = "The environment changed.";
 pub(crate) const ENGINE_UNAVAILABLE: &str = "Docker Desktop Linux engine unavailable:";
 pub(super) const INVALID_ENGINE_INFO: &str = "Docker Desktop returned invalid engine information.";
+pub(super) const EXPOSED: &str =
+    "Docker TCP port 2375 is reachable. Turn off Expose daemon on tcp://localhost:2375 in Docker Desktop before starting an environment.";
+pub(super) const PAUSED: &str = "The Docker container is paused or restarting.";
 pub(super) const UNSUPPORTED_ENGINE: &str =
     "unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory";
 
@@ -1259,6 +1262,7 @@ fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {
     match text.split_once(' ') {
         Some((found, "created" | "exited" | "dead")) if found == id => Ok(false),
         Some((found, "running")) if found == id => Ok(true),
+        Some((found, "paused" | "restarting")) if found == id => Err(PAUSED.into()),
         _ => Err("Cannot confirm the recorded container state.".into()),
     }
 }
@@ -1506,7 +1510,7 @@ fn container_state(c: &Value) -> Result<State, String> {
         return Err(RESTARTING.into());
     }
     if state["Paused"] == true {
-        return Err("The Docker container is paused or restarting.".into());
+        return Err(PAUSED.into());
     }
     match (state["Status"].as_str(), state["Running"].as_bool()) {
         (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),

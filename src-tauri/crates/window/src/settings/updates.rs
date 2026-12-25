@@ -80,6 +80,9 @@ impl SettingsPanel {
         // One with sessions in it that this window may not use is no core
         // that is not there.
         let wrong = match (link.state, &link.core) {
+            (LinkState::Mismatch, Some(core)) if core.sessions == 0 => {
+                Some(("the core is of another build", "The core of another build of Luna is still running."))
+            }
             (LinkState::Mismatch, _) => Some(("sessions run in another build", "Your sessions run in another build of Luna.")),
             (LinkState::Elevated, Some(_)) => {
                 Some(("sessions run as administrator", "Your sessions run in a Luna that was started as administrator."))
@@ -238,6 +241,8 @@ impl SettingsPanel {
         let since = core.map(|core| format!("running since {}", local_time(core.started as i64))).unwrap_or_default();
         let old = self.old_core(cx);
         let marked = |tone, words: String| ui::marked(p, tone, div().min_w_0().child(words));
+        // Why the core here did not stop for a restart.
+        let refused = link.error.as_ref().map(|why| format!(" It did not restart: {why}")).unwrap_or_default();
         let about = match (link.state, core) {
             (LinkState::Up, Some(core)) => match (old, &self.version) {
                 (Some(old), Some(new)) => {
@@ -247,12 +252,17 @@ impl SettingsPanel {
             },
             (LinkState::Up, None) => div().child("Running."),
             (LinkState::Starting, _) => div().child("Starting…"),
+            (LinkState::Mismatch, Some(core)) if core.sessions == 0 => marked(
+                Tone::Attention,
+                format!("Luna's core {}, of another build, with no session in it. Restart it to go on.{refused}", core.version),
+            ),
             (LinkState::Mismatch, Some(core)) => marked(
                 Tone::Attention,
                 format!(
-                    "Luna's core {}, of another build, with {} in it. Restart it to work with them here.",
+                    "Luna's core {}, of another build, with {} in it. Restart it to work with {} here.{refused}",
                     core.version,
-                    plural(core.sessions, "session")
+                    plural(core.sessions, "session"),
+                    if core.sessions == 1 { "it" } else { "them" }
                 ),
             ),
             (LinkState::Elevated, Some(core)) => marked(

@@ -559,7 +559,8 @@ fn whys(seen: &Seen<'_>, s: &Standing, up: bool) -> Vec<String> {
     {
         link.error.iter().for_each(|why| add(why.clone()));
     }
-    if row.status != "Stopped" && s.tone != Tone::Busy {
+    // At a mismatch the link has said what is in the way.
+    if row.status != "Stopped" && s.tone != Tone::Busy && seen.link.is_none_or(|link| link.state != LinkState::Mismatch) {
         seen.control.iter().for_each(|why| add((*why).to_owned()));
     }
     whys

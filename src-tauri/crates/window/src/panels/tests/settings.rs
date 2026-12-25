@@ -563,7 +563,9 @@ fn no_session_can_run_is_said_only_where_none_can(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let s = on(&mut f, Page::Updates);
     let core = serde_json::to_value(crate::demo::core()).unwrap();
+    let none = serde_json::to_value(crate::dto::Core { sessions: 0, ..crate::demo::core() }).unwrap();
     for (revision, state, core, line) in [
+        (1, "mismatch", none, "the core is of another build"),
         (2, "mismatch", core.clone(), "sessions run in another build"),
         (3, "elevated", core, "sessions run as administrator"),
         (4, "elevated", Value::Null, "no session can run now"),

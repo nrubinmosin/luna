@@ -1044,9 +1044,9 @@ fn list_with_offer(
         "updateError": offer.err().filter(|error| *error != BUSY),
         "environments": rows.unwrap_or_default().iter().map(|row| {
             let rec = &row.record;
-            // Old receipts cannot start even to produce a UI mismatch.
-            // Offer a same-image Refresh while the container is stopped.
-            let refresh = row.needs_seed_refresh || id == Some(&rec.id);
+            // Nobody hears a mismatch from a stopped one, and an old receipt
+            // cannot start to give it. Its core is offered all the same.
+            let refresh = row.needs_core_refresh || id == Some(&rec.id);
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             let (delivery, control_error) = super::monitor::row_status(&rec.id);
             json!({
@@ -1102,7 +1102,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         let rows = vec![maintenance::Row {
             record: record.clone(),
             supported: installed,
-            needs_seed_refresh: false,
+            needs_core_refresh: false,
             recovery: None,
             provisioning: None,
             fingerprint: String::new(),
@@ -1120,7 +1120,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     let rows = vec![maintenance::Row {
         record,
         supported: true,
-        needs_seed_refresh: true,
+        needs_core_refresh: true,
         recovery: None,
         provisioning: None,
         fingerprint: String::new(),
@@ -1133,7 +1133,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
     let mut same = ImageDescriptor::update_test_offer(1);
     same.image_version = rows[0].record.image_version;
     same.digest.clone_from(&rows[0].record.image_digest);
-    assert!(offered_update(&rows[0], Some(&same), rows[0].needs_seed_refresh).is_some());
+    assert!(offered_update(&rows[0], Some(&same), rows[0].needs_core_refresh).is_some());
     let failed = list_with_offer(None, true, Ok(rows), Err("fixture channel signature failed"));
     assert_eq!(failed["updateError"], "fixture channel signature failed");
     assert!(failed["environments"][0]["offeredDigest"].is_null());

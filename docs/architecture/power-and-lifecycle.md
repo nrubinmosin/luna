@@ -613,7 +613,12 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   (its pid gone) blocks nothing; an old core still running holds `core.lock`,
   so the new one leaves at once and no core comes up for the window. A
   core of another build with no sessions is replaced at once; with sessions only
-  on a button. A core of an older version whose sessions were stopped for an
+  on a button. So is one with `Welcome.environment_work` (`coordinator::busy`):
+  work on an environment goes on, a power rule is armed, or an environment is
+  not known to be idle, as with a chat open in it. An update through the
+  updater or by Setup meets it the same way: it stops the sessions of This PC
+  and none of an environment, and the new window decides by the same `verdict`.
+  The restart on the button ends no guest. A core of an older version whose sessions were stopped for an
   update (`Welcome.stopped_for_update`: `Stop::Update` not called off) and
   are all helpers between turns counted only for what their turns
   left running (`Welcome.left_only`, read with the count under one lock,

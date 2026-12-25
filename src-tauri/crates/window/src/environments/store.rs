@@ -399,7 +399,7 @@ impl Store {
             local.status_error.clone_from(&rows.status_error);
             self.checked = true;
         }
-        let up = id.and_then(|id| guest(id, cx)).is_some_and(|guest| guest.core.read(cx).link().state == LinkState::Up);
+        let answers = id.and_then(|id| guest(id, cx)).is_some_and(|guest| crate::models::reached(guest.core.read(cx).link(), cx));
         let retry = match (id, answer) {
             (Some(id), answer) => {
                 let Some(index) = local.environments.iter().position(|row| row.id == id) else { return false };
@@ -413,7 +413,7 @@ impl Store {
                         if let Some(mut checked) = checked {
                             persisted = checked.lifecycle_failure.is_some();
                             stopped = checked.status == "Stopped";
-                            started = checked.status == "Running" && up;
+                            started = checked.status == "Running" && answers;
                             let row = &mut local.environments[index];
                             if checked.fingerprint == row.fingerprint {
                                 checked.offered_digest = row.offered_digest.take();

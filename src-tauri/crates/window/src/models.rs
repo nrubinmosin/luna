@@ -429,6 +429,21 @@ impl Models {
     }
 }
 
+/// Whether the core a start was for runs, of this build or of another: then
+/// the start did its work, and what is in the way of the window is the link's
+/// to say. A core of this build that cannot be used (it refused, or is
+/// another environment's) leaves the start's own error standing.
+pub(crate) fn reached(link: &CoreState, cx: &App) -> bool {
+    let ours = || crate::target_models(&crate::identity::Target::ThisPc, cx)?.core.read(cx).link().core.clone();
+    match link.state {
+        LinkState::Up => true,
+        LinkState::Mismatch => {
+            link.core.as_ref().zip(ours()).is_none_or(|(it, us)| (&it.version, &it.fingerprint) != (&us.version, &us.fingerprint))
+        }
+        _ => false,
+    }
+}
+
 /// One message from the inbox, on the window's thread.
 pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
     match message {

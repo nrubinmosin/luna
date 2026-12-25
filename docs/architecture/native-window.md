@@ -600,7 +600,11 @@ library's page scrolls to its editor and Save.
 
 The core banner (`banner.rs`) explains the core state for
 `down`, `mismatch` and `elevated`, with Restart the core where a restart
-helps (`core_restart`). While the core is being found, started or replaced
+helps (`core_restart`). At a mismatch it counts the sessions of This PC, and
+where the core reports environment work, which need not be a chat, it adds that
+the restart ends no chat in an environment. A core that refused the restart, as
+while an operation on an environment runs, is back in the banner with its
+reason. Environments, with no list to show then, points to that button. While the core is being found, started or replaced
 (`starting`) it says the window is waiting for it, in a color of its own: that
 is never told as a failure. `up` has no banner, unless the core has never been
 able to read Luna's settings and so starts nothing

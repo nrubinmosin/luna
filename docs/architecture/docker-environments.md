@@ -220,6 +220,13 @@ the container is stopped, before any UI handshake. With development
 receipts that predate seeding, an older running guest can remain
 unreachable from the window until it goes idle and the operator runs
 Refresh.
+The entry also keeps which build put the core in (`core_build`: the core's
+hash, Luna's version and the core fingerprint, `seed::has_this_builds_core`).
+Nothing in a stopped environment can tell of a mismatch, so the panel offers
+the same-image refresh by that record, before a start. No record, or one of
+another hash (an older Luna keeps the field and changes the core), means
+another build. An older Luna that finishes an update of this one leaves this
+core with no record; Update then writes the record and replaces nothing.
 Creation, Start, Prepare and discovery share the launch transaction.
 
 1. The native core projects the shared Luna settings into an envelope.
@@ -708,6 +715,15 @@ since the proxy may come back after the core. It is keyed by environment ID
 because an update changes the receipt and so replaces the observation, and
 publishes `environment://delivery` itself when the period ends, so a long
 observer backoff cannot delay it. Logs, power holds and other targets are unchanged.
+`controlError` sends a person to Docker Desktop, except for the errors known
+not to be Docker's (`monitor.rs` `not_dockers`): a closed guest relay, an
+environment other work holds or changed, and what `docker exec` passes on of
+the guest. Those are told as no contact. An exposed port 2375 and a paused or
+restarting container are told as what they are. The page leaves it out at a mismatch,
+which the link explains. A start whose core turns out to be of another build
+has succeeded: its failure is dropped with the link's word. One that reached a
+core of this build that refused, or of another identity, keeps its failure
+(the window's `models.rs` `reached`).
 The window shows the operation's label through the guest's
 `expected_shutdown`, and the environment's page shows no alerts while its
 update runs. The panel's `Store` watches each guest link while it holds the rows and asks for

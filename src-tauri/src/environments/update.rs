@@ -48,7 +48,8 @@ pub(crate) struct RecoveryOffer {
 pub(crate) struct Row {
     pub record: EnvironmentRecord,
     pub supported: bool,
-    pub needs_seed_refresh: bool,
+    /// The core in it is not of this build, or not known to be.
+    pub needs_core_refresh: bool,
     pub fingerprint: String,
     pub removing: bool,
     pub status: &'static str,

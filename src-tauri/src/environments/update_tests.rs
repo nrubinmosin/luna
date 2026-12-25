@@ -543,7 +543,30 @@ fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
     assert!(f.actions().iter().any(|a| a == "inspect stop"));
     assert_eq!(f.saved().seed_version, seed::VERSION);
     assert!(seed::environment_seed(&f.saved()));
+    assert!(seed::has_this_builds_core(&f.saved()), "else the same update is offered again");
     f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap();
+}
+
+/// An older Luna finished an update of this build: the core stays, the record
+/// of who put it in does not, and the offer that makes has to end.
+#[test]
+fn an_offer_for_the_record_alone_writes_it_and_replaces_nothing() {
+    let f = Fixture::new(Fault::LostCore);
+    for left in [None, Some("another build's")] {
+        let mut store = Store::open(&f.driver.root).unwrap();
+        let entry = &mut store.entries[0];
+        entry.seed_version = seed::VERSION;
+        entry.extra = seed::capabilities(&entry.core_hash);
+        entry.extra.remove("core_build").unwrap();
+        entry.extra.extend(left.map(|mark| ("core_build".to_owned(), mark.into())));
+        store.save().unwrap();
+        drop(store);
+        assert!(settings_row(f.saved(), true).needs_core_refresh);
+        assert_eq!(f.run().unwrap().container_id.as_deref(), Some(OLD));
+        assert!(!settings_row(f.saved(), true).needs_core_refresh);
+        assert!(f.actions().is_empty() && f.saved().update.is_none());
+        assert!(f.run().unwrap_err().contains("no newer"), "nothing is left to do");
+    }
 }
 
 #[test]

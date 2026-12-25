@@ -6,11 +6,15 @@ use crate::ipc::GuestIdentity;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+fn needs_core_refresh(e: &Entry) -> bool {
+    !seed::environment_seed(e) || !seed::has_this_builds_core(e)
+}
+
 fn settings_row(e: Entry, image_usable: bool) -> Row {
     let fingerprint = lifecycle::fingerprint(&e);
     let legacy = e.require_current().is_err();
     let supported = !legacy && e.maintenance == logic::MAINTENANCE_VERSION;
-    let needs_seed_refresh = !seed::environment_seed(&e);
+    let needs_core_refresh = needs_core_refresh(&e);
     let provisioning = if legacy {
         Some(Provisioning::LegacyLayout)
     } else if e.recovery {
@@ -31,7 +35,7 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
     Row {
         record: e.record,
         supported,
-        needs_seed_refresh,
+        needs_core_refresh,
         recovery,
         provisioning,
         fingerprint,
@@ -60,6 +64,20 @@ fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
     entry.recovery_reason = None;
     entry.recovery = false;
     assert_eq!(settings_row(entry, true).provisioning, None);
+}
+
+/// Nothing runs in a stopped one that could tell of its version: what put the
+/// core in decides whether the same image is offered for its core alone.
+#[cfg(test)]
+#[test]
+fn a_stopped_environment_with_another_builds_core_needs_a_refresh() {
+    let mut entry = super::tests::entry("work");
+    entry.extra = seed::capabilities(&entry.core_hash);
+    seed::record_environment_seed(&mut entry);
+    assert!(!settings_row(entry.clone(), true).needs_core_refresh);
+    entry.extra.clear();
+    seed::record_environment_seed(&mut entry);
+    assert!(settings_row(entry, true).needs_core_refresh, "put in by a Luna from before the mark");
 }
 
 impl Driver {
@@ -210,6 +228,18 @@ impl Driver {
         let core_refresh =
             image.digest == old.record.image_digest && image.image_version == old.record.image_version && core_hash != old.core_hash;
         if !(logic::advances(&old.record, image) || core_refresh) {
+            // An older Luna that finished an update of ours kept the core and
+            // dropped the record of it, so it was offered again. The core is
+            // this one: only the record is to be written.
+            if image.digest == old.record.image_digest && image.image_version == old.record.image_version && core_hash == old.core_hash {
+                let mut known = old.clone();
+                known.extra.extend(seed::capabilities(&core_hash));
+                if needs_core_refresh(&old) && !needs_core_refresh(&known) {
+                    store.entry = known;
+                    store.save()?;
+                    return Ok(old.record);
+                }
+            }
             return Err("There is no newer environment image or Linux executable to install.".into());
         }
         progress(Progress::Downloading);
@@ -283,10 +313,10 @@ pub(super) fn candidate(old: &Entry, journal: &Journal) -> Entry {
     next.slot = Some(journal.nonce.clone());
     next.control = journal.control;
     next.seed_version = journal.seed_version;
-    for capability in seed::CAPABILITIES {
-        next.extra.remove(capability);
-        if let Some(value) = journal.extra.get(capability) {
-            next.extra.insert(capability.into(), value.clone());
+    for kept in seed::OF_THE_CORE {
+        next.extra.remove(kept);
+        if let Some(value) = journal.extra.get(kept) {
+            next.extra.insert(kept.into(), value.clone());
         }
     }
     if seed::environment_seed(&next) {

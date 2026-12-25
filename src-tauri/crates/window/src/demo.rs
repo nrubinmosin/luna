@@ -395,6 +395,11 @@ impl Scene {
                 }),
             );
         }
+        if self.name == "environments-old-core" {
+            // Offered, and nothing answers until the core is restarted.
+            host.answer(crate::panels::cmd::ENVIRONMENT_LIST, Value::Null);
+            host.defer(crate::panels::cmd::ENVIRONMENT_LIST);
+        }
         if self.name == "environments-stopping" {
             host.defer(crate::panels::cmd::ENVIRONMENT_STOP);
         }
@@ -1032,6 +1037,7 @@ pub fn core() -> Core {
         sessions: 2,
         refused: None,
         codex_sandbox_available: None,
+        environment_work: false,
     }
 }
 
@@ -1193,6 +1199,19 @@ pub fn scenes() -> Vec<Scene> {
             one("core-replacing", up.clone(), vec![up.clone(), link(LinkState::Starting, None, None)]),
             one("core-down", link(LinkState::Down, None, Some("the core is not reachable: pipe closed")), vec![]),
             one("core-mismatch", link(LinkState::Mismatch, Some(older.clone()), None), vec![]),
+            one(
+                "core-mismatch-environments",
+                link(LinkState::Mismatch, Some(Core { sessions: 0, environment_work: true, ..older.clone() }), None),
+                vec![],
+            ),
+            Scene {
+                drive: vec!["panel environments"],
+                ..one(
+                    "environments-old-core",
+                    link(LinkState::Mismatch, Some(Core { sessions: 0, environment_work: true, ..older.clone() }), None),
+                    vec![],
+                )
+            },
             one(
                 "core-elevated",
                 link(LinkState::Elevated, Some(Core { refused: Some("elevated".into()), ..core() }), Some(elevated)),

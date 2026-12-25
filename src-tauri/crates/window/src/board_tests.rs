@@ -3060,6 +3060,80 @@ mod clicks {
         serde_json::to_value(CoreState { state: LinkState::Mismatch, core: None, error: Some("another core".into()), revision }).unwrap()
     }
 
+    /// The core runs, so the start did its work: that the window cannot use it
+    /// is said of the link, and a stop later is a stop.
+    #[gpui::test]
+    fn a_start_that_reached_a_core_of_another_version_did_not_fail(cx: &mut TestAppContext) {
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |_| {});
+        let stopped = |revision| serde_json::to_value(CoreState { state: LinkState::Stopped, core: None, error: None, revision }).unwrap();
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), stopped(1));
+        let target = guest.host.binding().target;
+        let finish = |w: &mut W<'_>| {
+            guest.workspace.update(w.cx, |ws, cx| ws.finish_start(Some("The guest core does not match.".into()), cx));
+        };
+        let failed =
+            |w: &W<'_>| guest.workspace.read_with(w.cx, |ws, _| matches!(ws.environment_start, workspace::EnvironmentStart::Failed(_)));
+        finish(&mut w);
+        assert!(failed(&w));
+        // The link's word comes after the start's, or before it.
+        w.mailbox.local(target.clone(), event::CORE_STATE, mismatch(2));
+        w.cx.run_until_parked();
+        assert!(!failed(&w));
+        finish(&mut w);
+        assert!(!failed(&w));
+        w.mailbox.local(target, event::CORE_STATE, stopped(3));
+        w.cx.run_until_parked();
+        assert!(!failed(&w), "a stop in Docker is no failed start");
+    }
+
+    /// A core of this build that cannot be used is no start that worked.
+    #[gpui::test]
+    fn a_start_whose_core_of_this_build_refused_keeps_its_error(cx: &mut TestAppContext) {
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |_| {});
+        let refused = crate::dto::Core { refused: Some("elevated".into()), ..demo::core() };
+        let link = CoreState { state: LinkState::Mismatch, core: Some(refused), error: None, revision: 1 };
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), serde_json::to_value(link).unwrap());
+        guest.workspace.update(w.cx, |ws, cx| ws.finish_start(Some("The guest core refused.".into()), cx));
+        assert!(guest.workspace.read_with(w.cx, |ws, _| matches!(ws.environment_start, workspace::EnvironmentStart::Failed(_))));
+    }
+
+    /// The same for the panel's word of a failed Start, once the row runs.
+    #[gpui::test]
+    fn the_panel_drops_a_failed_start_that_reached_another_version(cx: &mut TestAppContext) {
+        use crate::environments::EnvironmentWork;
+        let older = crate::dto::Core { version: "0.0.1".into(), ..demo::core() };
+        for (core, kept) in [(older, false), (demo::core(), true)] {
+            let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+                host.answer(panels_cmd::ENVIRONMENT_LIST, guest_rows(json!({})));
+            });
+            let link = CoreState { state: LinkState::Mismatch, core: Some(core), error: None, revision: 1 };
+            attach_catalog(&mut w, &demo::chats_state(1, true), serde_json::to_value(link).unwrap());
+            let id = "b".repeat(32);
+            w.models.core.update(w.cx, |core, _| {
+                let failed =
+                    EnvironmentWork::Failed { name: "guest".into(), reason: "No match.".into(), command: panels_cmd::ENVIRONMENT_START };
+                core.environment_work.insert(id.clone(), failed);
+            });
+            w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+            w.cx.run_until_parked();
+            assert_eq!(w.models.core.read_with(w.cx, |core, _| core.environment_work.contains_key(&id)), kept);
+        }
+    }
+
+    #[gpui::test]
+    fn the_panel_says_that_the_list_waits_for_the_core_to_be_restarted(cx: &mut TestAppContext) {
+        let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), mismatch(1), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, json!(null)); // it offers environments
+            host.defer(panels_cmd::ENVIRONMENT_LIST);
+        });
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("environments-need-core").is_some());
+        w.mailbox.local(crate::identity::Target::ThisPc, event::CORE_STATE, replaced(2));
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("environments-need-core").is_none(), "now it is being read");
+    }
+
     #[gpui::test]
     fn the_panel_asks_again_for_the_offer_when_a_guest_link_turns_into_a_mismatch(cx: &mut TestAppContext) {
         let rows = guest_rows(json!({}));

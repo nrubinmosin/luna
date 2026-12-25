@@ -545,7 +545,7 @@ type Then = Box<dyn FnOnce(&mut Workspace, Result<(), String>, &mut Context<Work
 impl Workspace {
     fn on_core(&mut self, cx: &mut Context<Self>) {
         let (up, epoch) = (self.core.read(cx).link().state == LinkState::Up, self.core.read(cx).epoch());
-        if up && matches!(self.environment_start, EnvironmentStart::Failed(_) | EnvironmentStart::Attaching { .. }) {
+        if self.started(cx) && matches!(self.environment_start, EnvironmentStart::Failed(_) | EnvironmentStart::Attaching { .. }) {
             self.environment_start = EnvironmentStart::Idle;
             cx.notify();
         }
@@ -2033,10 +2033,14 @@ impl Workspace {
         self.save_and_seal(then, cx);
     }
 
+    fn started(&self, cx: &App) -> bool {
+        crate::models::reached(self.core.read(cx).link(), cx)
+    }
+
     /// Either the coordinator reply or the UI link can arrive first.
     /// Replacing Attaching drops its timer, including on a later retry.
     pub(crate) fn finish_start(&mut self, error: Option<String>, cx: &mut Context<Self>) {
-        self.environment_start = if self.core_up(cx) {
+        self.environment_start = if self.started(cx) {
             EnvironmentStart::Idle
         } else if let Some(why) = error {
             EnvironmentStart::Failed(why)

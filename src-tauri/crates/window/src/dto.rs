@@ -268,6 +268,9 @@ pub struct Core {
     pub refused: Option<String>,
     #[serde(default)]
     pub codex_sandbox_available: Option<bool>,
+    /// An environment is in use, or the core could not tell that none is.
+    #[serde(default)]
+    pub environment_work: bool,
 }
 
 /// The theme the person chose (`ThemePref` in src/app/shell.store.ts).

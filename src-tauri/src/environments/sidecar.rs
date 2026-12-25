@@ -513,7 +513,7 @@ fn create(engine: &Engine<'_>, store: &mut Target, e: &Entry, hash: &str, instal
 
 fn available(sidecar: bool, exposed: impl FnOnce() -> bool) -> Result<(), String> {
     if sidecar && exposed() {
-        return Err("Docker TCP port 2375 is reachable. Turn off Expose daemon on tcp://localhost:2375 in Docker Desktop before starting an environment.".into());
+        return Err(EXPOSED.into());
     }
     Ok(())
 }

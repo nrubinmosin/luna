@@ -36,6 +36,9 @@ pub enum Tone {
     Trouble,
 }
 
+/// The button the banner has for a core to restart, and what others call it.
+pub(crate) const RESTART: &str = "Restart the core";
+
 /// What the banner says for a state, or None for no banner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Said {
@@ -56,14 +59,19 @@ pub fn said(link: &CoreState, was_up: bool) -> Option<Said> {
         LinkState::Starting => (Tone::Waiting, "Waiting for Luna's core: finding the one running, or starting it.".to_owned(), false),
         LinkState::Mismatch => {
             let (version, sessions) = link.core.as_ref().map(|c| (c.version.as_str(), c.sessions)).unwrap_or(("?", 0));
-            (
-                Tone::Decide,
-                format!(
-                    "The sessions are running in Luna's core from another build ({version}, {sessions} running). Restart it to work \
-                     with them here: they quit and resume in the new one."
-                ),
-                true,
-            )
+            let here = match sessions {
+                0 => "No session on This PC runs in it. Restart it to go on.".to_owned(),
+                1 => "1 session on This PC runs in it. Restart it to work with it here: it quits and resumes in the new one.".to_owned(),
+                n => {
+                    format!("{n} sessions on This PC run in it. Restart it to work with them here: they quit and resume in the new one.")
+                }
+            };
+            // Work there may be no chat (dto.rs `environment_work`), so only
+            // what the restart leaves alone is said.
+            let elsewhere =
+                if link.core.as_ref().is_some_and(|c| c.environment_work) { " The restart ends no chat in an environment." } else { "" };
+            let refused = link.error.as_ref().map(|why| format!(" It did not restart: {why}")).unwrap_or_default();
+            (Tone::Decide, format!("Luna's core of another build ({version}) is still running. {here}{elsewhere}{refused}"), true)
         }
         LinkState::Stopped => (Tone::Waiting, "This environment is stopped. Use Start in the sidebar.".into(), false),
         LinkState::Down => {
@@ -233,7 +241,7 @@ impl Render for Banner {
                 .selector(|| "core-restart".into())
                 .flex_none()
                 .on_click(move |_, _, cx| models.restart_core(cx))
-                .child(face(&p, "Restart the core"))
+                .child(face(&p, RESTART))
         });
         let gone = core.settings_unread().is_some_and(|u| u.gone);
         let defaults = (unread.is_some() && gone).then(|| {
@@ -330,7 +338,17 @@ mod tests {
         let other = Core { version: "0.18.2".into(), sessions: 3, ..Default::default() };
         let mismatch = said(&link(LinkState::Mismatch, Some(other.clone()), None), true).unwrap();
         assert_eq!((mismatch.tone, mismatch.restart), (Tone::Decide, true));
-        assert!(mismatch.text.contains("(0.18.2, 3 running)"), "{}", mismatch.text);
+        assert!(mismatch.text.contains("(0.18.2)") && mismatch.text.contains("3 sessions on This PC run in it"), "{}", mismatch.text);
+        assert!(!mismatch.text.contains("environments"), "{}", mismatch.text);
+        let one = said(&link(LinkState::Mismatch, Some(Core { sessions: 1, ..other.clone() }), None), true).unwrap();
+        assert!(one.text.contains("work with it here: it quits and resumes"), "{}", one.text);
+        let refused = said(&link(LinkState::Mismatch, Some(other.clone()), Some("An operation is in progress.")), true).unwrap();
+        assert!(refused.restart && refused.text.ends_with("It did not restart: An operation is in progress."), "{}", refused.text);
+        // Kept for an environment alone: nothing here quits or resumes.
+        let kept = Core { sessions: 0, environment_work: true, ..other.clone() };
+        let kept = said(&link(LinkState::Mismatch, Some(kept), None), false).unwrap();
+        assert!(kept.restart && kept.text.contains("The restart ends no chat in an environment."), "{}", kept.text);
+        assert!(!kept.text.contains("resume") && !kept.text.contains("0 "), "{}", kept.text);
 
         let stuck = said(&link(LinkState::Elevated, None, Some("why")), false).unwrap();
         assert_eq!((stuck.tone, stuck.restart, stuck.text.as_str()), (Tone::Trouble, false, "why"));
