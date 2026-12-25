@@ -8,6 +8,478 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-26
+
+Library, New chat, Accounts and Settings are laid out anew, and Docker
+environments have a page of their own under **Menu → Environments**: each
+page opens with a sentence on how things stand and what you can do. Library
+shows the hooks of all your accounts and lays shared ones out to the accounts
+you tick, once you have approved what they run. A chat that ends on a question
+to you shows as waiting and notifies. Chats can read Luna's settings and
+propose changes; whatever gives anybody more waits for your click. After the
+update, open **Menu → Environments** and press **Update** on each environment.
+If a bar at the top asks for it, **Restart the core** first: chats in
+environments keep running.
+
+### Added
+
+- An account's page in Accounts lists the folders where a Claude Code account
+  works without asking, and takes one back with **Remove**. It says where Claude
+  Code still trusts a folder through another one.
+- An account's page lists its hooks, and **Add…** opens the form of a new one.
+- Accounts shows the accounts of This PC and of every Docker environment at
+  once, each with a line on how it stands.
+- A held Docker request can be answered by the keyboard, as a helper's request
+  can: the arrows, Page Up, Page Down, Home and End scroll it, Tab goes round
+  the buttons, and Enter or Space presses the one with the ring.
+- Docker environments have a panel of their own, under **Menu → Environments**:
+  a list with a line on how each one stands, and a page that says in one
+  sentence how it is, what it holds and what you can do.
+- Settings shows each environment's Claude Code and Codex versions, and checks,
+  updates and rolls them back there too.
+- The sidebar and Accounts lead to the page of an environment in trouble, and
+  Accounts and Library start a stopped one.
+- File paths in Docker chats are links now, as in chats on This PC: hold
+  **Ctrl** (**Cmd** on macOS) and click one to read the file in Luna, with
+  line numbers, rendered Markdown, Find and Reload. The file is read inside
+  the environment.
+- Library shows the hooks of all your accounts, on This PC and in environments.
+  A hook that does the same on several accounts is one entry, and you edit or
+  remove each account's copy by itself. A file that cannot be read says so.
+- **Check a session** in Library answers what a chat, lead or helper gets on an
+  account, in a folder and in a place, and why. Each answer leads to where
+  you change it.
+- Library says when Codex does not start with an account's `config.toml`, so that
+  neither its hooks nor anything else reaches a session.
+- For an account just added in an environment Library says that its copies are
+  being laid out, and shows them once they are there.
+- **N to fix** in Library gathers what does not work as you chose, with a way to
+  each.
+- When a helper needs your approval, or a chat asks to change Luna's settings,
+  you can answer by the keyboard: the arrows, Page Up, Page Down, Home and End
+  scroll the request, Tab goes round the buttons, and Enter or Space presses the
+  one with the ring. These keys work once you have pressed none for half a second,
+  so what you were typing for a chat when the request came up allows nothing.
+- New chat says in one sentence what the chat will be: its folder, account,
+  model and effort, and what it may do without asking you.
+- New chat works from the keyboard. Tab goes round its controls with a
+  visible ring, Up and Down go through its lists, Enter is for the control
+  with the ring, and Esc closes an open list before the page.
+- New chat shows how much of its limit each account has used, and says when an
+  account is not signed in or has used up a limit.
+- New chat says when the model in your settings is not in the CLI's list, so
+  the CLI may refuse it or run another, and names the model Codex may offer
+  in place of one it is about to retire.
+- When a chat asks for settings that would give anybody more, Luna shows you
+  the whole list under **Change Luna's settings?**, with what it is now, what it
+  would be and who gets it. **Allow all changes** opens once you have seen the
+  end of the list. If changes you allowed could not be made, a notice says so.
+- A session that reads a system text you changed in the Library gets Luna's own
+  text with it where the two differ, so you can ask a chat what differs or to bring yours up to date.
+- A chat on This PC that may look up how Luna is set can tell you which folders
+  are marked as trusted on a Claude Code account. It has to ask for one account by
+  name, one that helpers and leads may use; taking the trust back stays with you,
+  in **Accounts**.
+- Settings has a page **This PC**: whether it stays awake while sessions work,
+  also in Power, and the folders of the accounts and the library, which can
+  still be changed in Accounts and in Library.
+- **Check all** under **Settings → Updates** looks for new versions of Luna and
+  of each CLI in every place, and installs the CLIs' new versions as **Check**
+  does.
+- Settings names the accounts helpers may not use, and the folders that keep
+  how a new chat starts.
+- A chat on This PC with Luna tools can look up how Luna is set when you ask
+  it: which accounts get a skill, how many helpers you allow, which CLI version
+  runs. It can also change some of it: keep the PC awake, copy on
+  select, when helpers shorten a conversation, how many helpers a chat may have,
+  which accounts helpers may use, and who gets a skill. What gives anybody more
+  asks you first, as one list with one click. Each change is in Luna's log.
+  **Settings → Helpers → Let chats read and change Luna's settings** turns it
+  off, for chats already open too.
+- Library: a shared hook goes to accounts in Docker environments too, each ticked
+  on its own, also while the environment is stopped. The page says that it runs
+  there only once the environment itself does. An environment has to be updated
+  first.
+- Shared hooks: keep a hook and its script in the library once and tick the
+  accounts of This PC that get it, for Claude Code and Codex alike (**Library →
+  New → Shared hook…**). Nothing runs before you have seen the exact commands
+  and the script to its end and let it run. Each edit asks again.
+- **Share…** on a hook your accounts have already makes it a shared one, in the
+  place of the equal hooks they have.
+- The uninstaller asks before it removes anything while shared hooks are still
+  in your accounts, since they go on running without Luna.
+- A chat whose finished report ends on `AWAITING OPERATOR` or `QUESTIONS: 1`
+  (or more) shows as waiting for you, in the list, its pane and the status bar,
+  with a notification, and Ctrl+Shift+W goes to it. A chat that works on with a
+  question open stays working, with the number of questions beside it. Your
+  next message ends it, or **Clear question** in the chat's menu. It keeps
+  neither the PC awake nor "off when done" waiting. **Settings → New chats**
+  holds the texts and turns it off.
+
+### Changed
+
+- Accounts is a list and a page for each account, in place of one long page of
+  cards. The page starts with a sentence on how the account stands and the
+  button that state calls for.
+- **Add account…** asks for the CLI, the place and the name in a window of its
+  own and shows which folder Luna makes.
+- Where things went: **Agents may spawn sessions on this account** is **Helpers
+  and leads may use it**, and **Clear block** is **Let them use the name**, under
+  **Names without an account**. **Edit settings** is **Edit…**, **Paste from...**
+  is **Copy from another account**, **Sync now** is **Copy now** and **Copy on
+  every start** is **Copy at every start**. **Change...** and **Default** of the
+  accounts folder are in **Accounts folder** in the title bar, and both ask
+  first.
+- When a rename concerns Library rules or the switch for helpers, the answers
+  are **Give them to the new name** and **Leave them with the old one**.
+- The buttons that allow a held Docker request become available half a second
+  after it comes up, and for a long one only when you have scrolled to its end.
+- Luna removes the replaced, rejected and superseded Library versions it keeps in
+  `library-conflicts`, `Review batch` folders among them, 30 days after the edit was
+  decided, and names each in luna.log. Those already there have 30 days from the
+  update. Days without Luna running may not count. An edit still waiting in Review keeps what it needs.
+- Updating a Docker environment removes the image it was made of before, unless
+  another environment or container may still need it. Luna looks at a kept one again
+  every few hours.
+- The user guide says how to copy a long command from a chat as one line: drag
+  without Shift, and the CLI joins the rows it wrapped. When you copy several
+  rows with Shift+drag, the pane now says they are copied as drawn and names
+  the plain drag.
+- **Stop**, **Update** and **Remove** of a Docker environment say that an open
+  chat keeps them from working even when it is idle, and how to end it.
+- Where an environment runs another version of Luna, so that this window cannot
+  open its chats to end them, Luna says to stop its container in Docker Desktop
+  before the update.
+- A Docker environment's log now names each shared setting and entry, such as a
+  skill's accounts, that was set in the environment and that settings from This
+  PC replaced.
+- Environments moved out of **Settings → General**. Settings keeps the folders
+  Codex trusts in each and its CLI versions.
+- An environment has one **Update**. It takes the place of **Update** and
+  **Refresh**; **Finish the update** is what **Recover** was, and **Connect
+  again** what **Attach** was.
+- **Open** in New chat leads to the environment's page. New chat waits as you
+  left it and is back when you close the panel, also after a look at Accounts.
+- The folders and Docker networks an environment may use can be taken back
+  however it stands, also after a removal broke off.
+- Making an environment that failed can be tried again or taken off the list.
+- On Windows, a copy of Luna that is not the installed one no longer updates
+  the installed one: it says which folder that is in, before it downloads or
+  stops anything.
+- On Windows the uninstaller refuses to run as administrator, unless the
+  account has no other rights (UAC off) and installed that Luna itself, and
+  names what it leaves in place. Its box now says what it deletes, old web view
+  data, and that chats, settings and logs stay.
+- An update on Windows whose setup stops part way starts Luna again.
+- Where Luna's folder has become a link or junction, the uninstaller removes
+  nothing and says in which folder to run it.
+- Buttons, capsules, badges, fields, checkboxes, switches, meters, menus and
+  scrollbars now look as designed: crisper shadows and gloss, sizes and
+  spacing that match, and a blue ring round what the keyboard is on.
+- An action inside a line of text, such as **Show source** in the Library or
+  **Open** in a chat's properties, is an underlined link.
+- What only names a kind, a scope or a role is a quiet tag. Color on a badge or a
+  pill tells a state, or which provider an account or a chat belongs to.
+- A chat's properties have a button that copies the account's name.
+- A resting chat's dot is a hollow ring.
+- Settings has more room between its rows and a fine line that separates them.
+- Library has one page for each skill and instructions file. A sentence at the
+  top says who gets it, and boxes for accounts, sessions, places and folders
+  under it change that. It replaces Placement, Files and System texts.
+- A click on an account's box changes that account alone. A dash in a box means
+  the account was chosen but does not get the item, with the reason beside it.
+- **New** in Library asks for accounts, sessions and places before it creates
+  the item.
+- **Open in Library** on an account's page leads to that account's hooks.
+- **Copy now** in Accounts asks first: it names the accounts that lose their
+  settings and the one whose settings they get, what goes with them and what
+  each account keeps, and says that it cannot be undone. The page said that a
+  Codex account keeps its own hooks; those in `config.toml` are replaced.
+- **Remove** of a project folder in Library asks when the folder has choices,
+  and says how many skills lose theirs.
+- **Delete** of a chat is red, as the other deletions are.
+- When the Library waits for a yes before it takes copies out or replaces them,
+  it says which skills and instructions, and in which accounts.
+- Library Review shows the change itself first: the files an edit touches, then
+  each change of a file by itself, with the lines around it. Sizes and SHA-256 appear only for a file with no
+  text to show, or not in UTF-8. Review says in plain words where an edit was
+  made, who made it and who asks for what, and why **Accept** or **Reject** is
+  dim.
+- Accounts and Library say "copy" where they still said "sync", and every hook
+  event of both CLIs has plain words beside its name.
+- Where Luna says that a file of This PC has to be corrected, a button opens
+  that file.
+- New chat has a new layout. The model, the effort and the permissions are
+  always in view, also before you choose a folder. Permissions, Codex's
+  sandbox and its approval settings are lists that say what each value means.
+- Choosing a stopped environment in New chat no longer starts it. Its page has
+  **Start**, and **Open** where it is in trouble.
+- **Keep for** a folder keeps the one box beside it, not both.
+- New chat lists folders by their own name, with where they are beside it.
+- **Create** in New chat is now **Start chat**.
+- New chat names the model a chat runs on when your settings files name none,
+  such as **Default · Opus 5.6**, and lights the effort that model starts on.
+  Both used to read **not set**. Luna still passes only what you pick.
+- What Luna writes to a file for a session (a long message, a helper's answer,
+  what a tool's answer has no room for) is in a folder of that session's own.
+  Luna lets a Claude Code session read that folder without a prompt; any other
+  file is up to the session's permission mode. A conversation begun before this
+  change can also still open the files written until then, whoever they were
+  for, until each is removed a week after it was written.
+- Reading another session's messages gives the words of a long message it was
+  sent, not the path of the file they are in.
+- When typing gets no answer, `luna.log` says more about the wait: what ended it,
+  what it waited for, whether the key reached the CLI's terminal, and how long
+  Luna itself was not reading that terminal.
+- **Library → Review** names what a changed skill can run or allow without
+  asking, such as its allowed tools, and **Accept all** leaves such an edit for
+  you to accept by itself. If the list of these does not fit in the window,
+  **Accept** waits until you have scrolled to its end. A skill's page in the
+  Library names the same.
+- Sessions can no longer propose a skill's hooks or plugin files. You can still
+  add them yourself, in the skill's folder. A proposal must also have front
+  matter that Luna can read, and is told how to write it.
+- When the settings of This PC cannot be written in an environment, its log says
+  which step failed and why. A Docker command that runs out of time is named with
+  its limit.
+- Codex's trusted folders and the folders with Library rules of their own are no
+  longer in the full list of settings a chat reads: it asks for them by name.
+- What a chat reads of Luna's settings in one go is held to a size both CLIs take
+  whole. It is told how much was left out.
+- Settings is a list of six pages, each with a line on how its settings stand,
+  in place of one long page. Each page starts with a sentence, and each setting
+  says what it does, what its value means now and what Luna starts with.
+- Where things went: **General** is **Window**, with **Window scale** as **Size
+  of everything**, now a stepper, and **Play a sound** as **Sound with
+  notifications**. **Chats** is **New chats**, with **Copy on select** as **Copy
+  text as you select it**; **As the account has it** is **As set**. **Agents**
+  is two pages: **Helpers**, with **Helpers per chat** as **Helpers at work in
+  one chat** and **Delegates' auto-compaction** as **Shorten long
+  conversations**, and **Trusted folders**, with **Trust hooks in trusted Codex
+  folders** as **Run the hooks of these projects without review**.
+- **Settings → Updates** says first what waits for you, and marks its line in
+  the list. **Luna core** is **What runs your sessions**; **Roll back to** is
+  **Back to**. Each CLI is named once, with a line for each place.
+- **Restart** of what runs your sessions asks first, and says how many chats and
+  helpers are working.
+- The switch for Codex's hooks in **Settings → Trusted folders** also covers
+  shared hooks on This PC: Codex runs the version you approved in Luna without a
+  review of its own, in sessions Luna starts.
+- Luna's window uses less of the processor while chats work: a chat that is not on
+  the board no longer makes it draw, nor does output that changes nothing on
+  screen, such as an animated window title. A pane whose text did not change is no
+  longer laid out again when another one's does.
+
+### Removed
+
+- A chat list is now imported from Luna 0.6.31 or later only. Coming from an
+  older version, first install Luna 0.31.0 over it with its installer and
+  start it once, which imports the list, then update; do not go through a
+  release from 0.6.32 to 0.19 on the way, or the old list is not read.
+
+### Fixed
+
+- Deleting the account whose settings the others copy clears that choice: a new
+  account of the same name would have been copied over them. In a Docker
+  environment the choice now follows a rename, as on This PC.
+- When the accounts folder cannot be opened, Accounts says so, with **Try
+  again**, where it kept reading.
+- While Luna's settings cannot be read, Accounts and a chat waiting to start
+  give that as the reason, where they waited for the list of accounts.
+- A helper's request you allowed stays up until its answer is in, so an error is
+  always told. It and a Docker request to remember say so when no answer comes
+  within ten seconds.
+- Ctrl+N no longer replaces a Docker request that is being saved.
+- A chat no longer stays blank after you switch back to its board or its pane
+  is attached again, in a Docker environment above all, and on macOS and
+  Linux too. Luna now waits until the CLI has seen the new size before it
+  sets the old one back, also for a pane that was attached before it was
+  first drawn. If no full repaint comes, `luna.log` says so.
+- The Environments panel says why a **Stop** was refused in plain words, and
+  only for as long as it holds: the message goes once the work has ended, the
+  environment has stopped, Docker is down or you ask for something else.
+- While Docker Desktop does not answer, the panel says so once, over the list,
+  without the output of Docker's command line.
+- What Luna remembers of a chat, helper, environment or window that is gone goes
+  with it, so a core left running for weeks does not grow. Removing or forgetting
+  an environment also deletes the unsaved Library and account settings text kept
+  for it.
+- A helper stopped mid-turn is deleted after 72 hours idle, across restarts of
+  Luna, where it used to stay until someone deleted it. A send goes on with it as
+  before, and one spawned with `autoDelete: false` still stays.
+- Of the Linux cores downloaded for Docker environments, only the current version's
+  stays on disk. Instruction folders a crash left behind are removed.
+- On Windows, a Claude Code chat on This PC whose theme is `auto` starts in
+  Luna's light or dark and changes with it while it runs. Luna keeps one small
+  file for it in the account's folder, `themes/luna.json`. `/theme` lists it as
+  **Luna**, and any other theme you pick there still wins.
+- New chat goes by Claude Code's own rule for whether a folder is trusted: it
+  names the folder above, or the main checkout of a worktree, that Claude Code
+  trusts it through, where it offered to trust the folder again. Where Luna
+  cannot be sure, it says so rather than that Claude Code will ask.
+- **Trust it on** an account works for a folder reached through a junction or a
+  symlink, or on a drive written with a small letter: Claude Code asked all the
+  same.
+- Luna no longer changes the last digit of some numbers in `.claude.json` when
+  it writes a setting there.
+- Luna approves a Codex project hook that sets `onFailure`,
+  `includeWorkspaceRoots`, or `additionalContextLimit` on an MCP tool, so Codex
+  no longer skips it. An account's list of hooks says whether Codex waits for
+  your review of one.
+- Luna approves a Codex project hook that calls an MCP tool with a whole number
+  in its `input`. Codex used to skip it.
+- When something in a hooks file keeps Codex from loading it, Luna names the
+  field that has a wrong value or is there twice.
+- Shift+drag in a chat on Windows no longer runs two separate lines into one
+  after the pane was resized.
+- **Start** works on an environment that was stopped in Docker Desktop, instead
+  of saying that the environment changed. This holds wherever Start is offered.
+- An environment's update that is undone no longer ends half recorded because
+  Luna or another program was reading the list of environments at that moment.
+- **Finish the update** works on an environment that refused to stop for the
+  update and still runs.
+- The message of a failed environment update no longer has a doubled period.
+- In Settings → Updates, **Go back** did nothing and did not say so when the
+  environment it was asked about had stopped, or Luna's connection to it had
+  been lost or made anew. The question now says which it was, or what else is
+  being done with the environment or that it needs an update, and that nothing
+  was changed.
+- In a Codex chat in a Docker environment, Ctrl+C after selecting with the
+  mouse copies the selection to your clipboard, as it does in Claude Code.
+- In a Claude Code or Codex chat in a Docker environment, moving the pointer
+  between selecting and Ctrl+C no longer stops the copy.
+- Ctrl+Shift+C and Ctrl+Insert clear the selection they copied, as Ctrl+C
+  does, so that the next Ctrl+C goes to the CLI.
+- Session Properties shows the Copy on select a chat was started with.
+- A file open in the viewer can be reloaded after Luna's core restarts, and
+  the viewer says that it no longer sees later changes. A reload that fails
+  keeps the text and says why.
+- Uninstalling Luna on Windows no longer touches another copy: its sessions,
+  its data in `%LOCALAPPDATA%\rm-luna`, its entry in Installed apps and the
+  folder its next update goes to all stay. Where the uninstaller cannot tell
+  whose that data is, it leaves it and says so. A copy of 0.31 or earlier that
+  shares that data folder is not recognized: update and start it first.
+- Setup reinstalls over the data an earlier uninstall kept, where it was,
+  rather than refuse the folder or start empty in another one, also with the
+  uninstaller's box ticked and after Luna moved to another folder. It also
+  repairs an install whose uninstaller is missing.
+- Neither the setup nor the uninstaller follows a junction inside Luna's folder:
+  deleting and setting permissions stay within it. A file Setup cannot make
+  private is named, and nothing is installed over it.
+- Empty checkboxes, switches that are off, text fields and drop-down menus have a
+  thin line round them, so they are easy to see in both themes.
+- The name of a chosen row in a list is easier to read against its blue.
+- Words on gray buttons in the dark theme, and on the chosen one of a row of
+  choices, are easier to read. So are those on a blue or a red button under the
+  pointer, and how full a chat's context is, in a pane's bar.
+- Status dots are easy to see in the light theme.
+- A name an agent chose stands out from Luna's own words in the dialog that asks
+  you to allow something.
+- Meters in the light theme are easier to see against their track.
+- Dots, switches and radio buttons no longer have a square shadow.
+- What went wrong is told in the text's color with a red dot before it: red words
+  were hard to read in both themes.
+- A click on a button in the Library no longer leaves a square behind it.
+- A long account name stays inside its pill in a chat's properties.
+- Library no longer reads "Nowhere" for a skill that only a folder in an
+  environment gives. It names the folder and the environment, and says when an
+  environment cannot be asked.
+- In the dark theme Library's preview no longer has white cells, nor its source
+  bright blue headings.
+- The row picked in Library shows the ring round what the keyboard is on.
+- Library says at once when Luna's own settings cannot be read, instead of
+  showing that nobody gets anything and offering to take the copies out.
+- The log no longer reports a slow key when a dialog lay over the chat or
+  Luna's window was not in front.
+- On Windows, a slow key's record in the log says how long Enter, an arrow or a
+  shortcut waited for a busy window (`window_queue_ms`), which it left out.
+- In Library Review a file's name with a long gap in it could look like a line of
+  Luna's.
+- When an environment waits for a yes before it takes copies out, Review names
+  the account of each and leaves out copies that stay.
+- The status bar counts every question, as the list of chats does. It left out
+  the questions of chats counted as waiting.
+- Examples in empty fields looked like typed values; they are dim now. The tick
+  in Accounts' paste review is a checkbox like the others.
+- Enter in the folder browser of an environment goes to the folder you typed
+  instead of making a chat.
+- The folders in New chat stay in alphabetical order. Clicking one no longer
+  moves it to the top of the list.
+- The rules Luna gives Claude Code for its own folders also hold where the data
+  folder is reached through a link or has `*`, `[` or `]` in its path.
+- While Luna's settings cannot be read, Settings says so and shows no values,
+  where it showed the defaults or kept reading. A setting that could not be read
+  can be tried again.
+- A change of **Stay awake while sessions work** that could not be kept says why,
+  in Settings and in Power.
+- An empty box that takes no click can be seen in the dark theme.
+- After Library, Settings, Accounts or a chat's properties closes, the keyboard
+  goes back to the terminal it was in: Ctrl+N, Ctrl+- and the other keys work at
+  once, with no click on a pane first. A dialog closed over a panel gives the
+  keyboard back to the panel.
+- A chat's state has the same color in the chat list, the status bar, a pane's
+  title bar and a chat's properties: green working, yellow waiting for you, aqua
+  background, a hollow ring idle.
+- The model, effort, account, context and helper counts in a pane's title bar are
+  cut short only when the bar has no room for them.
+- A chat whose CLI starts by asking you something, such as Codex's review of hooks,
+  either CLI's folder trust, a sign-in or Claude Code's report of a broken settings
+  file, is shown as waiting for you, not as working. A Codex chat ready for its
+  first prompt is shown as idle.
+- A message an agent sends to a chat whose CLI starts by asking you something is
+  held until you have answered, and no longer typed into the question. The same
+  goes for Luna's notices.
+- A message to a Claude Code chat that had an editor open no longer waits for good
+  when the chat's empty prompt shows a hint Luna did not know, such as "Once
+  fixed, send a message".
+- An agent gets every answer of Luna's tools whole. Codex cut a long one in the
+  middle, so a helper's report could lose a part of itself unnoticed. Now none
+  is longer than both CLIs take, and one that would be says how much is left
+  and how to read on, or names a file with all of it. That goes for a Library
+  text over 60,000 bytes too, which an agent could not read before.
+- When Luna's settings file cannot be read as Luna starts, no chat or helper
+  starts and no account is offered until it can be. Before, Luna went on with
+  its defaults: helpers could run on accounts closed to them, more of them than
+  allowed, with skills kept from them. A line across the top of the board says
+  what is wrong with the file, with **Open the file** and **Try again**, and work
+  starts by itself once the file is repaired. If the damaged file is moved away
+  or deleted, Luna asks before it goes on with its defaults, after a restart too,
+  and a file that goes while Luna runs no longer resets the settings.
+- A message an agent sends to a chat whose CLI has only just come up, or a notice
+  from Luna, no longer stays unsent in the prompt when the CLI misses the Enter
+  after it: Luna presses it again, as it does for any idle chat.
+- Luna presses Enter a second time only while its own message still stands in the
+  prompt, never into a dialog or a draft that came up meanwhile.
+- An agent whose message a chat took without a turn being seen to begin is told so
+  (`taken`), and has no reason to send it twice.
+- **Update** is offered on a stopped environment also where only Luna's part in
+  it is older, as after an update of Luna. Before, it went away once the
+  environment was stopped, as its page had advised.
+- After an update with a chat open in an environment, the bar at the top says
+  how many sessions of This PC run in the older core and that its restart ends
+  no chat in an environment. Environments says that its list comes once the core
+  is restarted, instead of "Reading the environments…".
+- **Restart the core** in that bar says why the core did not stop, as while Luna
+  works on an environment. Before, the click seemed to do nothing.
+- An environment's page no longer sends you to Docker Desktop where Docker is
+  known not to be at fault, says so where a container is paused or port 2375 is
+  exposed, and one you stopped is not said to have failed to start.
+- A new Claude Code version is no longer rolled back because its first sessions
+  ended on a refused sign-in (401) or a rate limit (429).
+- A skill you take from an account, a role or a folder is hidden from sessions
+  at once, also while its copies still wait in the accounts for your
+  confirmation or could not be removed. Until now such a copy could show in
+  sessions it had been hidden from before.
+
+### Security
+
+- Luna no longer approves a Codex project hook that has a field Luna does not
+  know. The helper's result names the field, and you can review the hook in
+  Codex. The account's list says that such a hook needs a review.
+- In a folder that others on the PC can write to, the folders Luna makes for its
+  Library, the CLIs it downloads and its notes for sessions are private from the
+  moment they are made. They were so only from the next start of Luna's core.
+
 ## [0.31.0] - 2026-12-23
 
 The Library says where each skill and instructions file runs, on This PC, in
@@ -3047,7 +3519,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.32.0...HEAD
+[0.32.0]: https://github.com/nrubinmosin/luna/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/nrubinmosin/luna/compare/v0.30.3...v0.31.0
 [0.30.3]: https://github.com/nrubinmosin/luna/compare/v0.30.2...v0.30.3
 [0.30.2]: https://github.com/nrubinmosin/luna/compare/v0.30.1...v0.30.2
