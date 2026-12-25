@@ -946,7 +946,7 @@ loopback and a stand-in for `gh` that noted each run.
   `; exit $LASTEXITCODE`.
 - Codex runs it only in a trusted project with the hook itself trusted. In a
   trusted project without the hook's trust, `exec` ran the command and said
-  nothing. Luna grants it in its trusted folders (**Run the hooks of these
-  projects without review**); elsewhere a chat shows "Hooks need review". Without the trust, commits are
+  nothing. Luna grants it in its trusted folders (**Run shared hooks
+  and the hooks of these projects without review**); elsewhere a chat shows "Hooks need review". Without the trust, commits are
   still held by the pre-push hook and CI, and a post is only reported after it
   is out, by `posts.yml`.

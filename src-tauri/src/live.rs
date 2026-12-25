@@ -1176,7 +1176,7 @@ fn check_shared_hook(provider: Provider) {
     eprintln!("The hook got the tool {} of {}", event["tool_name"], provider.as_str());
     std::fs::remove_file(&marker).unwrap();
 
-    library_hook_accounts(NAME.into(), vec![], vec![account]).unwrap();
+    library_hook_accounts(NAME.into(), vec![], vec![account], None).unwrap();
     crate::background::send(&helper.id, "Run the shell command `echo ran` once more.", Some(&helper.caller)).expect("the second turn");
     turns_ended(&helper.id, 2);
     assert!(!marker.exists(), "unticked, it still ran");

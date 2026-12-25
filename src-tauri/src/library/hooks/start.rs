@@ -23,9 +23,6 @@ pub(crate) struct StartHooks {
 /// the Library's pass, whose lock is let go: this takes the accounts' first.
 /// Nothing here stops a start.
 pub(crate) fn hooks_before_start(provider: Provider, account_path: &str, reserved: &crate::account_use::Running) -> StartHooks {
-    if crate::core_volume::root().is_some() {
-        return StartHooks::default();
-    }
     let checked = || {
         let store = Store::of(&Dirs::current());
         if store.index()?.is_empty() {
@@ -35,7 +32,7 @@ pub(crate) fn hooks_before_start(provider: Provider, account_path: &str, reserve
         let at = crate::paths::path_key_loose(account_path);
         let mut accounts = desk.accounts.iter().filter(|a| a.provider == provider);
         let Some(account) = accounts.find(|a| crate::paths::path_key_loose(&a.path) == at) else { return Ok(StartHooks::default()) };
-        let passed = crate::account_settings::editing_within(WAIT).and_then(|_editing| desk.pass(account, reserved.alone()));
+        let passed = crate::account_settings::editing_within(WAIT).and_then(|_editing| desk.pass(account, |_| reserved.alone()));
         if let Err(e) = passed {
             crate::log::warn("library", &format!("the hooks of {}, before a session starts: {e}", account.name));
         }
@@ -55,9 +52,6 @@ pub(crate) fn hooks_before_start(provider: Provider, account_path: &str, reserve
 
 /// Each account in turn, one that no CLI runs on kept free meanwhile.
 pub(in crate::library) fn hooks_everywhere() {
-    if crate::core_volume::root().is_some() {
-        return;
-    }
     let pass = || {
         if Store::of(&Dirs::current()).index()?.is_empty() {
             return Ok(());
@@ -66,7 +60,9 @@ pub(in crate::library) fn hooks_everywhere() {
         for account in &desk.accounts {
             let held = crate::account_use::hold(std::slice::from_ref(&account.path)).ok();
             let _editing = crate::account_settings::editing()?;
-            desk.pass(account, held.is_some())?;
+            if let Err(e) = desk.pass(account, |_| held.is_some()) {
+                crate::log::warn("library", &format!("the hooks of {}: {e}", account.name));
+            }
         }
         Ok(())
     };
@@ -77,15 +73,23 @@ pub(in crate::library) fn hooks_everywhere() {
 }
 
 impl Desk {
-    /// All of one account's hooks, and the versions whose time is up. The
-    /// caller holds the lock on the accounts' settings.
-    pub(super) fn pass(&self, account: &AccountInfo, adds: bool) -> Result<(), String> {
+    /// All of one account's hooks, and the versions whose time is up. `adds`:
+    /// `How::adds` of each hook. The caller holds the lock on the accounts'
+    /// settings. Returns the hooks that could not be settled.
+    pub(super) fn pass(&self, account: &AccountInfo, adds: impl Fn(&str) -> bool) -> Result<BTreeSet<String>, String> {
+        if (self.blocked)(&account.path) {
+            return Err("a previous helper's exit is unconfirmed".into());
+        }
         let mut index = self.store.index()?;
         let before = index.clone();
+        let mut failed = BTreeSet::new();
         for name in index.names_on(&account_key(account.provider, &account.name)) {
-            if let Err(e) = self.settle(&mut index, account, &name, How { adds, ..How::default() }) {
-                crate::log::warn("library", &format!("the hook {name} on {}: {e}", account.name));
-            }
+            let why = match self.settle(&mut index, account, &name, How { adds: adds(&name), ..How::default() }) {
+                Err(why) | Ok(Some(Standing::Failed { why })) => why,
+                Ok(_) => continue,
+            };
+            crate::log::warn("library", &format!("the hook {} on {}: {why}", index.called(&name), account.name));
+            failed.insert(name);
         }
         if let Err(e) = self.sweep(&mut index) {
             crate::log::warn("library", &format!("the hooks' old versions: {e}"));
@@ -93,7 +97,7 @@ impl Desk {
         if index != before {
             self.store.save(&index)?;
         }
-        Ok(())
+        Ok(failed)
     }
 
     pub(super) fn sweep(&self, index: &mut Index) -> Result<(), String> {
@@ -132,9 +136,10 @@ impl Desk {
                 }
                 Ok(earlier)
             });
+            let name = index.called(name).to_owned();
             match granted {
                 Ok(earlier) => run.push(format!("{name}{}", if earlier { " (the version before)" } else { "" })),
-                Err(Not { reason, detail }) => out.skipped.push(SkippedShared { hook: Some(name.clone()), reason, detail }),
+                Err(Not { reason, detail }) => out.skipped.push(SkippedShared { hook: Some(name), reason, detail }),
             }
         }
         let run = if run.is_empty() { "none".into() } else { run.join(", ") };

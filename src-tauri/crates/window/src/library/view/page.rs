@@ -290,7 +290,7 @@ impl LibraryPanel {
     pub(super) fn said_of(&self, shown: &Shown, cx: &App) -> Option<Say> {
         match self.selected.as_ref()? {
             Sel::Hook(key) => Some(shown.hooks.iter().find(|h| h.key == *key)?.sentence()),
-            Sel::Shared(name) => Some(self.shared.read(cx).hook(name)?.sentence()),
+            Sel::Shared(name) => self.shared.read(cx).hook(name).map(|hook| self.shared.read(cx).sentence(hook)),
             Sel::HooksOf(target, account) => {
                 let source = self.hooks.read(cx).source_at(target, account)?;
                 let own = shown.hooks.iter().filter(|h| h.has(&source.owner)).count();

@@ -169,7 +169,9 @@ restoration and discovery. The registry still records seed version 4, with
 the extension's capability tied to the installed core hash in an extra
 field. The waiting texts of Settings → New chats have a capability of their own
 beside it (`seed.rs` `CAPABILITIES`): both a launch envelope and a live update
-leave them out for a core that has none, which would refuse either whole. An older host sends the original v4 envelope and a guest keeps
+leave them out for a core that has none, which would refuse either whole. The
+Library's hooks have the third, for the list in the envelope and for control
+v6 ([library](library.md#hooks-in-environments)). An older host sends the original v4 envelope and a guest keeps
 installed environment text and cached facts. The seeded launch supplies the environment
 name as a fallback. The guest checks the ID, size, and connection order
 of each snapshot. It retains a private

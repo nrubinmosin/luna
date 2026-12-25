@@ -6,6 +6,7 @@
 
 use super::AccountRef;
 use super::gets::{Mark, Say, cap, list};
+use super::shared::SharedHooks;
 use crate::account_hooks::{Change, Draft, Effect, Effects, Fate, FileHooks, Hook, HookFile, Outlook, Place, Review, name_of, shortened};
 use crate::accounts::{Identity, Written};
 use crate::host::Attachment;
@@ -225,13 +226,16 @@ fn standing(source: &Source, file: &FileHooks, hook: &Hook) -> Standing {
     }
 }
 
-pub(super) fn entries(sources: &[Source]) -> Vec<Entry> {
+/// `told`: whether a hook's page tells of the Library's hook by this name on an
+/// account of an environment.
+fn entries(sources: &[Source], told: impl Fn(&Owner, &str) -> bool) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for source in sources {
         for file in &source.files {
-            // The Library's own are on their hooks' pages. Only This PC keeps
-            // such hooks: an environment's word for one is none.
-            let own = |hook: &&Hook| hook.library.is_none() || source.owner.env.is_some();
+            // The Library's own are on their hooks' pages. An environment's
+            // word alone hides none: it counts where the page has the hook.
+            let on_page = |name: &String| source.owner.env.is_none() || told(&source.owner, name);
+            let own = |hook: &&Hook| !hook.library.as_ref().is_some_and(on_page);
             for hook in file.hooks.iter().filter(own) {
                 let matcher = hook.matcher.clone().unwrap_or_default();
                 let key = key_of(hook, &source.owner);
@@ -548,7 +552,13 @@ impl Hooks {
     }
 
     pub fn entries(&self) -> Vec<Entry> {
-        entries(&self.sources)
+        entries(&self.sources, |_, _| false)
+    }
+
+    /// Without what the Library's hooks have on their pages, in environments too.
+    pub fn entries_beside(&self, shared: &SharedHooks) -> Vec<Entry> {
+        let told = |owner: &Owner, name: &str| owner.env.as_deref().is_some_and(|env| shared.told_of(name, env, &owner.account.key()));
+        entries(&self.sources, told)
     }
 
     pub fn loading(&self) -> bool {

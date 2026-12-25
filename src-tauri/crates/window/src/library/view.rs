@@ -27,11 +27,10 @@ use crate::environments::{WayIn, start_environment, way_in};
 use crate::host::Attachment;
 use crate::kit::text::visible;
 use crate::kit::{self as ui, Line, MenuItem, OnClick, Tipped, Tone};
-use crate::models::{DeliveryChanged, Models, NewEpoch};
+use crate::models::{DeliveryChanged, HooksTold, Models, NewEpoch};
 use crate::panels::{PanelLayer, Save, ask, cmd};
 use crate::scale::u;
 use crate::selector::Selector;
-use crate::shared_hooks::SharedHook;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -329,6 +328,7 @@ impl LibraryPanel {
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.subscribe_in(&models.core, window, |v, _, _: &NewEpoch, window, cx| v.reload(window, cx)),
             cx.subscribe(&models.core, |v, _, change: &DeliveryChanged, cx| v.delivered(&change.id, cx)),
+            cx.subscribe(&models.core, |v, _, _: &HooksTold, cx| v.shared.update(cx, |s, cx| s.load(cx))),
             cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.reconcile_places(cx)),
             cx.observe_in(&hooks, window, |v, _, window, cx| {
                 v.stale();
@@ -478,9 +478,9 @@ impl LibraryPanel {
         let envs = self.read_envs(&pc, cx);
         let world = World::new(pc, envs, unread.iter().map(|u| (u.name.clone(), u.why)).collect());
         let hooks = self.hooks.read(cx);
-        let entries = hooks.entries();
         let shared = self.shared.read(cx);
-        let rows = rows(&world, &entries, shared.hooks());
+        let entries = hooks.entries_beside(shared);
+        let rows = rows(&world, &entries, shared);
         let problems = problems(&world, &entries, &hooks.sources, shared);
         let shown = Rc::new(Shown { world, hooks: entries, rows, problems, unread });
         *self.cache.borrow_mut() = Some(shown.clone());
@@ -972,7 +972,7 @@ fn row_id(sel: &Sel) -> String {
     }
 }
 
-fn rows(world: &World, entries: &[HookEntry], shared: &[SharedHook]) -> Vec<Row> {
+fn rows(world: &World, entries: &[HookEntry], shared: &SharedHooks) -> Vec<Row> {
     let item = |item: Item| {
         let sel = Sel::of(&item.entry());
         let short = world.short(&item);
@@ -989,10 +989,10 @@ fn rows(world: &World, entries: &[HookEntry], shared: &[SharedHook]) -> Vec<Row>
         .collect();
     // Each to its place by name: the entries keep their own order, where two of
     // one name go by their accounts.
-    for h in shared {
+    for h in shared.hooks() {
         let sel = Sel::Shared(h.name.clone());
         let also = h.approved.iter().filter_map(|a| a.form.as_ref()).map(|f| f.script.clone()).collect();
-        let row = Row { id: row_id(&sel), sel, name: visible(&h.name), also, short: h.short(), badge: h.badge() };
+        let row = Row { id: row_id(&sel), sel, name: visible(&h.name), also, short: shared.short(h), badge: shared.badge(h) };
         let at = hooks.iter().position(|r| r.name.to_lowercase() > row.name.to_lowercase()).unwrap_or(hooks.len());
         hooks.insert(at, row);
     }
@@ -1076,7 +1076,7 @@ fn problems(world: &World, entries: &[HookEntry], sources: &[Source], shared: &S
         }
     }
     for h in shared.hooks() {
-        for text in h.to_fix() {
+        for text in shared.to_fix(h) {
             say(&h.name, text, Some(Sel::Shared(h.name.clone())));
         }
     }

@@ -274,6 +274,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     clear_workspace(&store.root, &request.id).map_err(|why| format!("The host chat list could not be deleted: {why}"))?;
     store.remove()?;
     crate::library::exchange::target_removed();
+    crate::library::hooks_environment_gone(request.id.as_str());
     Ok((!retained.is_empty()).then(|| {
         format!(
             "{} Luna left these Docker resources in place: {}. The data volume may contain sign-ins.",

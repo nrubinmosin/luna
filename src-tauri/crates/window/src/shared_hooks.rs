@@ -130,6 +130,31 @@ pub struct Covered {
     pub replaces: bool,
     /// Other hooks of the account that run the same script, and stay.
     pub beside: Vec<Named>,
+    /// The environment that the account is in, by its name: ticked there, with
+    /// no `standing`. None: This PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Of one in an environment: why what a yes or a deletion says does not come
+    /// to pass there by itself. None: it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stays: Option<Stays>,
+}
+
+/// What keeps Luna from changing a hook on an account of an environment, as it
+/// last told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Stays {
+    /// Its entry was changed by hand.
+    Changed,
+    /// A change would do something to other hooks of the account.
+    Moves,
+    /// The account's settings could not be read or changed.
+    Unread,
+    /// There is no such account any more, so there is nothing to change.
+    Gone,
+    /// The environment's Luna takes no hooks.
+    Old,
 }
 
 impl Covered {
@@ -194,9 +219,12 @@ pub enum Standing {
         #[serde(default)]
         out: Option<String>,
     },
-    /// This CLI does not get it.
+    /// This CLI does not get the approved version, for as long as `why` holds.
     Never {
         why: String,
+        /// The version before, which stays meanwhile.
+        #[serde(default)]
+        now: Now,
     },
     /// The account's file no longer has what Luna wrote. `named` are the
     /// handlers that still run a script of the hook.
@@ -272,6 +300,185 @@ pub struct SharedHook {
     /// None: not known, or nothing is approved to hold it to.
     pub folder: Option<Folder>,
     pub accounts: Vec<On>,
+    /// Its accounts in environments: ticked there, or with something left.
+    #[serde(default)]
+    pub away: Vec<OnAway>,
+}
+
+/// An environment, as far as the Library's hooks go.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Environment {
+    pub id: String,
+    pub name: String,
+    pub contact: Contact,
+    /// Its accounts, as it last told them.
+    pub accounts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Contact {
+    /// It answers.
+    Here,
+    /// It runs, and does not answer now.
+    Silent,
+    Stopped,
+    /// Its Luna is one that takes no hooks, so none are sent.
+    Old,
+}
+
+/// A hook on one account of an environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnAway {
+    /// The environment's id.
+    pub environment: String,
+    pub account: String,
+    pub ticked: bool,
+    pub there: There,
+}
+
+/// What This PC can say of a hook in an environment. That it runs is only
+/// ever the environment's own word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum There {
+    /// The environment's word on just this version and this tick, and its
+    /// newest.
+    Told { code: Code },
+    /// It has not answered to them yet.
+    Sending { last: Last },
+    /// Its newest word is that the version did not get there. It is sent again.
+    Unsent { now: Now },
+    /// It was not to be asked since, or gave no answer.
+    Asleep { last: Last },
+}
+
+impl There {
+    /// The environment's last word, whatever it was of.
+    pub fn code(self) -> Option<Code> {
+        match self {
+            Self::Told { code } => Some(code),
+            Self::Unsent { now } => Some(Code::Missing { now }),
+            Self::Sending { last } | Self::Asleep { last } => last.code,
+        }
+    }
+}
+
+/// What is known of a hook on an account that the environment did not speak of
+/// just now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Last {
+    /// Its last word, if it had one.
+    pub code: Option<Code>,
+    /// That was of just this version and this tick.
+    pub same: bool,
+    /// More was sent since, or was still to be written then: an entry may be
+    /// there of which it said nothing.
+    pub open: bool,
+}
+
+impl Last {
+    pub fn now(self) -> Now {
+        self.code.map_or(Now::Nothing, Code::now)
+    }
+}
+
+/// All that an environment can say of a hook on one of its accounts: one of
+/// these, and never a text of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum Code {
+    Runs,
+    Asks,
+    Off,
+    AllOff,
+    NotLoaded,
+    /// The version is not there yet, nor the one before for an account that
+    /// had none.
+    Missing {
+        now: Now,
+    },
+    /// Written once no CLI runs on the account.
+    Waits {
+        now: Now,
+    },
+    /// Taken out before the next session.
+    Leaves {
+        now: Now,
+    },
+    Lacks {
+        what: Lack,
+        now: Now,
+    },
+    /// The entry in `file` is not as Luna wrote it.
+    Changed {
+        file: HookFile,
+    },
+    /// A hook of the account's own in `file` runs a script with the same text.
+    Twin {
+        file: HookFile,
+    },
+    /// Writing to `file` would do something to other hooks there, and nobody
+    /// can be asked.
+    Moves {
+        file: HookFile,
+        now: Now,
+    },
+    /// There is no such account there.
+    NoAccount,
+    /// The account's settings, or the version itself, could not be read or
+    /// written.
+    Failed {
+        now: Now,
+    },
+}
+
+/// What the environment lacks to run a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Lack {
+    Interpreter,
+    /// A Claude Code, or one new enough.
+    Cli,
+    /// The CLI has no such event.
+    Event,
+    /// Anything else, which its log says.
+    Other,
+}
+
+impl OnAway {
+    /// What keeps Luna from changing the hook there. `contact`: its
+    /// environment's.
+    pub fn stays(&self, contact: Contact) -> Option<Stays> {
+        match self.there.code() {
+            Some(Code::NoAccount) => Some(Stays::Gone),
+            _ if contact == Contact::Old => Some(Stays::Old),
+            Some(Code::Changed { .. }) => Some(Stays::Changed),
+            Some(Code::Moves { .. }) => Some(Stays::Moves),
+            Some(Code::Failed { .. }) => Some(Stays::Unread),
+            _ => None,
+        }
+    }
+}
+
+impl Code {
+    /// What of Luna's is in the account's file.
+    pub fn now(self) -> Now {
+        match self {
+            Self::Runs => Now::Runs,
+            Self::Missing { now }
+            | Self::Waits { now }
+            | Self::Leaves { now }
+            | Self::Lacks { now, .. }
+            | Self::Moves { now, .. }
+            | Self::Failed { now } => now,
+            Self::Asks | Self::Off | Self::AllOff | Self::NotLoaded | Self::Changed { .. } => Now::Entry,
+            Self::Twin { .. } | Self::NoAccount => Now::Nothing,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +508,8 @@ pub struct Listing {
     /// The accounts that a CLI of Luna's runs on now.
     #[serde(default)]
     pub running: Vec<String>,
+    #[serde(default)]
+    pub environments: Vec<Environment>,
 }
 
 /// A script's file, as the form takes it in.

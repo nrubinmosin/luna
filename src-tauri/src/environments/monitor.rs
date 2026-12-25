@@ -576,6 +576,39 @@ fn invalidate_observation(id: &EnvironmentId, maintenance: bool) {
     }
 }
 
+/// The environments as the Library's hooks have them.
+pub(crate) fn hook_environments() -> Vec<luna_window::shared_hooks::Environment> {
+    use luna_window::shared_hooks::{Contact, Environment};
+    let entries = Store::snapshot(&crate::paths::data_dir()).unwrap_or_default();
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    let contact = |entry: &Entry| {
+        let target = fleet.as_ref().and_then(|f| f.targets.get(&entry.record.id));
+        match target.map(|target| target.report()) {
+            _ if !entry.layout3() || !super::seed::takes_hooks(entry) => Contact::Old,
+            Some(report) if report.connected => Contact::Here,
+            Some(report) if report.stopped => Contact::Stopped,
+            _ => Contact::Silent,
+        }
+    };
+    let there = entries.iter().filter(|entry| !entry.archive());
+    there
+        .map(|entry| Environment {
+            id: entry.record.id.as_str().into(),
+            name: entry.record.name.as_str().into(),
+            contact: contact(entry),
+            accounts: Vec::new(),
+        })
+        .collect()
+}
+
+/// Each environment that answers is given its hooks now.
+pub(crate) fn hooks_changed() {
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    for target in fleet.iter().flat_map(|f| f.targets.values()).filter(|target| target.report().connected) {
+        let _ = target.send(Command::Wake);
+    }
+}
+
 pub(super) fn facts_changed(id: &EnvironmentId) {
     let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)).filter(|target| target.report().connected) {
@@ -821,6 +854,9 @@ fn poll(
             if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
+                if super::seed::takes_hooks(entry) {
+                    link.hooks()?;
+                }
             }
             let pulse = link.activity(crate::power::epoch(), false)?;
             let quiet = (!entry.layout3() || link.build_matches) && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);

@@ -116,7 +116,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `library_hooks` | Lists the Library's hooks and how each stands in each account | Library → **Hooks** | none: no session sees or changes them (ADR-0049) | This PC |
 | `library_hook_view` | Shows what a yes to a hook would be given to, and the command each CLI gets | **New** → **Shared hook…**, a shared hook's page → **Edit…**, then **Look at it…** | none: no session sees or changes them (ADR-0049) | This PC |
 | `library_hook_approve` | Approves one version of a hook, for the accounts ticked | **Let it run**, at the end of what **Look at it…** shows | none: no session sees or changes them (ADR-0049) | This PC |
-| `library_hook_accounts` | Sets which accounts a hook goes into | a shared hook's page → the boxes under **Accounts** | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_accounts` | Sets which accounts a hook goes into | a shared hook's page → the boxes under **Accounts**, for This PC and for each environment | none: no session sees or changes them (ADR-0049) | This PC, for both |
 | `library_hook_settle` | Puts back, leaves, takes out or updates a hook that waits for the person on one account | a shared hook's page → **Put back…**, **Keep as its own**, **Take it out…**, **Update…** | none: no session sees or changes them (ADR-0049) | This PC |
 | `library_hook_look` | Reads a hook from the Library's folder | a shared hook's page → **Look at it…** | none: no session sees or changes them (ADR-0049) | This PC |
 | `library_hook_put_back` | Puts the approved version back into the Library's folder | a shared hook's page → **Put it back** | none: no session sees or changes them (ADR-0049) | This PC |
@@ -136,7 +136,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `codex_trusted_roots` | Reads Codex's trusted folders | Settings → **Trusted folders** | `luna_settings_get` | both |
 | `edit_codex_trusted_root` | Adds or removes a trusted folder | Trusted folders → **Add a folder…**, **Remove** | none: a trusted project's settings and hooks run (ADR-0050) | both |
 | `trust_codex_hooks` | Reads whether trusted folders' hooks are trusted | Settings → **Trusted folders** | `luna_settings_get` | both |
-| `set_trust_codex_hooks` | Sets it | Trusted folders → **Run the hooks of these projects without review** (on This PC **Run shared hooks and the hooks of these projects without review**) | none: it lets project hooks run (ADR-0050) | both |
+| `set_trust_codex_hooks` | Sets it | Trusted folders → **Run shared hooks and the hooks of these projects without review** | none: it lets project hooks run (ADR-0050) | both |
 | `copy_on_select` | Reads the copy-on-select choice | Settings → New chats → **Copy text as you select it** | `luna_settings_get` | both, from This PC |
 | `set_copy_on_select` | Sets it | New chats → Copy text as you select it: **Off**, **On**, **As set** | `luna_setting_set` (ADR-0050) | both, from This PC |
 | `waiting_texts` | Reads the texts a report ends on when it waits for the person | Settings → New chats → **Texts to look for** | `luna_settings_get` | both, from This PC |
@@ -267,7 +267,7 @@ whatever it held (`environments/seed.rs` `Shared`).
 | `settingsParents.codex` | The Codex account whose `config.toml` the others copy | Accounts → **Shared settings, Codex** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `settingsSyncOnStart` | Copy them at every start | Accounts → Shared settings → **Copy at every start** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `codexTrustedRoots` | Folders whose projects Codex starts trusted | Settings → **Trusted folders** → Codex on This PC or an environment → **Add a folder…**, **Remove** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
-| `trustCodexHooks` | Trust those projects' hooks, and on This PC the Library's, at each start | Trusted folders → **Run the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
+| `trustCodexHooks` | Trust those projects' hooks and the Library's at each start | Trusted folders → **Run shared hooks and the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `copyOnSelect` | Whether a selection is copied as it is made | Settings → New chats → **Copy text as you select it** | `luna_settings_get`, `luna_setting_set` (ADR-0050) | both, from This PC |
 | `waitingTexts.on` | Whether a report's last line can show its chat waiting | Settings → New chats → **Show chats that ask you something** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, from This PC |
 | `waitingTexts.texts` | The texts that line is held against | Settings → New chats → **Texts to look for** → **Save** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, from This PC |
@@ -294,7 +294,7 @@ a start.
 | Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust it on** the account; Accounts → **Trusted folders** | none: a trusted project's hooks run (ADR-0050) |
 | Trusted folders | Codex | `codexTrustedRoots` and the chat's own grant, passed at each start; the account's `config.toml` is read, never written ([accounts](accounts.md#trust)) | Settings → **Trusted folders**; New chat → **Trust it for this chat** | `luna_settings_get` (reads the list; changing it is the person's, ADR-0050) |
 | Project hook trust | Claude Code | the CLI's own: it loads a trusted project's hooks ([compatibility notes](../cli-compatibility.md), 2.1.346) | none: there is no setting apart from the folder's trust | none: there is nothing to set apart from the folder's trust |
-| Project hook trust | Codex | `trustCodexHooks`, passed at each start | Trusted folders → **Run the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) |
+| Project hook trust | Codex | `trustCodexHooks`, passed at each start | Trusted folders → **Run shared hooks and the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) |
 | Account hooks | Claude Code | `settings.json` | Library → **Hooks** | none: only the person approves a hook (ADR-0049, ADR-0050) |
 | Account hooks | Codex | `config.toml` and `hooks.json` | Library → **Hooks** | none: only the person approves a hook (ADR-0049, ADR-0050) |
 | The Library's hooks | Claude Code | an entry in `settings.json`, whose script Luna keeps | Library → **Hooks**, a shared hook's page | none: no session sees or changes them (ADR-0049) |

@@ -648,8 +648,9 @@ owned. With a new ledger, Luna can adopt copies that match the library.
 
 A hook is a script a CLI runs by itself on an event, such as before it uses a
 tool, outside its sandbox and without asking. A shared hook is kept in the
-library once, with its script, and you tick the accounts of This PC that get
-it. One edit then reaches them all.
+library once, with its script, and you tick the accounts that get it, on This PC
+and in your [environments](#shared-hooks-in-environments). One edit then reaches
+them all.
 
 **Nothing runs before you let it.** **New → Shared hook…** takes the event, a
 matcher, the timeout, what runs the script (`bash`, `sh`, `pwsh`,
@@ -691,12 +692,17 @@ Luna later start without it.
   file**: as for [an account's own hooks](#hooks-of-your-accounts).
 - **Not there yet**, **Not updated yet**, **Runs the version before**: Luna
   writes the hook, or its new version, before the next session, once no other
-  one runs on the account. The button does it now.
+  one runs on the account. The button does it now. Where something is missing
+  for the new version, such as its program, the row says so, and the one before
+  goes on.
 - **Still there**, **Still runs there**: Luna takes it out before the next
   session. The button does it now.
 - **Not here now**: the account's folder is not where your accounts are. A hook
   in it goes on running there. Luna writes or takes out what is due once the
-  account is back. If it never comes back, **Forget it** drops it from the page.
+  account is back. If it never comes back, **Forget it…** drops it from the page.
+  Luna then no longer takes the hook out: should the account come back after all,
+  the hook runs there as the account's own, and you remove it on the account's
+  Hooks page. Its script stays for 90 days. After that the hook may fail.
 - **Changed by hand**: the account's file no longer has the entry as Luna wrote
   it. Luna leaves the file alone until you choose. **Put back…** writes the
   entry again and lists what else runs the script there, for you to take out.
@@ -728,12 +734,73 @@ change nothing, and Luna leaves that file where it is. Share takes a command tha
 is one of the programs above and one script by its full path. For anything else
 it says what stands in the way.
 
+### Shared hooks in environments
+
+Under **Accounts** each environment has a block of its own, with a box for each
+account it last told Luna of. All start unticked. Luna sends a ticked hook there
+with its script, and the environment runs it with its own program: the page says
+"python, as found in dev-box". Your yes covers the script, not that program.
+
+**It guards against mistakes there, not against the agent.** The agent's user
+owns every file in an environment, so it can change the script, the entry and the
+program. Do not count on a shared hook to hold back an agent that wants past it.
+
+The page says that a hook runs there only while the environment itself says so:
+
+- **Being laid out**, **Being taken out**: sent, with no answer yet.
+- **Runs**: the environment has this version in the account. For Codex, **Runs in
+  sessions Luna starts**, and **Codex asks**, **Off in Codex** and the like, are
+  as on This PC. The switch for Codex is the
+  environment's own, under its **Trusted folders** in Settings.
+- **Does not run there**, or **Runs the version before**: sending it failed. Luna
+  tries again while the environment is connected.
+- **Written when it starts**, **Still there until it starts**, **In place**: the
+  environment is stopped. The boxes work all the same. A hook you cleared is
+  taken out before the first session, except where the row says that it waits
+  for you or was changed by hand: that one stays until you take it out there. A
+  new hook, or a new version, comes in the first
+  moments after the start: **a session opened right then may miss it.** Claude
+  Code has it from its next turn, Codex from its next session.
+- **Not known now**, **Not there yet**, **Still there**: the environment does not
+  answer, or did not take Luna's last message.
+- **May be there until it starts**, **May still be there**: Luna sent the hook and
+  heard nothing back, so it may run there. The row stays until the environment
+  says that it is gone.
+- **Does not run**: something is missing there, such as the program. The row
+  says what.
+- **Not done**: the environment could not read or change the account's settings,
+  or read the script. Its log says why, and Luna goes on trying. If the log says
+  that a helper's exit is unconfirmed, that helper may still be at the account's
+  files: a hook you cleared stays and runs meanwhile. Restarting the environment
+  ends that.
+- **Changed by hand**: the entry in the account's file is not as Luna wrote it.
+  Luna leaves it. The row names the file: take the entry out there, and Luna
+  writes its own again, or clear the tick.
+- **Keeps its own**: the account there has a hook of its own with the same
+  script, in the file the row names. Take that one out there, or clear the tick.
+- **Not there**: the environment has no such account now, or had none when it
+  last answered. An account renamed inside starts unticked under its new name,
+  and Luna takes the hook out of it, unless someone changed the entry by hand:
+  that one goes on and is listed under
+  [Hooks of your accounts](#hooks-of-your-accounts) for you to take out.
+
+What needs you there, such as **Changed by hand**, stays on the page while the
+environment is stopped or silent, with a note that it is what was last said.
+
+If an entry was removed by hand there, Luna writes it again while the box is
+ticked. "Update dev-box first" means that its Luna is too old to take hooks: you
+can clear a box there, and set none until you update it. A hook you cleared goes
+once it is updated.
+
+No session in an environment can add, change, tick or share a hook, and nothing
+an environment sends back becomes one. An environment takes 64 hooks at most.
+
 ### Rename and delete
 
 **More → Rename…** keeps the accounts and asks for no new yes. **Delete…** takes
 the hook out of every account at once and keeps it in the backups for 30 days.
 It first names each account and what happens there, one that is not here now
-included.
+and those in environments included.
 In a Codex account where that would change other hooks, the entry stays until you
 confirm it on the page.
 
@@ -749,7 +816,6 @@ hook that came with the folder is listed as **Not approved yet**.
 Two hooks cannot be the same, script and all: tick more accounts for the one
 you have.
 
-- **Environments**: shared hooks go to accounts of This PC only for now.
 - **A Claude Code older than 2.1.139**, started outside Luna on an account with
   a shared hook, runs the program without the script and hands it the event.
   Such a version has to be updated or kept off those accounts. Luna starts none

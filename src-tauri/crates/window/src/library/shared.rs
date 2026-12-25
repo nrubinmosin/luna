@@ -25,6 +25,9 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod away;
+pub(super) use away::{place_note, row_key, runs_away, told_away};
+
 /// How long the approval is up before it takes a yes: the second click of a
 /// double click on what opened it approves nothing.
 const ARM: Duration = Duration::from_millis(500);
@@ -91,6 +94,9 @@ pub(super) fn will_run(form: &Form, view: &View) -> Say {
     let say = match (on.is_empty(), view.covers.is_empty()) {
         (false, _) => Say::default().plain("Will run on ").strong(list(&on)),
         (true, true) => Say::default().strong("Runs nowhere").plain(" until you tick an account. Then it runs"),
+        (true, false) if view.covers.iter().all(|c| c.environment.is_some()) => {
+            Say::default().strong("Will run on no account of this PC").plain(". Where it does, it runs")
+        }
         (true, false) => Say::default().strong("Will run on no account now").plain(". Where it does later, it runs"),
     };
     when(say, &form.event, &form.matcher).plain(unasked)
@@ -113,7 +119,8 @@ pub(super) fn not_just_runs(covers: &[Covered]) -> Vec<String> {
             Standing::Away { there: true } => {
                 format!("{on} is not here now. It gets this once it is back, and until then keeps what it has.")
             }
-            Standing::Never { why } | Standing::Waits { out: Some(why), .. } => format!("Not on {on}: {}.", because(why)),
+            Standing::Never { why, now: Now::Runs } => format!("Not on {on} now: {}. The version before goes on there.", because(why)),
+            Standing::Never { why, .. } | Standing::Waits { out: Some(why), .. } => format!("Not on {on}: {}.", because(why)),
             Standing::Own { why } => format!("Not on {on}: it keeps its own hook with this script, since {}.", because(why)),
             Standing::Changed { .. } => format!("Not on {on} yet: its entry was changed by hand. You settle that on the hook's page."),
             Standing::Moves { .. } => {
@@ -158,6 +165,7 @@ pub(super) fn takes_out(covers: &[Covered]) -> Vec<String> {
         format!("{on}: not here now. The hook stays there and goes on running until the account is back and Luna takes it out.")
     });
     say(&failed, &|on| format!("{on}: its settings cannot be read or changed now, so the hook stays there until they can."));
+    lines.extend(away::takes_out_away(covers));
     if lines.is_empty() {
         lines.push("It is in no account.".into());
     }
@@ -431,7 +439,10 @@ fn still(now: Now) -> &'static str {
 impl On {
     /// The CLI runs an entry that is to change or to go.
     fn runs_before(&self) -> bool {
-        matches!(self.standing, Standing::Waits { now: Now::Runs, .. } | Standing::Moves { now: Now::Runs, .. })
+        let (Standing::Waits { now, .. } | Standing::Moves { now, .. } | Standing::Never { now, .. }) = &self.standing else {
+            return false;
+        };
+        *now == Now::Runs
     }
 
     fn away(&self) -> bool {
@@ -482,10 +493,14 @@ fn told(on: &On) -> Told {
                 (true, false) => "Luna writes the hook there once the account is back.",
                 (false, _) => "The hook is still in it, and goes on running there. Luna takes it out once the account is back.",
             };
-            let ways = if *there { vec![Way::Keep("Forget it")] } else { vec![] };
+            let ways = if *there { vec![Way::Apply("Forget it…")] } else { vec![] };
             say("Not here now", if on.ticked { None } else { look }, vec![note.into()], ways)
         }
-        Standing::Never { why } => {
+        Standing::Never { why, now: Now::Runs } => {
+            let notes = vec![format!("The new version waits: {}.", visible(why.trim_end_matches('.')))];
+            say("Runs the version before", look, notes, vec![])
+        }
+        Standing::Never { why, .. } => {
             say("Does not run", if on.ticked { trouble } else { None }, vec![format!("{}.", cap(&visible(why)))], vec![])
         }
         Standing::Changed { file, named, .. } => {
@@ -569,7 +584,11 @@ impl SharedHook {
                 (true, false) => Say::default().strong("Ticked for no account").plain(", and "),
                 _ => runs_when(Say::default().plain("Should run on ").strong(list(&ticked))).plain(", but "),
             };
-            say.mark(Mark::Bad, why).plain(".")
+            let say = say.mark(Mark::Bad, why).plain(".");
+            match named(&mut self.ticked().filter(|on| on.runs_before())) {
+                before if before.is_empty() => say,
+                before => say.plain(" The version before runs on ").strong(list(&before)).plain("."),
+            }
         } else if ticked.is_empty() {
             let nowhere = if left.is_empty() { "Runs nowhere" } else { "Ticked for no account" };
             Say::default().strong(nowhere).plain(if left.is_empty() { ". Tick an account to give it the hook." } else { "." })
@@ -678,9 +697,10 @@ impl SharedHook {
         }
         let Program::Gone { found } = &a.stands else { return None };
         let (name, was) = (program_name(&a.program), visible(&a.program));
+        let what = if self.accounts.iter().any(On::runs_before) { "This version" } else { "This hook" };
         Some(match found {
-            Some(found) => format!("{name} is no longer at {was}, found at {}. This hook runs nothing until you approve.", visible(found)),
-            None => format!("{name} is no longer at {was}, and Luna finds none. This hook runs nothing until it is back."),
+            Some(found) => format!("{name} is no longer at {was}, found at {}. {what} runs nothing until you approve.", visible(found)),
+            None => format!("{name} is no longer at {was}, and Luna finds none. {what} runs nothing until it is back."),
         })
     }
 }
@@ -861,6 +881,11 @@ pub(super) enum Question {
         account: String,
         effects: Effects,
         update: bool,
+    },
+    /// Luna lets go of an account that is not here.
+    Forget {
+        name: String,
+        account: String,
     },
 }
 
@@ -1114,6 +1139,7 @@ impl SharedHooks {
                 Some(Question::PutBack { name, account, file, revision, remove: vec![true; named.len()], named, effects: None })
             }
             Some(Standing::Moves { effects, update, .. }) => Some(Question::Moves { name, account, effects, update }),
+            Some(Standing::Away { there: true }) => Some(Question::Forget { name, account }),
             _ => return,
         };
         self.error = None;
@@ -1158,6 +1184,7 @@ impl SharedHooks {
                 let choice = if update { Choice::Update { effects } } else { Choice::TakeOut { effects } };
                 self.settle(name, account, choice, cx);
             }
+            Some(Question::Forget { name, account }) => self.settle(name, account, Choice::Keep, cx),
             None => {}
         }
         cx.notify();
@@ -1554,6 +1581,7 @@ mod tests {
             deleted: false,
             folder: Some(Folder::Same),
             accounts: accounts.into_iter().map(|(account, ticked, standing)| On { account: account.into(), ticked, standing }).collect(),
+            away: vec![],
         }
     }
 
@@ -1592,7 +1620,7 @@ mod tests {
     const ADDS: Standing = Standing::Waits { now: Now::Nothing, out: None };
 
     fn covered(account: &str, standing: Option<Standing>) -> Covered {
-        Covered { account: account.into(), running: false, standing, replaces: false, beside: vec![] }
+        Covered { account: account.into(), running: false, standing, replaces: false, beside: vec![], environment: None, stays: None }
     }
 
     fn view() -> View {
@@ -1619,7 +1647,8 @@ mod tests {
         let other = [
             Standing::Away { there: true },
             Standing::Away { there: false },
-            Standing::Never { why: why.clone() },
+            Standing::Never { why: why.clone(), now: Now::Nothing },
+            Standing::Never { why: why.clone(), now: Now::Runs },
             Standing::Waits { now: Now::Entry, out: Some(why.clone()) },
             Standing::Own { why: why.clone() },
             Standing::Changed { file: HookFile::Settings, revision: None, named: vec![] },
@@ -1708,11 +1737,20 @@ mod tests {
         assert_eq!((word.as_str(), gets.0), ("Not here now", false));
         assert_eq!(sentence, "Runs on no account here in this version. claude/work is not here now.");
         assert_eq!(said(true, waits(Now::Nothing, None)).0, "Not there yet");
+        let held = Standing::Never { why: "bash is no longer there".into(), now: Now::Runs };
+        let (word, sentence, gets) = said(true, held.clone());
+        assert_eq!((word.as_str(), gets.0), ("Runs the version before", true));
+        assert!(sentence.ends_with("The version before runs on claude/work."), "{sentence}");
+        let mut gone = hook(vec![("claude/work", true, held)]);
+        gone.approved.as_mut().unwrap().stands = Program::Gone { found: None };
+        assert!(gone.sentence().text.ends_with("but bash is missing. The version before runs on claude/work."), "{}", gone.sentence().text);
+        assert!(gone.trouble().unwrap().ends_with("This version runs nothing until it is back."));
+        assert_eq!(gone.told(&gone.accounts[0]).word, "Runs the version before");
 
         let mut broken = hook(vec![("claude/work", true, waits(Now::Entry, Some("guard.sh was changed")))]);
         broken.approved.as_mut().unwrap().broken = Some("guard.sh was changed".into());
         assert!(broken.trouble().unwrap().contains("It is still in claude/work, until Luna takes it out."));
-        broken.accounts[0].standing = Standing::Never { why: "guard.sh was changed".into() };
+        broken.accounts[0].standing = Standing::Never { why: "guard.sh was changed".into(), now: Now::Nothing };
         assert!(broken.trouble().unwrap().contains("Luna lets no account run it."));
     }
 

@@ -494,6 +494,9 @@ pub mod event {
     /// An open page reads again, or its next click would send the old ones.
     pub const SETTINGS_CHANGED: &str = "settings://changed";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
+    /// An environment said something new of the Library's hooks: `{ id }` (core
+    /// library/hooks/places.rs).
+    pub const LIBRARY_HOOKS_TOLD: &str = "library://hooks";
     /// An environment's pass over its accounts has ended with something else
     /// to show than before (core library/exchange/guest.rs `passed`): null.
     pub const LIBRARY_LAID_OUT: &str = "library://laid-out";
@@ -535,6 +538,7 @@ pub mod event {
         CORE_STATE,
         SETTINGS_UNREAD,
         ENVIRONMENT_DELIVERY,
+        LIBRARY_HOOKS_TOLD,
         LIBRARY_INCOMING,
         SETTINGS_CHANGED,
         LIBRARY_LAID_OUT,

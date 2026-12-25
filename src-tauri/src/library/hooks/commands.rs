@@ -43,15 +43,28 @@ pub fn library_hook_approve(
 ) -> Result<Listing, String> {
     here()?;
     let _editing = crate::account_settings::editing()?;
-    Desk::here(false)?.approve(&name, form, &digest, &program, accounts, replaces, new, &covers)
+    sent(Desk::here(false)?.approve(&name, form, &digest, &program, accounts, replaces, new, &covers))
 }
 
 /// The accounts whose tick the person set or cleared, and no others: a window
 /// that shows an older state changes nothing that was not clicked in it.
-pub fn library_hook_accounts(name: String, tick: Vec<String>, untick: Vec<String>) -> Result<Listing, String> {
+/// `environment`: the id of the one that they are in; None: This PC.
+pub fn library_hook_accounts(name: String, tick: Vec<String>, untick: Vec<String>, environment: Option<String>) -> Result<Listing, String> {
     here()?;
     let _editing = crate::account_settings::editing()?;
-    Desk::here(false)?.tick(&name, &tick, &untick)
+    let desk = Desk::here(false)?;
+    match environment {
+        Some(id) => sent(desk.tick_away(&name, &id, &tick, &untick)),
+        None => desk.tick(&name, &tick, &untick),
+    }
+}
+
+/// What the environments are to have is sent at once to those that answer.
+fn sent(done: Result<Listing, String>) -> Result<Listing, String> {
+    if done.is_ok() {
+        crate::environments::monitor::hooks_changed();
+    }
+    done
 }
 
 /// What the person made of a hook that waits for them on one account.
@@ -83,7 +96,7 @@ pub fn library_hook_put_back(name: String) -> Result<Listing, String> {
 pub fn library_hook_rename(name: String, to: String) -> Result<Listing, String> {
     here()?;
     let _editing = crate::account_settings::editing()?;
-    Desk::here(false)?.rename(&name, &to)
+    sent(Desk::here(false)?.rename(&name, &to))
 }
 
 /// What deleting the hook would do in each account that has it. Writes nothing.
@@ -99,7 +112,7 @@ pub fn library_hook_reach(name: String) -> Result<Vec<Covered>, String> {
 pub fn library_hook_delete(name: String, covers: Vec<Covered>) -> Result<Listing, String> {
     here()?;
     let _editing = crate::account_settings::editing()?;
-    Desk::here(false)?.delete(&name, &covers)
+    sent(Desk::here(false)?.delete(&name, &covers))
 }
 
 /// A script that the person picked by its path.
@@ -115,7 +128,7 @@ pub fn library_hook_share(provider: Provider, name: String, account_id: String, 
     Desk::here(true)?.share(provider, &name, &account_id, file, &at)
 }
 
-fn no_hook(name: &str) -> String {
+pub(super) fn no_hook(name: &str) -> String {
     format!("There is no approved hook {name} any more.")
 }
 
@@ -159,16 +172,22 @@ impl Desk {
         replaces: Option<Replaced>,
     ) -> Vec<Covered> {
         let was = index.hooks.remove(name);
+        let id = was.as_ref().map_or_else(|| crate::secret::random_hex(16), |item| item.id.clone());
         let accounts: BTreeSet<_> = was.iter().flat_map(|item| item.accounts.clone()).chain(accounts).collect();
-        let replaces = replaces.or(was.and_then(|item| item.replaces));
-        let item = Item { digest: digest.into(), program: program.unwrap_or_default().into(), accounts: accounts.clone(), replaces };
-        index.hooks.insert(name.into(), item);
+        let (before, environments) = was.map(|item| (item.replaces, item.environments)).unwrap_or_default();
+        let (replaces, program_) = (replaces.or(before), program.unwrap_or_default().into());
+        let item = Item { id, digest: digest.into(), program: program_, accounts: accounts.clone(), replaces, environments };
+        // One that is not ticked gets nothing by a yes.
+        index.hooks.insert(name.into(), item.clone());
+        let away = self.places().covered(index, name, Some(&item), true);
         self.offered = Some((digest.into(), version));
         let mut covers = self.covers(index, name, accounts);
         self.offered = None;
         if program.is_none() {
             // No yes can be given, so nothing comes of it anywhere.
             covers.iter_mut().filter(|c| !matches!(c.standing, Some(Standing::Away { .. }))).for_each(|c| c.standing = None);
+        } else {
+            covers.extend(away);
         }
         covers
     }
@@ -177,8 +196,9 @@ impl Desk {
     pub(super) fn without(&mut self, index: &Index, name: &str) -> (Index, Vec<Covered>) {
         let accounts = index.accounts_of(name);
         let mut index = index.clone();
-        index.hooks.remove(name);
-        let covers = self.covers(&index, name, accounts);
+        let item = index.hooks.remove(name);
+        let mut covers = self.covers(&index, name, accounts);
+        covers.extend(self.places().covered(&index, name, item.as_ref(), false));
         (index, covers)
     }
 
@@ -256,8 +276,7 @@ impl Desk {
         let here = self.account(key).is_ok();
         if !here && choice == Choice::Keep && index.laid(key, name) != Laid::default() {
             // Nothing there can be looked at, and its record would wait for good.
-            index.set_laid(key, name, Laid::default());
-            index.untick(name, key);
+            self.let_go(&mut index, name, key);
             self.store.save(&index)?;
             return Ok(self.listing(index, name, BTreeMap::new()));
         }
@@ -272,11 +291,7 @@ impl Desk {
                 if !matches!(stands, Some(Standing::Changed { .. })) {
                     return Err("The account has the hook as Luna wrote it. Look at it again.".into());
                 }
-                for entry in [index.laid(key, name).now, index.laid(key, name).next].into_iter().flatten() {
-                    index.used(&entry.digest, key, self.now);
-                }
-                index.set_laid(key, name, Laid::default());
-                index.untick(name, key);
+                self.let_go(&mut index, name, key);
                 None
             }
             Choice::TakeOut { effects } => {
@@ -294,6 +309,17 @@ impl Desk {
         let said = outcome(account, Ok(settled)).into_iter().collect();
         self.store.save(&index)?;
         Ok(self.listing(index, name, said))
+    }
+
+    /// What the account has is its own from now on. It may run the script all
+    /// the same, so the version has its days from now.
+    fn let_go(&self, index: &mut Index, name: &str, key: &str) {
+        let Laid { now, next } = index.laid(key, name);
+        for entry in [now, next].into_iter().flatten() {
+            index.used(&entry.digest, key, self.now);
+        }
+        index.set_laid(key, name, Laid::default());
+        index.untick(name, key);
     }
 
     pub(super) fn rename(self, name: &str, to: &str) -> Result<Listing, String> {
@@ -314,6 +340,9 @@ impl Desk {
         if let Err(e) = self.store.save(&index) {
             let back = if moved { rename_folder(&self.dirs, to, name).map(drop) } else { Ok(()) };
             return Err(back.map_or_else(|left| format!("{e}. The folder is called {to} now: {left}"), |()| e.clone()));
+        }
+        if let Some(item) = index.hooks.get(to) {
+            renamed_away(&self, &item.id, to);
         }
         crate::log::info("library", &format!("the hook {name} is called {to} now"));
         Ok(self.listing(index, "", BTreeMap::new()))
@@ -387,8 +416,10 @@ impl Desk {
             Ok(kept) => (kept, None),
             Err(why) => (Vec::new(), Some(why)),
         };
-        let mut names: BTreeSet<_> = index.hooks.keys().cloned().chain(kept).collect();
+        let mut names: BTreeSet<_> = index.hooks.keys().chain(&kept).cloned().collect();
         names.extend(index.laid.values().flat_map(BTreeMap::keys).cloned());
+        let places = desk.places();
+        names.extend(places.names(&index));
         // What does not fit into a Codex process is asked about there.
         let mut refused = BTreeMap::new();
         for account in desk.accounts.iter().filter(|a| a.provider == Provider::Codex) {
@@ -426,12 +457,16 @@ impl Desk {
                 Ok(Some(form)) if Some(&form) == approved.form.as_ref() => Folder::Same,
                 _ => Folder::Changed,
             });
-            let deleted = approved.is_none() && !accounts.is_empty();
-            hooks.push(SharedHook { name, approved, deleted, folder, accounts });
+            let away = places.of(&index, &name, item.as_ref());
+            let deleted = approved.is_none() && !(accounts.is_empty() && away.is_empty());
+            if approved.is_none() && !deleted && !kept.contains(&name) {
+                continue;
+            }
+            hooks.push(SharedHook { name, approved, deleted, folder, accounts, away });
         }
         let running = desk.accounts.iter().filter(|a| crate::account_use::running(&a.path));
         let running = running.map(|a| account_key(a.provider, &a.name)).collect();
-        Listing { hooks, problem, running }
+        Listing { hooks, problem, running, environments: places.environments() }
     }
 
     fn approved(&self, item: &Item) -> Approved {

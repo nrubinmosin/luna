@@ -193,6 +193,35 @@ fn a_deletion_names_and_sends_the_accounts_the_core_just_gave(cx: &mut TestAppCo
     assert_eq!(up(&mut f), (None, "the index cannot be read".into()), "nothing is asked of what is not known");
 }
 
+/// Letting go of an account that is away is asked, with what it means there.
+#[gpui::test]
+fn an_account_that_is_away_is_forgotten_only_after_a_yes(cx: &mut TestAppContext) {
+    let mut f = shared(cx, "library-shared-away");
+    act(&mut f, "find", "guard-main");
+    act(&mut f, "row", "codex/spare");
+    assert_eq!((up(&mut f).0, f.calls(cmd::LIBRARY_HOOK_SETTLE).len()), (Some("question"), 0));
+    act(&mut f, "yes", "");
+    let sent = json!({ "name": "guard-main", "account": "codex/spare", "choice": { "action": "keep" } });
+    assert_eq!(f.calls(cmd::LIBRARY_HOOK_SETTLE), [sent]);
+}
+
+/// A box in an environment names it, and what it told last is read again when
+/// it says something new.
+#[gpui::test]
+fn a_box_in_an_environment_is_sent_with_its_id(cx: &mut TestAppContext) {
+    const LAB: &str = "1ab1ab1ab1ab1ab1ab1ab1ab1ab1ab1a";
+    let mut f = shared(cx, "library-shared-env-refused");
+    act(&mut f, "find", "guard-main");
+    act(&mut f, "tick-in", &format!("{LAB} claude/spare"));
+    let sent = json!({ "name": "guard-main", "tick": ["claude/spare"], "untick": [], "environment": LAB });
+    assert_eq!(f.calls(cmd::LIBRARY_HOOK_ACCOUNTS), [sent]);
+    assert!(says(&mut f).0.is_some_and(|at| at.contains(LAB) && at.contains("claude/spare")), "said beside that box");
+    let before = f.calls(cmd::LIBRARY_HOOKS).len();
+    assert!(f.mailbox.event(crate::event::LIBRARY_HOOKS_TOLD, json!({ "id": LAB })));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_HOOKS).len(), before + 1);
+}
+
 /// A box cleared for Codex leaves no row, and what goes on is said instead.
 #[gpui::test]
 fn a_box_cleared_for_codex_says_when_it_stops(cx: &mut TestAppContext) {

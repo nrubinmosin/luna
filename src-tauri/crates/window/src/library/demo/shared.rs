@@ -94,7 +94,48 @@ fn hook(name: &str, form: Form, accounts: Vec<(&str, bool, Standing)>) -> Shared
         deleted: false,
         folder: Some(Folder::Same),
         accounts: accounts.into_iter().map(|(account, ticked, standing)| On { account: account.into(), ticked, standing }).collect(),
+        away: vec![],
     }
+}
+
+/// An environment that answers, one that is stopped and one to be updated.
+const BOX: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+const LAB: &str = "1ab1ab1ab1ab1ab1ab1ab1ab1ab1ab1a";
+const OLD: &str = "01d01d01d01d01d01d01d01d01d01d01";
+
+fn environments(name: &str) -> Vec<Environment> {
+    let of = |id: &str, name: &str, contact, accounts: &[&str]| Environment {
+        id: id.into(),
+        name: name.into(),
+        contact,
+        accounts: accounts.iter().map(|a| a.to_string()).collect(),
+    };
+    match name {
+        name if name.contains("-env") => vec![
+            of(
+                BOX,
+                "dev-box",
+                Contact::Here,
+                &["claude/box", "claude/ci", "claude/docs", "claude/tools", "codex/box", "codex/ci", "codex/docs"],
+            ),
+            of(LAB, "lab", Contact::Stopped, &["claude/lab", "claude/spare", "codex/lab"]),
+            of(OLD, "old-box", Contact::Old, &["claude/old"]),
+        ],
+        "library-shared" => vec![of(BOX, "dev-box", Contact::Here, &["claude/box", "codex/box"])],
+        _ => vec![],
+    }
+}
+
+fn away(environment: &str, account: &str, ticked: bool, there: There) -> OnAway {
+    OnAway { environment: environment.into(), account: account.into(), ticked, there }
+}
+
+fn asleep(code: Code, same: bool) -> There {
+    There::Asleep { last: Last { code: Some(code), same, open: false } }
+}
+
+fn told(account: &str, ticked: bool, code: Code) -> OnAway {
+    away(BOX, account, ticked, There::Told { code })
 }
 
 fn effects() -> Effects {
@@ -157,10 +198,10 @@ fn listing(name: &str) -> Vec<SharedHook> {
             (approved.form, approved.broken) = (None, Some("guard-main.sh is not what was approved".into()));
             let why = "guard-main.sh is not what was approved".to_owned();
             hook.accounts[0].standing = Standing::Waits { now: Now::Entry, out: Some(why.clone()) };
-            hook.accounts[1].standing = Standing::Never { why };
+            hook.accounts[1].standing = Standing::Never { why, now: Now::Nothing };
             vec![hook]
         }
-        "library-shared-away" | "library-shared-delete-away" | "library-shared-approval-facts" => vec![hook(
+        "library-shared-away" | "library-shared-forget" | "library-shared-delete-away" | "library-shared-approval-facts" => vec![hook(
             "guard-main",
             guard(),
             vec![
@@ -171,6 +212,38 @@ fn listing(name: &str) -> Vec<SharedHook> {
                 ("codex/spare", false, Standing::Away { there: true }),
             ],
         )],
+        "library-shared-env" | "library-shared-env-approval" | "library-shared-env-delete" | "library-shared-env-refused" => {
+            vec![SharedHook {
+                away: vec![
+                    told("claude/box", true, Code::Runs),
+                    away(BOX, "claude/ci", true, There::Sending { last: Last { open: true, ..Last::default() } }),
+                    told("codex/box", true, Code::Runs),
+                    away(LAB, "claude/lab", true, There::Asleep { last: Last::default() }),
+                    away(LAB, "codex/lab", false, asleep(Code::Runs, false)),
+                ],
+                ..plain()
+            }]
+        }
+        "library-shared-env-states" => {
+            let (settings, config) = (HookFile::Settings, HookFile::Config);
+            vec![SharedHook {
+                away: vec![
+                    away(BOX, "claude/box", true, There::Unsent { now: Now::Nothing }),
+                    told("claude/ci", true, Code::Changed { file: settings }),
+                    told("claude/docs", true, Code::Twin { file: settings }),
+                    told("claude/gone", true, Code::NoAccount),
+                    told("claude/tools", true, Code::Lacks { what: Lack::Interpreter, now: Now::Nothing }),
+                    told("codex/box", true, Code::Asks),
+                    told("codex/ci", false, Code::Moves { file: config, now: Now::Runs }),
+                    told("codex/docs", false, Code::Changed { file: config }),
+                    away(LAB, "claude/lab", true, asleep(Code::Runs, true)),
+                    away(LAB, "claude/spare", false, asleep(Code::Changed { file: settings }, false)),
+                    away(LAB, "codex/lab", false, asleep(Code::Runs, false)),
+                    away(OLD, "claude/old", false, There::Asleep { last: Last { open: true, ..Last::default() } }),
+                ],
+                ..plain()
+            }]
+        }
         "library-shared-new" => vec![SharedHook { approved: None, folder: None, accounts: vec![], ..plain() }],
         "library-shared-deleted" => vec![SharedHook {
             approved: None,
@@ -195,7 +268,8 @@ fn listing(name: &str) -> Vec<SharedHook> {
 /// The scene's shared hooks, and what the core says of a form.
 pub fn answer(host: &FakeHost, name: &'static str) {
     let running = if name.starts_with("library-shared-approval") { vec!["claude/work".into(), "codex/main".into()] } else { vec![] };
-    let all = serde_json::to_value(Listing { hooks: listing(name), problem: None, running }).expect("a listing");
+    let all = serde_json::to_value(Listing { hooks: listing(name), problem: None, running, environments: environments(name) })
+        .expect("a listing");
     host.answer(cmd::LIBRARY_HOOKS, all.clone());
     for change in [cmd::LIBRARY_HOOK_ACCOUNTS, cmd::LIBRARY_HOOK_SETTLE, cmd::LIBRARY_HOOK_DELETE, cmd::LIBRARY_HOOK_PUT_BACK] {
         host.answer(change, all.clone());
@@ -225,6 +299,7 @@ pub fn answer(host: &FakeHost, name: &'static str) {
         "library-shared-approval-refused" => {
             Some((cmd::LIBRARY_HOOK_APPROVE, "What this does in your accounts is no longer what you were shown. Look at the hook again."))
         }
+        "library-shared-env-refused" => Some((cmd::LIBRARY_HOOK_ACCOUNTS, "lab has no account claude/spare.")),
         "library-shared-row-refused" => {
             Some((cmd::LIBRARY_HOOK_ACCOUNTS, "The settings of lab are being changed by another program; try again"))
         }
@@ -241,7 +316,7 @@ pub fn answer(host: &FakeHost, name: &'static str) {
 }
 
 fn covered(account: &str, standing: Standing, running: bool) -> Covered {
-    Covered { account: account.into(), running, standing: Some(standing), replaces: false, beside: vec![] }
+    Covered { account: account.into(), running, standing: Some(standing), replaces: false, beside: vec![], environment: None, stays: None }
 }
 
 /// What a deletion does with the scene's first hook.
@@ -251,7 +326,19 @@ fn reach(name: &str) -> Vec<Covered> {
         Standing::Away { .. } | Standing::Changed { .. } | Standing::Moves { .. } => standing,
         _ => Standing::Waits { now: Now::Runs, out: None },
     };
-    on.into_iter().map(|on| covered(&on.account, out(on.standing), false)).collect()
+    on.into_iter().map(|on| covered(&on.account, out(on.standing), false)).chain(covered_away(name)).collect()
+}
+
+/// The accounts in environments that a yes or a deletion takes in.
+fn covered_away(name: &str) -> Vec<Covered> {
+    let at = |id: &str| environments(name).into_iter().find(|e| e.id == id).expect("an environment of the scene");
+    let on = listing(name).into_iter().next().map(|h| h.away).unwrap_or_default();
+    let of = |on: OnAway| {
+        let environment = at(&on.environment);
+        let stays = on.stays(environment.contact);
+        Covered { environment: Some(environment.name), standing: None, stays, ..covered(&on.account, Standing::Runs, false) }
+    };
+    on.into_iter().map(of).collect()
 }
 
 fn view(name: &str, args: &Value) -> Value {
@@ -290,6 +377,7 @@ fn view(name: &str, args: &Value) -> Value {
         ..covered(key, Standing::Waits { now: Now::Nothing, out: None }, running(key))
     });
     let mut covers: Vec<_> = had.iter().cloned().chain(adds).collect();
+    covers.extend(covered_away(name));
     if gone {
         covers.iter_mut().for_each(|c| c.standing = None);
     }
@@ -351,7 +439,13 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-shared-approval-warned", vec![FIND, "shared-hook folder"]),
         ("library-shared-approval-end", vec![FIND, "shared-hook folder", "shared-hook end"]),
         ("library-shared-away", vec![FIND]),
+        ("library-shared-forget", vec![FIND, "shared-hook row codex/spare"]),
         ("library-shared-delete-away", vec![FIND, "shared-hook delete"]),
+        ("library-shared-env", vec![FIND, "library-page-end"]),
+        ("library-shared-env-states", vec![FIND, "library-page-end"]),
+        ("library-shared-env-approval", vec![FIND, "shared-hook folder"]),
+        ("library-shared-env-delete", vec![FIND, "shared-hook delete"]),
+        ("library-shared-env-refused", vec![FIND, "shared-hook tick-in 1ab1ab1ab1ab1ab1ab1ab1ab1ab1ab1a claude/spare"]),
         ("library-shared-row-refused", vec![FIND, "shared-hook tick claude/lab"]),
         ("library-shared-share-refused", vec![OWN, "shared-hook share"]),
         ("library-shared-rename-refused", vec![FIND, "shared-hook rename guard-branches", "shared-hook yes"]),

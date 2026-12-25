@@ -273,6 +273,7 @@ mod tests {
             event::CORE_STATE,
             event::SETTINGS_UNREAD,
             event::ENVIRONMENT_DELIVERY,
+            event::LIBRARY_HOOKS_TOLD,
             event::LIBRARY_INCOMING,
             event::SETTINGS_CHANGED,
             event::NOTIFY,

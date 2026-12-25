@@ -135,12 +135,11 @@ shows the folders there and can make a new one under `~/projects`. A new
 environment starts with `~/projects` trusted; removing it keeps it removed
 through updates.
 
-**Run the hooks of these projects without review** is on to start with, and is
-each place's own. Codex loads the project settings under these folders either
+**Run shared hooks and the hooks of these projects without review** is on to
+start with, and is each place's own. Codex loads the project settings under these folders either
 way; with the switch off, you review a new or changed hook in Codex first
-([chats](chats.md)). On This PC it reads **Run shared hooks and the hooks of
-these projects without review**, as it also covers the library's
-[shared hooks](library.md#shared-hooks) in every folder.
+([chats](chats.md)). It also covers the library's
+[shared hooks](library.md#shared-hooks) in that place, in every folder.
 
 Claude Code has no such list. It trusts one folder at a time, for one account,
 and New chat asks where that is needed.

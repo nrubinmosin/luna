@@ -1458,6 +1458,7 @@ mod tests {
             include_str!("environments/monitor.rs"),
             include_str!("library/exchange/host.rs"),
             include_str!("library/exchange/guest.rs"),
+            include_str!("library/hooks/places.rs"),
             include_str!("agents/operator.rs"),
             include_str!("settings/unread.rs"),
             include_str!("mcp/settings/set.rs"),

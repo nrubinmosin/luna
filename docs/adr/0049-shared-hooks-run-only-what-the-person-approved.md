@@ -327,10 +327,19 @@ This PC sends each environment, beside the shared settings
 and takes out what it no longer names, so no script can hold back a removal,
 and each transfer stays below the 512 KiB limit there. A hook that the list
 names in another version keeps its old entry until the new script has arrived
-and been checked, so an update leaves no gap. Digests and names are checked
+and been checked, so an update leaves no gap. Each hook has an id that it keeps
+under every name and version, and the environment files its entries by that. By
+name, one hook deleted and another renamed to its name between two lists would
+lose or double an entry. An entry whose version another hook of the list has
+now goes to that one. Of several copies of one entry all but the first come
+out, since nobody there can be asked. Digests and names are checked
 again on arrival. An older core is sent neither, by a capability tied to its
-build, and the page says "Refresh dev-box first". Back comes one code from a
-fixed list for each hook, never text. A core in an environment refuses the
+build, and the page says "Update dev-box first"; a tick there can be cleared all
+the same. Back comes one code from a
+fixed list for each hook and account, never text, and the page says that a hook
+runs there only while the newest answer has such a code. This PC notes what it
+is about to send before it does, so an entry that a lost answer leaves open
+stays on the page and in what a deletion names. A core in an environment refuses the
 commands that approve or tick a hook, as it does `library_set_runs_on`
 (`shared_account_command`).
 
@@ -342,6 +351,13 @@ its own switch. That holds against a session that
 Codex confines, not against the agent's user, who can change what is checked. A
 hook there guards against mistakes, not against the agent, and the place's tick
 says so.
+
+The ticks are This PC's, by the environment's id and the account's name there.
+The page settles nothing inside an environment beyond the tick: an entry changed
+by hand there, or an equal hook of the account's own, is left as it is and shown
+with the file it is in and what to do. An account renamed inside starts unticked
+under its new name, and the entry it brought along is taken out, or shown where
+it cannot be.
 
 ### 8. Taking away
 

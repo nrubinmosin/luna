@@ -110,10 +110,24 @@ impl Drop for Held {
 /// Holds all the accounts or none: an error naming the one a process is on.
 /// Taken all at once, so two holds cannot wait on each other.
 pub fn hold(account_paths: &[String]) -> Result<Held, String> {
+    hold_until(account_paths, None)
+}
+
+/// `hold` that waits for another one for so long at the most.
+#[cfg(any(test, target_os = "linux"))]
+pub fn hold_within(account_paths: &[String], wait: std::time::Duration) -> Result<Held, String> {
+    hold_until(account_paths, Some(std::time::Instant::now() + wait))
+}
+
+fn hold_until(account_paths: &[String], until: Option<std::time::Instant>) -> Result<Held, String> {
     let keys: Vec<String> = account_paths.iter().map(|p| key(p)).collect();
     let mut t = locked();
     while keys.iter().any(|k| t.held.contains(k)) {
-        t = table().1.wait(t).unwrap_or_else(|e| e.into_inner());
+        t = match until.map(|until| until.saturating_duration_since(std::time::Instant::now())) {
+            None => table().1.wait(t).unwrap_or_else(|e| e.into_inner()),
+            Some(left) if left.is_zero() => return Err("another change of the account is under way".into()),
+            Some(left) => table().1.wait_timeout(t, left).unwrap_or_else(|e| e.into_inner()).0,
+        };
     }
     if let Some(at) = keys.iter().position(|k| t.running.contains_key(k)) {
         return Err(format!("{} is in use: a CLI is still running on it", name(&account_paths[at])));

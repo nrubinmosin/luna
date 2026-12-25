@@ -15,13 +15,16 @@ use std::sync::Mutex;
 
 pub(crate) const FRAME: u8 = 9;
 pub(crate) const MAX: usize = 512 << 10;
+/// Bytes of all that a start is given: each part has its own share.
+const LONGEST: usize = exchange::MAX_WIRE + MAX + crate::library::HOOKS_SHARE;
 pub(super) const VERSION: u16 = 4;
 const PREVIOUS_ENVIRONMENT_VERSION: u16 = 5;
 pub(super) const ENVIRONMENT_CORE: &str = "environment_seed_core";
 const WAITING_TEXTS_CORE: &str = "waiting_texts_core";
+const HOOKS_CORE: &str = "library_hooks_core";
 /// What a core can take beyond the first v4 envelope, each kept with the hash of
 /// the core that can.
-pub(super) const CAPABILITIES: [&str; 2] = [ENVIRONMENT_CORE, WAITING_TEXTS_CORE];
+pub(super) const CAPABILITIES: [&str; 3] = [ENVIRONMENT_CORE, WAITING_TEXTS_CORE, HOOKS_CORE];
 const PART: u8 = 12;
 const SLICE: usize = 64 * 1024;
 use crate::library::exchange;
@@ -365,6 +368,10 @@ pub(crate) struct Envelope {
     library: Option<exchange::Manifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     facts: Option<Facts>,
+    /// The Library's hooks ticked for it, for a core that takes them. None too
+    /// where they could not be read: it goes on with those it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hooks: Option<crate::library::HookList>,
 }
 
 impl Envelope {
@@ -383,13 +390,14 @@ impl Envelope {
         let library = exchange::snapshot(current).inspect_err(|why| crate::log::warn("library", why)).ok();
         snapshot.desired.library = library.as_ref().map(exchange::Manifest::revision);
         let start_id = crate::secret::random_hex(16);
-        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot, library, facts };
+        let hooks = takes_hooks(entry).then(|| crate::library::hooks_for_start(id.as_str())).flatten();
+        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot, library, facts, hooks };
         Ok((start_id, seed.encode()?))
     }
 
     fn encode(&self) -> Result<Vec<u8>, Failure> {
         let bytes = serde_json::to_vec(self).map_err(|_| Failure::Invalid)?;
-        if bytes.len() > exchange::MAX_WIRE + MAX {
+        if bytes.len() > LONGEST {
             return Err(Failure::TooLarge);
         }
         let mut frames = Vec::new();
@@ -412,6 +420,10 @@ pub(super) fn environment_seed(entry: &Entry) -> bool {
 
 pub(super) fn takes_waiting_texts(entry: &Entry) -> bool {
     core_can(entry, WAITING_TEXTS_CORE)
+}
+
+pub(super) fn takes_hooks(entry: &Entry) -> bool {
+    core_can(entry, HOOKS_CORE)
 }
 
 fn core_can(entry: &Entry, capability: &str) -> bool {
@@ -533,6 +545,10 @@ mod launch {
 
     const ACK: u8 = 10;
     const WAIT: Duration = Duration::from_secs(16);
+    /// Within that, from the seed's last byte: past it the hooks wait for
+    /// nothing any more, and what is left of them comes with a later message.
+    const HOOKS: Duration = Duration::from_secs(10);
+    const _: () = assert!(HOOKS.as_secs() + 5 <= WAIT.as_secs());
     const COMMIT: u8 = 11;
 
     // The relay must actually have received and validated the receipt.
@@ -568,7 +584,7 @@ mod launch {
         let mut body = Vec::new();
         loop {
             let (kind, part) = ipc::read_frame_within(input, SLICE).map_err(|_| Failure::Invalid)?;
-            if body.len() + part.len() > exchange::MAX_WIRE + MAX {
+            if body.len() + part.len() > LONGEST {
                 return Err(Failure::TooLarge);
             }
             body.extend_from_slice(&part);
@@ -629,6 +645,7 @@ mod launch {
         pipe.set_read_timeout(Some(WAIT))?;
         pipe.set_write_timeout(Some(WAIT))?;
         let result = read(&mut pipe).and_then(|seed| {
+            let hooks_until = std::time::Instant::now() + HOOKS;
             seed.check(&id, &guest.environment_id)?;
             if winner {
                 seed.snapshot.validate()?;
@@ -641,6 +658,9 @@ mod launch {
                 if let Some(facts) = seed.facts {
                     // A cache write failure does not hold up the verified launch.
                     super::super::facts::receive(facts, &guest.environment_id, 0, &ipc::core_dir());
+                }
+                if let Some(hooks) = seed.hooks {
+                    crate::library::hooks_seeded(hooks, hooks_until);
                 }
                 if seed.snapshot.drain_epoch.is_some() {
                     crate::power::seed_drain();
@@ -735,7 +755,12 @@ mod tests {
             snapshot,
             library: Some(exchange::Manifest::empty()),
             facts: None,
+            hooks: None,
         };
+        let older = serde_json::to_value(&envelope).unwrap();
+        assert!(older.get("hooks").is_none(), "an older core refuses an envelope with a member it does not know");
+        let newer = Envelope { hooks: Some(Default::default()), ..serde_json::from_value(older).unwrap() };
+        assert!(serde_json::to_value(&newer).unwrap().get("hooks").is_some_and(|hooks| *hooks == serde_json::json!([])));
         assert_eq!(envelope.check(&id, &envelope.environment), Err(Failure::Library));
         envelope.snapshot.desired.library = envelope.library.as_ref().map(exchange::Manifest::revision);
         assert_eq!(envelope.check(&id, &envelope.environment), Ok(()));
@@ -947,11 +972,11 @@ mod tests {
         let mut entry = super::super::driver::test_creation_entry("work");
         entry.extra.clear();
         record_environment_seed(&mut entry);
-        assert!(!takes_waiting_texts(&entry), "installed before the texts were");
+        assert!(!takes_waiting_texts(&entry) && !takes_hooks(&entry), "installed before the texts were");
         entry.extra.extend(capabilities(&entry.core_hash));
-        assert!(environment_seed(&entry) && takes_waiting_texts(&entry));
+        assert!(environment_seed(&entry) && takes_waiting_texts(&entry) && takes_hooks(&entry));
         entry.core_hash = "a".repeat(64);
-        assert!(!takes_waiting_texts(&entry), "an older host put another core in");
+        assert!(!takes_waiting_texts(&entry) && !takes_hooks(&entry), "an older host put another core in");
     }
 
     #[test]

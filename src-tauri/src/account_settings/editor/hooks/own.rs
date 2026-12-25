@@ -190,6 +190,18 @@ impl HookFiles {
         found
     }
 
+    /// The file with a hook of the account's own that runs, on this event and
+    /// matcher, one script of just this text.
+    pub(crate) fn same_script(&self, event: &str, matcher: &str, text: &str) -> Option<HookFile> {
+        let same = |file: HookFile, at: &Place, group: &Value, handler: &Value| {
+            let script = own_script(file, group, handler).ok().filter(|script| library_digests(&script.path).is_empty());
+            at.event == event
+                && group["matcher"].as_str().unwrap_or_default() == matcher
+                && script.is_some_and(|script| read_script(&script.path, text.len()).is_ok_and(|bytes| bytes == text.as_bytes()))
+        };
+        self.files.iter().find(|f| handlers(&f.events).any(|(at, group, handler)| same(f.file, &at, group, handler))).map(|f| f.file)
+    }
+
     /// The hook at `at` as the form would have it, with its matcher.
     pub(crate) fn script_at(&self, file: HookFile, at: &Place) -> Result<(String, OwnScript), String> {
         let events = &self.of(file).ok_or(text::MOVED)?.events;

@@ -449,7 +449,9 @@ pub fn dispatch_as(
             replaces: Option<Replaced>),
         "library_hook_approve" => call!(res args, lib::library_hook_approve, name: String, form: Form, digest: String,
             program: String, accounts: Vec<String>, replaces: Option<Replaced>, new: bool, covers: Vec<Covered>),
-        "library_hook_accounts" => call!(res args, lib::library_hook_accounts, name: String, tick: Vec<String>, untick: Vec<String>),
+        "library_hook_accounts" => {
+            call!(res args, lib::library_hook_accounts, name: String, tick: Vec<String>, untick: Vec<String>, environment: Option<String>)
+        }
         "library_hook_settle" => call!(res args, lib::library_hook_settle, name: String, account: String, choice: Choice),
         "library_hook_look" => call!(res args, lib::library_hook_look, name: String),
         "library_hook_put_back" => call!(res args, lib::library_hook_put_back, name: String),

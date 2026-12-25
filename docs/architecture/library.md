@@ -671,14 +671,16 @@ each command returns.
 A hook of the Library runs a command without asking, so nothing the Library's
 folder holds is laid out as skills are. What runs is a version that the person
 approved ([ADR-0049](../adr/0049-shared-hooks-run-only-what-the-person-approved.md)).
-On This PC alone: a core in an environment has no index, writes nothing and
-refuses the commands (`corecmd.rs` `shared_account_command`).
+A core in an environment refuses the commands (`corecmd.rs`
+`shared_account_command`) and gets its hooks from This PC
+([below](#hooks-in-environments)).
 
 | Where | What |
 | --- | --- |
 | `<library>/hooks/<name>/` | `hook.json` and the script, for reading and for a repository. Compared, never run |
 | `<data>/library-hooks/<digest>/` | an approved version: the script that runs, and a `hook.json` with Luna's flags |
-| `<data>/library-hooks/index.json` | per hook the approved digest, the interpreter's path, the ticks and the account's own hook it was shared from (`replaces`); per account what Luna wrote (`Laid`); per version when it was last in an account; the accounts folders that Luna wrote under |
+| `<data>/library-hooks/environments/<id>.json` | what that environment told last, and of which list |
+| `<data>/library-hooks/index.json` | per hook the approved digest, the interpreter's path, the ticks, those in environments by the environment's id, and the account's own hook it was shared from (`replaces`); per account what Luna wrote (`Laid`); per version when it was last in an account; the accounts folders that Luna wrote under |
 
 - **Locks:** an account's hold (`account_use::hold`), then
   `account_settings::editing`, then the Library's. The second alone guards the
@@ -734,6 +736,70 @@ refuses the commands (`corecmd.rs` `shared_account_command`).
 - **Sweep:** each pass takes out versions by the rule in the ADR
   (`store.rs` `sweep`). Once one's time is up, the hook files of all accounts
   are read for it (`start.rs` `digests_in`).
+
+### Hooks in environments
+
+An environment has versions, an index and entries of its own and settles them
+with the same code (`Desk::settle`). This PC only tells it which hooks are ticked
+there and sends the scripts.
+
+- **The messages** (`wire.rs`): `Offer::List` has at most 64 hooks, each with its
+  id (`Item::id`, the same under every name and version), name, digest and
+  accounts; `Offer::Script` has one version. The answer to
+  either is a `Report`: the accounts there, the digests still missing and a
+  `Code` for each hook, by its id, and account. They go as control v6's
+  `Action::Hooks`, at most 512 KiB each, and the list alone also in the start's
+  envelope, where it has a share of its own (`HOOKS_SHARE`) that the longest
+  list fits into. Both only to a core with the capability `library_hooks_core`
+  (`seed.rs` `takes_hooks`).
+- **Time**: This PC cuts the connection 12 s after a message (`HOOKS_ANSWER`).
+  All that the environment waits for in one message, taken together, ends after
+  6 s (`guest.rs` `WAITS`): another message, the lock on the accounts' settings,
+  each account's hold. At a start it ends 10 s after the envelope was read, and
+  the start's receipt is due after 16 s (`seed.rs`). What is left by then comes
+  with the next message.
+- **This PC** (`places.rs`): `HookLink` lives as long as a control connection.
+  Its `turn` runs in the observer's poll. It sends the list when it is another
+  or 20 s old, then the missing scripts for 5 s at most, the rest on the next
+  poll. A change of the index wakes the observers (`monitor.rs`
+  `hooks_changed`).
+- **What the page may say** (`places.rs` `Had::stands`): "Runs" takes a code from
+  the newest answer, of a connection that still stands, for the digest and tick
+  that stand now. All else is `Sending`, `Unsent` (the script did not get there)
+  or `Asleep` (not connected, or the newest message was not answered), each with
+  the last code and whether it was of this digest and tick (`Last`).
+  `shared/away.rs` says of it only what still holds: a code that takes a person
+  to settle is kept as it is, and no removal is promised for it.
+  `library://hooks` tells the window of a new answer.
+- **What may be there** (`Had::open`): the accounts of a list that is another than
+  the last answered, and of each script, are noted on disk before it is sent and
+  until an answer comes. With them, and with what the last list ticked but had not
+  written yet, a hook stays on the page and in a deletion's list. A deleted hook
+  whose name another has now is told of on that one's page.
+- **In the environment** (`guest.rs`): one value, `Guest`, takes every message and
+  the start's list, and the tests drive the same one. Its index has the hooks by
+  id. `followed` puts each entry under the hook whose version it is, else the
+  one it was written for, for all at once; what is of neither comes out.
+  `found_again` first notes each entry that is Luna's to the letter and has no
+  record, as after a rename without Luna. `listed`
+  makes the rest say what the list does. A version that is not there yet leaves
+  the one before to the accounts that had it. `Desk::down_to_one` takes out each
+  copy of an entry but one. A box that was just clicked is written at once, and
+  stays noted as clicked until its account was gone through; anything else
+  waits until no CLI is on the account, as on This PC. An account that a sync
+  must leave alone (`blocks_guest_account`, as `Desk::blocked`) is left alone
+  here too: what it is owed is told as `Code::Failed`, never as something that
+  is about to happen, and is done once the block has ended. A script is kept
+  only if the list waits for its digest and the bytes have it.
+- **The interpreter** is the first found there, and its path stays while it is
+  there.
+- **Not settled from the page**: `Code::Changed`, `Code::Twin` (the account's own
+  hook with the same script) and `Code::Moves` name the file they are about. An
+  entry removed by hand is written again while ticked.
+- **Renamed or deleted**: an account renamed inside takes its record along, has
+  no tick under the new name and so loses the entry; the tick for the old name
+  reads `Code::NoAccount`. Removing an environment drops its ticks and its answer
+  (`hooks_environment_gone`).
 
 What the two CLIs get:
 
@@ -998,8 +1064,11 @@ item. What it says and what it writes are worked out apart from what is drawn:
   accounts.
 - **Shared hooks** ([Hooks](#hooks)) are `SharedHooks`. The core marks its own
   entries in what `account_hooks` answers (`Hook.library`, `mark_entries`), and
-  the window leaves those out of the accounts' own list, for This PC's accounts
-  alone. Every command that changes a hook answers with the whole listing. A
+  the window leaves those out of the accounts' own list. An environment's mark
+  counts only where the hook's page has a line for that account
+  (`SharedHooks::told_of`): it can hide any number of the account's hooks behind
+  that line, but none of an account without one. What the page says of
+  environments is in `shared/away.rs`. Every command that changes a hook answers with the whole listing. A
   look asked before it is dropped when it comes later (`shown`), and all
   but what is typed goes with the core it came from (`connect`).
 - **A refusal** is kept with the place of the click (`At`) and drawn there: by

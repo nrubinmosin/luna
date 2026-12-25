@@ -333,8 +333,8 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- **Settings → Trusted folders → Run the hooks of these projects without
-  review** is on by default. When you start or resume a chat or helper, Luna approves new
+- **Settings → Trusted folders → Run shared hooks and the hooks of these
+  projects without review** is on by default. When you start or resume a chat or helper, Luna approves new
   and edited hooks in the project's `.codex/hooks.json` and
   `.codex/config.toml` for that run. This applies to project layers Codex
   loads. For account trust, Codex checks the folder, then its project

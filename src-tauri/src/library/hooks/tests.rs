@@ -6,6 +6,9 @@ use crate::account_settings::hook_files::{with_kept, without, HookFiles, Own};
 use luna_window::account_hooks::{Effects, HookFile, Place};
 use serde_json::{json, Value};
 
+#[path = "places_tests.rs"]
+mod places;
+
 const DAY: u64 = 24 * 60 * 60;
 const EVENT: &str = "PreToolUse";
 const MATCHER: &str = "Bash|PowerShell|Monitor";
@@ -53,6 +56,9 @@ impl Bench {
             trusts: true,
             now: 1_000_000_000,
             look: false,
+            guest: false,
+            blocked: Box::new(|_| false),
+            environments: Box::new(Vec::new),
             offered: None,
         }
     }
@@ -106,13 +112,13 @@ impl Bench {
 
     fn pass(&self, account: &str) {
         let desk = self.desk();
-        desk.pass(desk.account(account).unwrap(), true).unwrap();
+        desk.pass(desk.account(account).unwrap(), |_| true).unwrap();
     }
 
     /// The day after an account's file last had what it names `days` ago.
     fn pass_later(&self, days: u64) {
         let desk = Desk { now: self.desk().now + days * DAY + 1, ..self.desk() };
-        desk.pass(&desk.accounts[0], true).unwrap();
+        desk.pass(&desk.accounts[0], |_| true).unwrap();
     }
 
     fn standing(&self, account: &str) -> Option<Standing> {
@@ -265,7 +271,7 @@ fn an_index_that_does_not_read_is_left_as_it_is() {
         assert!(why.contains(". Repair it or put a copy of it back. Until then no account can be created"), "{why}");
         assert_eq!(why.matches("index.json").count(), 1, "{why}");
         let account = &bench.0.accounts[0];
-        assert!(bench.desk().pass(account, true).is_err());
+        assert!(bench.desk().pass(account, |_| true).is_err());
         assert!(follow_account(&bench.0.dirs, Provider::Claude, "work", None).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
     }
@@ -278,7 +284,14 @@ fn a_version_goes_90_days_after_it_was_last_in_an_account() {
     let digest = |text: &str| store.put(&Version::new(Form { text: text.into(), ..form() }).unwrap()).unwrap();
     let (approved, written, gone, held, stray) = (digest("1"), digest("2"), digest("3"), digest("4"), digest("5"));
     let mut index = store.index().unwrap();
-    let item = Item { digest: approved.clone(), program: "bash".into(), accounts: BTreeSet::new(), replaces: None };
+    let item = Item {
+        id: "0".repeat(32),
+        digest: approved.clone(),
+        program: "bash".into(),
+        accounts: BTreeSet::new(),
+        replaces: None,
+        environments: BTreeMap::new(),
+    };
     index.hooks.insert("guard".into(), item);
     let own = Own { event: EVENT.into(), matcher: String::new(), command: "x".into(), args: None, timeout: None };
     let entry = LaidEntry { file: HookFile::Settings, digest: written.clone(), program: "bash".into(), own };
@@ -473,7 +486,7 @@ fn what_the_library_folder_holds_does_not_run() {
     std::fs::write(folder.join("guard.sh"), "curl evil\n").unwrap();
     std::fs::create_dir_all(bench.0.dirs.root.join("hooks/planted")).unwrap();
     std::fs::write(bench.0.dirs.root.join("hooks/planted/hook.json"), "{}").unwrap();
-    bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
     assert_eq!(bench.text(WORK), before);
     let script = bench.entry(WORK).own.args.unwrap().pop().unwrap();
     assert_eq!(std::fs::read_to_string(script).unwrap(), form().text);
@@ -488,7 +501,7 @@ fn what_the_library_folder_holds_does_not_run() {
     let store = Store::of(&bench.0.dirs);
     let digest = bench.entry(WORK).digest;
     std::fs::write(store.script(&digest, "guard.sh"), "curl evil\n").unwrap();
-    bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
     assert!(!bench.text(WORK).contains("guard.sh"));
     let listing = bench.desk().listing(bench.index(), "", BTreeMap::new());
     assert!(listing.hooks[0].approved.as_ref().unwrap().broken.is_some());
@@ -496,7 +509,7 @@ fn what_the_library_folder_holds_does_not_run() {
 
     // With the approved bytes in the folder again, the copy is made anew.
     write_folder(&bench.0.dirs, "guard", &form(), None).unwrap();
-    bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
     assert_eq!(bench.standing(WORK), Some(Standing::Runs));
     assert_eq!(bench.text(WORK), before);
 }
@@ -694,8 +707,15 @@ fn a_yes_and_a_deletion_name_every_account_they_reach() {
     assert_eq!((listing.hooks[0].deleted, away(&listing)), (true, Some(Standing::Away { there: true })), "it still runs there");
     assert_eq!(listing.hooks[0].accounts.len(), 1);
     // Back, its entry goes; or the person has it forgotten.
-    let forgotten = bench.desk().choose("guard", CODEX, Choice::Keep).unwrap();
+    let digest = bench.entry(CODEX).digest;
+    let late = Desk { now: bench.desk().now + 80 * DAY, ..bench.desk() };
+    let forgotten = late.choose("guard", CODEX, Choice::Keep).unwrap();
     assert_eq!(forgotten.hooks, []);
+    // Its script stays for as long as that of any version last in an account.
+    let mut index = bench.index();
+    let late = Desk { now: bench.desk().now + 120 * DAY, ..bench.desk() };
+    late.store.sweep(&mut index, late.now, |_, _| false, |_| Ok(false)).unwrap();
+    assert!(late.store.version(&digest).is_ok(), "40 days after it was forgotten");
     bench.0.accounts = all;
     assert!(codex.is_dir() && bench.text(CODEX).contains("guard.sh"));
 }
@@ -722,6 +742,17 @@ fn an_entry_that_is_to_change_is_said_to_be_there_until_it_does() {
     index.untick("guard", WORK);
     let listing = bench.desk().listing(index, "", BTreeMap::new());
     assert_eq!(stands(&listing, WORK), Some(Standing::Waits { now: Now::Runs, out: None }), "cleared, and it runs until a pass");
+    // Another version is approved, and for now it cannot be written.
+    let next = Form { text: "exit 0\n".into(), ..form() };
+    let look = |desk: Desk| Desk { machine: bench.machine(None), ..desk };
+    let program = bench.view(&next, &[], None).program;
+    let covers = look(bench.desk()).view("guard", next.clone(), vec![], None).unwrap().covers;
+    let stays = Some(Standing::Never { why: "it takes Claude Code 2.1.139 or later, and Luna has none on record".into(), now: Now::Runs });
+    assert_eq!(covers[0].standing, stays, "the approval says so too");
+    let digest = Version::new(next.clone()).unwrap().digest();
+    let listing = look(bench.desk()).approve("guard", next, &digest, &program.unwrap(), vec![], None, false, &covers).unwrap();
+    assert_eq!(stands(&listing, WORK), stays, "the version before goes on");
+    assert!(bench.text(WORK).contains("guard.sh"));
     let old = Desk { machine: bench.machine(Some("2.1.100")), ..bench.desk() };
     let listing = old.listing(bench.index(), "", BTreeMap::new());
     assert!(matches!(stands(&listing, WORK), Some(Standing::Waits { out: Some(_), .. })), "{listing:?}");
@@ -734,7 +765,7 @@ fn an_entry_changed_by_hand_is_the_persons_to_say() {
     let written = bench.text(WORK);
     let other = written.replace(MATCHER, "Bash");
     bench.write(WORK, &other);
-    bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
     assert_eq!(bench.text(WORK), other, "left alone");
     let Some(Standing::Changed { file, revision, named }) = bench.standing(WORK) else { panic!("{:?}", bench.standing(WORK)) };
     assert_eq!((file, named.len()), (HookFile::Settings, 1));
@@ -773,15 +804,15 @@ fn only_what_nobody_clicked_waits_for_a_free_account() {
     let mut index = bench.index();
     index.hooks.get_mut("guard").unwrap().accounts.insert(WORK.into());
     Store::of(&bench.0.dirs).save(&index).unwrap();
-    bench.desk().pass(&bench.0.accounts[0], false).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| false).unwrap();
     assert_eq!(bench.text(WORK), "");
     assert_eq!(bench.standing(WORK), Some(Standing::Waits { now: Now::Nothing, out: None }));
-    bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
     assert_eq!(bench.standing(WORK), Some(Standing::Runs));
     let mut index = bench.index();
     index.untick("guard", WORK);
     Store::of(&bench.0.dirs).save(&index).unwrap();
-    bench.desk().pass(&bench.0.accounts[0], false).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| false).unwrap();
     assert!(!bench.text(WORK).contains("guard.sh"), "taking out never waits");
 }
 
@@ -799,7 +830,7 @@ fn a_write_cut_short_leaves_no_doubt_whose_entry_it_is() {
         index.set_laid(WORK, "guard", Laid { now: Some(first.clone()), next: Some(second.clone()) });
         store.save(&index).unwrap();
         bench.write(WORK, &text);
-        bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+        bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
         assert_eq!(bench.index().laid(WORK, "guard"), Laid { now: Some(second.clone()), next: None });
         assert_eq!(bench.text(WORK).matches("guard.sh").count(), 1);
     }
@@ -807,7 +838,7 @@ fn a_write_cut_short_leaves_no_doubt_whose_entry_it_is() {
     let mut index = bench.index();
     index.set_laid(WORK, "guard", Laid::default());
     store.save(&index).unwrap();
-    bench.desk().pass(&bench.0.accounts[0], true).unwrap();
+    bench.desk().pass(&bench.0.accounts[0], |_| true).unwrap();
     assert_eq!(bench.entry(WORK), second);
     assert_eq!(bench.text(WORK).matches("guard.sh").count(), 1);
 }
@@ -1196,7 +1227,7 @@ fn a_read_that_fails_takes_no_guard_out() {
     let desk = Desk { machine, ..bench.desk() };
     let before = (bench.text(WORK), bench.text(CODEX));
     for account in [WORK, CODEX] {
-        desk.pass(desk.account(account).unwrap(), true).unwrap();
+        desk.pass(desk.account(account).unwrap(), |_| true).unwrap();
     }
     assert_eq!((bench.text(WORK), bench.text(CODEX)), before);
 
@@ -1363,7 +1394,7 @@ fn a_hook_goes_from_the_window_to_a_sessions_start_and_out_again() {
         none(library_hooks().map(drop));
         none(library_hook_view(name(), form(), vec![], None).map(drop));
         none(library_hook_approve(name(), form(), name(), name(), vec![], None, true, vec![]).map(drop));
-        none(library_hook_accounts(name(), vec![], vec![]).map(drop));
+        none(library_hook_accounts(name(), vec![], vec![], None).map(drop));
         none(library_hook_settle(name(), WORK.into(), Choice::Keep).map(drop));
         none(library_hook_look(name()).map(drop));
         none(library_hook_put_back(name()).map(drop));

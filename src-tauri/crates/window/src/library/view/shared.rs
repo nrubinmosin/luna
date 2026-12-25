@@ -5,7 +5,8 @@
 use super::super::hooks::{Copy, brief, effect_lines, event_when};
 use super::super::shared::{
     Approval, At, Editing, Lines, Question, Settled, SharedHooks, Side, Way, changes, ends_text, events, folder_text, has_event,
-    not_just_runs, note_text, provider_of, same_command, script_lines, spelled, takes_out, takes_over, what_it_is, will_run,
+    not_just_runs, note_text, place_note, provider_of, row_key, runs_away, same_command, script_lines, spelled, takes_out, takes_over,
+    told_away, what_it_is, will_run,
 };
 use super::page::{line, set};
 use super::*;
@@ -13,7 +14,7 @@ use crate::kit::text::show;
 use crate::kit::{DropItem, Dropdown};
 use crate::panels::Provider;
 use crate::shared_hooks::{
-    Command, Covered, Folder, Form, Interpreter, MAX_SCRIPT, Note, On, Program, SharedHook, Standing, View as Offer,
+    Command, Contact, Covered, Environment, Folder, Form, Interpreter, MAX_SCRIPT, Note, On, Program, SharedHook, Standing, View as Offer,
 };
 use gpui::{canvas, px};
 use gpui_component::input::Editor;
@@ -47,8 +48,14 @@ fn command(p: &Palette, command: &Command) -> Div {
     div().flex().flex_col().min_w_0().gap(u(2.)).children(words).children(problem)
 }
 
-fn matcher(form: &Form) -> String {
-    if form.matcher.is_empty() { "Every one".into() } else { show(&form.matcher) }
+/// The matcher as it is written, or in Luna's own words, set apart from any
+/// that a matcher could have, that there is none.
+fn only_for(p: &Palette, form: &Form) -> Div {
+    let text = div().min_w_0().pt(u(2.));
+    match form.matcher.is_empty() {
+        true => text.text_color(p.text_dim).italic().child("Every one"),
+        false => text.child(incoming::wrap(&show(&form.matcher))),
+    }
 }
 
 /// Review's ground for what goes and what comes.
@@ -65,7 +72,7 @@ fn facts(p: &Palette, form: &Form, claude: &Command, codex: &Command) -> Div {
     let what = |text: String| div().min_w_0().pt(u(2.)).child(incoming::wrap(&text));
     ui::card(p)
         .child(set(p, "When", true, what(event_label(&form.event))))
-        .child(set(p, "Only for", false, what(matcher(form))))
+        .child(set(p, "Only for", false, only_for(p, form)))
         .child(set(p, "Timeout", false, what(seconds(form.timeout))))
         .child(set(p, "Claude Code", false, command(p, claude)).debug_selector(|| "lib-shared-claude".into()))
         .child(set(p, "Codex", false, command(p, codex)).debug_selector(|| "lib-shared-codex".into()))
@@ -92,6 +99,8 @@ fn facts_asked(p: &Palette, form: &Form, view: &Offer) -> Div {
     let what = |text: String| div().min_w_0().pt(u(2.)).child(incoming::wrap(&text));
     let row = |new: String, old: Option<String>| both(old.filter(|old| *old != new).map(what), what(new));
     let of = |text: fn(&Form) -> String| row(text(form), was.map(|(_, old)| text(old)));
+    let before = was.filter(|(_, old)| old.matcher != form.matcher).map(|(_, old)| only_for(p, old));
+    let matcher = both(before, only_for(p, form));
     let runs = |form: &Form, program: Option<&String>| match program {
         Some(program) => format!("{} · {}", form.interpreter.name(), show(program)),
         None => form.interpreter.name().into(),
@@ -105,7 +114,7 @@ fn facts_asked(p: &Palette, form: &Form, view: &Offer) -> Div {
     ui::card(p)
         .debug_selector(|| "lib-shared-facts".into())
         .child(set(p, "When", true, of(|f| event_label(&f.event))))
-        .child(set(p, "Only for", false, of(matcher)))
+        .child(set(p, "Only for", false, matcher))
         .child(set(p, "Timeout", false, of(|f| seconds(f.timeout))))
         .child(set(p, "Runs with", false, runs))
         .child(set(p, "Claude Code", false, command(&view.claude, claude)))
@@ -251,7 +260,8 @@ impl LibraryPanel {
         let more = div().flex().flex_none().gap(u(6.)).child(reload).child(more);
         let form = hook.approved.as_ref().and_then(|a| a.form.as_ref());
         let body = hook.approved.as_ref().zip(form).map(|(a, form)| facts(p, form, &a.claude, &a.codex).into_any_element());
-        let accounts = (hook.approved.is_some() || !hook.accounts.is_empty()).then(|| self.shared_accounts(hook, ready, p, cx));
+        let accounts = (hook.approved.is_some() || !hook.accounts.is_empty() || !hook.away.is_empty())
+            .then(|| self.shared_accounts(hook, ready, p, cx));
         let text = form.map(|form| {
             let edit = hook.name.clone();
             let edit = self.shared(cx, move |s, window, cx| s.edit(&edit, window, cx));
@@ -272,7 +282,7 @@ impl LibraryPanel {
                 .into_any_element()
         });
         std::iter::once(self.head(&hook.name, "Shared hook", Some(more.into_any_element()), narrow, p, cx))
-            .chain([self.said("lib-sentence", &hook.sentence(), narrow, p).into_any_element()])
+            .chain([self.said("lib-sentence", &shared.sentence(hook), narrow, p).into_any_element()])
             .chain(self.shared_said(Some(hook), p, cx))
             .chain(self.shared_alerts(hook, ready, p, cx))
             .chain(body)
@@ -355,7 +365,8 @@ impl LibraryPanel {
         out
     }
 
-    /// The accounts of This PC, each ticked or cleared by a click of its own.
+    /// The accounts of This PC and then of each environment, each ticked or
+    /// cleared by a click of its own.
     fn shared_accounts(&self, hook: &SharedHook, ready: bool, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let form = hook.approved.as_ref().and_then(|a| a.form.as_ref());
         // Nothing is laid out from an approved copy that was changed.
@@ -386,7 +397,69 @@ impl LibraryPanel {
                     ),
             );
         }
+        for environment in self.shared.read(cx).environments() {
+            card = card.child(ui::fade(p)).child(self.shared_place(hook, environment, ready, p, cx));
+        }
         card.into_any_element()
+    }
+
+    /// One environment's accounts. What is not known to be there is unticked.
+    fn shared_place(&self, hook: &SharedHook, environment: &Environment, ready: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        let form = hook.approved.as_ref().and_then(|a| a.form.as_ref());
+        let takes = environment.contact != Contact::Old;
+        let slug = |account: &str| format!("{}-{}", visible(&environment.name), account.replace('/', "-"));
+        let tick = |account: &str, on: bool| {
+            let (name, id, account) = (hook.name.clone(), environment.id.clone(), account.to_owned());
+            self.shared(cx, move |s, _, cx| s.tick_away(&name, &id, &account, on, cx))
+        };
+        let check = |account: &str, on: bool, enabled: bool| {
+            ui::check(&format!("lib-shared-env-{}", slug(account)), p, visible(account), on, enabled, tick(account, !on))
+                .flex_shrink(1.)
+                .min_w_0()
+                .when(enabled, |d| d.focusable().tab_stop(true))
+        };
+        let here: Vec<_> = hook.away.iter().filter(|on| on.environment == environment.id).collect();
+        let rows = here.iter().map(|on| {
+            let told = told_away(on, environment, form.map(|form| form.interpreter));
+            let word = match told.tone {
+                Some(tone) => ui::marked(p, tone, told.word.clone()),
+                None if told.runs => div().text_color(p.good()).child(told.word.clone()),
+                None => div().text_color(p.text_dim).child(told.word.clone()),
+            };
+            // A tick can be cleared whatever the environment is; only one that
+            // takes hooks gets a new one.
+            let able = ready && (on.ticked || takes && form.is_some());
+            let id = slug(&on.account);
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(u(1.))
+                .debug_selector(move || format!("lib-shared-in-{id}"))
+                .children(self.row_said(&row_key(Some(&environment.id), &on.account), p, cx))
+                .child(line().gap_x(u(8.)).child(check(&on.account, on.ticked, able)).child(word.font_weight(FontWeight::BOLD)))
+                .children(told.notes.into_iter().map(|n| ui::note(p, incoming::wrap(&n)).pl(u(20.))))
+        });
+        let rest: Vec<_> = environment.accounts.iter().filter(|key| !here.iter().any(|on| on.account == **key)).collect();
+        let boxes = rest.iter().map(|key| {
+            let has = form.is_some_and(|f| has_event(provider_of(key), &f.event));
+            check(key, false, ready && has && takes)
+        });
+        let boxes = (!rest.is_empty()).then(|| line().children(boxes));
+        let said = rest.iter().filter_map(|key| self.row_said(&row_key(Some(&environment.id), key), p, cx));
+        let note = ui::note(p, incoming::wrap(&place_note(environment, form)));
+        div()
+            .flex()
+            .flex_none()
+            .gap(u(8.))
+            .px(u(4.))
+            .child(div().flex_none().w(u(80.)).pt(u(2.)).font_weight(FontWeight::BOLD).child(self.short_text(
+                format!("lib-shared-place-{}", environment.id),
+                visible(&environment.name),
+                None,
+                p,
+            )))
+            .child(div().flex().flex_col().flex_1().min_w_0().gap(u(4.)).child(note).children(rows).children(said).children(boxes))
     }
 
     /// Every account of a CLI on This PC, and those the hook knows besides.
@@ -562,10 +635,18 @@ impl LibraryPanel {
                 };
                 (title, std::iter::once(PLACES.to_owned()).chain(effect_lines(effects)).collect(), yes)
             }
+            Question::Forget { name, account } => {
+                let lines = vec![
+                    "Luna no longer writes or takes out the hook there.".to_owned(),
+                    "What the account has stays in it. Once it is back the hook runs there as its own, and you take it out on the account's Hooks page.".into(),
+                    "Luna keeps the script for 90 days. After that the hook may find none and fail.".into(),
+                ];
+                (format!("Forget {} on {}?", visible(name), visible(account)), lines, "Forget it")
+            }
         };
         let no = self.back_click(cx);
         let agree = self.shared(cx, |s, _, cx| s.yes(cx));
-        let danger = matches!(asked, Question::Delete(..) | Question::Moves { update: false, .. });
+        let danger = matches!(asked, Question::Delete(..) | Question::Forget { .. } | Question::Moves { update: false, .. });
         let answer = match danger {
             true => ui::Button::new("lib-shared-yes", yes).danger().on_click_rc(agree).render(p).focusable().tab_stop(true),
             false => self.primary("lib-shared-yes", p, yes, true, agree),
@@ -759,6 +840,7 @@ impl LibraryPanel {
         let covers = &a.view.covers;
         let of = |provider| covers.iter().filter(move |c| provider_of(&c.account) == provider);
         let codex = of(Provider::Codex).next().is_some();
+        let codex_here = of(Provider::Codex).any(|c| c.environment.is_none());
         let plain = |text: String| div().flex_none().child(incoming::wrap(&text));
         let warn = |text: String| ui::marked(p, Tone::Attention, div().flex_1().min_w_0().child(incoming::wrap(&text))).flex_none();
         let replaced: Vec<_> = covers.iter().filter(|c| c.replaces).map(|c| c.account.clone()).collect();
@@ -804,7 +886,7 @@ impl LibraryPanel {
             Note::GitShell | Note::CodexShell | Note::CodexEdits => ui::note(p, note_text(*note, &a.form)).flex_none(),
             _ => warn(note_text(*note, &a.form)),
         });
-        let asks = (codex && a.view.codex_asks).then(|| {
+        let asks = (codex_here && a.view.codex_asks).then(|| {
             warn(
                 "Codex asks about it first: Settings → Trusted folders has running hooks without review off. Type /hooks in a session to approve it there."
                     .into(),
@@ -833,6 +915,7 @@ impl LibraryPanel {
             .child(ui::note(p, what_it_is(&a.form.event, &a.form.matcher)).flex_none())
             .child(self.said("lib-shared-will", &will_run(&a.form, &a.view), true, p))
             .children(not_just_runs(covers).into_iter().map(warn))
+            .children(runs_away(covers, &a.form).into_iter().map(plain))
             .children(taken)
             .children(moved)
             .children(before)
@@ -888,6 +971,7 @@ impl LibraryPanel {
     /// in the form), `pick <path>`, `look`, `again`, `folder`, `put-folder`,
     /// `end` (the approval's end), `allow`, `let` (the same with no wait for
     /// the dialog to be up a moment, for a picture), `tick|untick|row|keep <account>`,
+    /// `tick-in|untick-in <environment's id> <account>`,
     /// `remove <n>`, `rename <name>` (typed; `yes` commits), `delete`, `yes`,
     /// `back`, `reload`. True when it was one of these.
     pub(crate) fn drive_shared(&mut self, action: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -952,6 +1036,11 @@ impl LibraryPanel {
                 s.approval.iter_mut().for_each(Approval::arm);
                 s.approve(cx);
             }),
+            // `<environment's id> <account>`.
+            "tick-in" | "untick-in" => {
+                let Some((id, account)) = text.split_once(' ') else { return false };
+                shared.update(cx, |s, cx| s.tick_away(&name, id, account, action == "tick-in", cx));
+            }
             "tick" | "untick" => shared.update(cx, |s, cx| s.tick(&name, text, action == "tick", cx)),
             "row" => shared.update(cx, |s, cx| s.ask_row(&name, text, cx)),
             "keep" => shared.update(cx, |s, cx| s.keep(&name, text, cx)),
@@ -971,6 +1060,13 @@ impl LibraryPanel {
                 self.shared_back(window, cx);
             }
             "reload" => shared.update(cx, |s, cx| s.load(cx)),
+            // What the page says of each account in environments, for a script.
+            "say" => {
+                let shared = shared.read(cx);
+                for (hook, (on, environment, told)) in shared.hooks().iter().flat_map(|h| shared.away(h).map(move |row| (h, row))) {
+                    log::warn!("drive: shared-hook {} {} {}: {} {:?}", hook.name, environment.name, on.account, told.word, told.notes);
+                }
+            }
             _ => return false,
         }
         true

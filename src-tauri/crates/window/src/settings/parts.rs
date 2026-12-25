@@ -120,15 +120,12 @@ fn agent_settings_say(on: bool) -> String {
     with_switch(text, on, starts::AGENT_SETTINGS)
 }
 
-/// `here`: This PC, where the switch is for the Library's hooks too.
-fn hooks_say(on: bool, here: bool) -> String {
-    let text = match (on, here) {
-        (true, true) => {
+fn hooks_say(on: bool) -> String {
+    let text = match on {
+        true => {
             "On: new and changed hooks of projects run outside the sandbox before you see them. Shared ones run as you let them in Library."
         }
-        (true, false) => "On: new and changed hooks run outside the sandbox before you see them.",
-        (false, true) => "Off: you review a new or changed hook in Codex first, a shared one too, at the next start or resume.",
-        (false, false) => "Off: you review a new or changed hook in Codex first, at the next start or resume.",
+        false => "Off: you review a new or changed hook in Codex first, a shared one too, at the next start or resume.",
     };
     with_switch(text, on, starts::TRUST_CODEX_HOOKS)
 }
@@ -540,11 +537,10 @@ impl SettingsPanel {
         d: &Draw<'_>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let here = target == Target::ThisPc;
         let about = match hooks {
             None => div().child("Whether you review a new or changed hook in Codex first."),
-            Some(true) => ui::marked(d.p, Tone::Attention, div().min_w_0().child(hooks_say(true, here))),
-            Some(false) => div().child(hooks_say(false, here)),
+            Some(true) => ui::marked(d.p, Tone::Attention, div().min_w_0().child(hooks_say(true))),
+            Some(false) => div().child(hooks_say(false)),
         };
         let ready = hooks.is_some() && scope.is_some();
         let flip = self.act(cx, move |v, _, cx| {
@@ -557,10 +553,7 @@ impl SettingsPanel {
         });
         let id = format!("settings-trust-codex-hooks{key}");
         let control = self.stop(ui::switch(&id, d.p, hooks.unwrap_or_default(), ready, flip), ready);
-        let label = match here {
-            true => "Run shared hooks and the hooks of these projects without review",
-            false => "Run the hooks of these projects without review",
-        };
+        let label = "Run shared hooks and the hooks of these projects without review";
         ui::next_setting_row(&format!("settings-trust-codex-hooks-row{key}"), d.p, d.tips, label, about, control)
     }
 
@@ -735,8 +728,7 @@ mod tests {
             ),
             ("helpers", [most_says(32), most_says(12)], "Luna starts with 32."),
             ("long conversations", [compact_says(0), compact_says(400_000)], "Luna starts with the CLI deciding when."),
-            ("hooks", on_off(|on| hooks_say(on, false)), "Luna starts with it on."),
-            ("hooks, shared ones too", on_off(|on| hooks_say(on, true)), "Luna starts with it on."),
+            ("hooks", on_off(hooks_say), "Luna starts with it on."),
             ("awake", on_off(awake_says), "Luna starts with it on."),
         ];
         for (what, [as_it_starts, changed], start) in cases {

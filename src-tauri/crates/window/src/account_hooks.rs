@@ -142,7 +142,7 @@ pub struct Hook {
     /// The script the command names, where that is known not to exist.
     pub missing: Option<String>,
     pub review: Option<Review>,
-    /// The Library's hook whose entry this is. An environment has none.
+    /// The Library's hook whose entry this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
 }

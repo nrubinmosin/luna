@@ -36,11 +36,19 @@ pub(super) struct Index {
     /// longer name still has its accounts, and what they run is not swept.
     #[serde(default)]
     pub roots: BTreeSet<PathBuf>,
+    /// In an environment the hooks go by their ids here, and this is what This
+    /// PC calls each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Item {
+    /// The hook, whatever it is called and in whichever version: what an
+    /// environment knows it by when both have changed.
+    #[serde(default)]
+    pub id: String,
     /// The yes: this version, by this interpreter.
     pub digest: String,
     pub program: String,
@@ -50,6 +58,10 @@ pub(super) struct Item {
     /// The account's own hook that it was shared from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<Replaced>,
+    /// The accounts ticked in each environment, by its id. Only This PC's index
+    /// has any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environments: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// An entry as last written into an account's file and, while a write is under
@@ -79,6 +91,10 @@ struct Used {
     accounts: BTreeSet<String>,
 }
 
+/// In an environment, after the id of a hook that has another entry too: one
+/// written for a hook whose place it took.
+pub(super) const LEFT: char = '/';
+
 impl Index {
     pub fn laid(&self, account: &str, hook: &str) -> Laid {
         self.laid.get(account).and_then(|hooks| hooks.get(hook)).cloned().unwrap_or_default()
@@ -92,6 +108,11 @@ impl Index {
             hooks.insert(hook.into(), laid);
         }
         self.laid.retain(|_, hooks| !hooks.is_empty());
+    }
+
+    /// The hook's name, for a person to read.
+    pub fn called<'a>(&'a self, hook: &'a str) -> &'a str {
+        self.names.get(hook.trim_end_matches(LEFT)).map_or(hook, String::as_str)
     }
 
     /// What Luna wrote on the account for other hooks than this one.
@@ -260,7 +281,13 @@ impl Store {
         if format != FORMAT {
             return Err(failed("a newer Luna wrote it".into()));
         }
-        serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string()))
+        let mut index: Index = serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string()))?;
+        // One from before hooks had an id: the same at each reading, until it
+        // is saved.
+        for (name, item) in index.hooks.iter_mut().filter(|(_, item)| item.id.is_empty()) {
+            item.id = sha256_hex(name.as_bytes())[..32].into();
+        }
+        Ok(index)
     }
 
     pub fn save(&self, index: &Index) -> Result<(), String> {
@@ -416,7 +443,7 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
 }
 
-fn is_digest(name: &str) -> bool {
+pub(super) fn is_digest(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 

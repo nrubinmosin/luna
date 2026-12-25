@@ -10,13 +10,16 @@
 //!   for the person to say.
 //! - `start`: what a session's start does, Codex's trust for it included.
 //! - `commands`: the window's.
+//! - `places`: the environments a hook is ticked for, on This PC.
+//! - `guest`: the same hooks inside an environment.
+//! - `wire`: what the two say to each other.
 //!
 //! What stands in an account's files is changed under the lock on the accounts'
 //! settings, taken before the Library's own (`lock`), as a rename of an account
 //! takes them.
 //!
-//! On This PC alone: an environment has no index, gets no hook and refuses the
-//! commands.
+//! An environment has an index and versions of its own, made to say what This PC
+//! sends it, and refuses the commands: nothing is approved or ticked there.
 
 use super::*;
 use crate::account_settings::hook_files::HookFiles;
@@ -25,6 +28,9 @@ use luna_window::shared_hooks::*;
 
 mod commands;
 mod folder;
+#[cfg(any(test, target_os = "linux"))]
+mod guest;
+mod places;
 mod programs;
 mod settle;
 mod start;
@@ -32,15 +38,21 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod version;
+mod wire;
 
 pub(crate) use commands::*;
 use folder::*;
+#[cfg(target_os = "linux")]
+pub(crate) use guest::{hooks_respond, hooks_seeded};
+pub(crate) use places::*;
 use programs::*;
 use settle::*;
 pub(crate) use start::*;
 pub(crate) use store::HOOKS_DIR;
 use store::*;
 use version::*;
+use wire::*;
+pub(crate) use wire::{HookList, HOOKS_ANSWER, HOOKS_SHARE, HOOKS_WIRE};
 
 /// An account as the index has it.
 fn account_key(provider: Provider, name: &str) -> String {
@@ -91,9 +103,6 @@ fn entries_left(store: &Store) -> bool {
 /// window shows each on its hook's page, and only what is left as the
 /// account's own. Without a word from the index none is marked.
 pub(crate) fn mark_entries(provider: Provider, name: &str, files: &mut [FileHooks]) {
-    if crate::core_volume::root().is_some() {
-        return;
-    }
     if let Ok(root) = crate::accounts::accounts_root() {
         mark(&Store::of(&Dirs::current()), &root, provider, name, files);
     }
@@ -109,7 +118,7 @@ fn mark(store: &Store, root: &Path, provider: Provider, name: &str, files: &mut 
             let stands = read.find(&entry.own);
             let [(file, at)] = stands.as_slice() else { continue };
             let listed = files.iter_mut().filter(|f| f.file == *file).flat_map(|f| &mut f.hooks);
-            listed.filter(|h| h.at == *at).for_each(|h| h.library = Some(hook.clone()));
+            listed.filter(|h| h.at == *at).for_each(|h| h.library = Some(index.called(hook).to_owned()));
         }
     }
 }

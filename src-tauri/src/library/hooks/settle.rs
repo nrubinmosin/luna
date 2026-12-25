@@ -21,6 +21,13 @@ pub(super) struct Desk {
     pub now: u64,
     /// Nothing is written: only where each hook stands.
     pub look: bool,
+    /// In an environment, where nobody can be asked about an account's own hook
+    /// with the same script.
+    pub guest: bool,
+    /// Whether an account, by its folder, must be left alone for now.
+    pub blocked: Box<dyn Fn(&str) -> bool>,
+    /// The environments, for This PC's page.
+    pub environments: Box<dyn Fn() -> Vec<Environment>>,
     /// A version that is no approved one yet, under its digest, for a look at
     /// what a yes to it would do.
     pub offered: Option<(String, Version)>,
@@ -104,6 +111,14 @@ impl Desk {
             trusts: settings.trust_codex_hooks,
             now: now(),
             look,
+            guest: crate::core_volume::root().is_some(),
+            // As for a sync and the editor: a helper that may not have ended
+            // may still be at the account's files.
+            #[cfg(target_os = "linux")]
+            blocked: Box::new(|path| crate::core_volume::root().is_some() && crate::background::blocks_guest_account(path)),
+            #[cfg(not(target_os = "linux"))]
+            blocked: Box::new(|_| false),
+            environments: Box::new(crate::environments::monitor::hook_environments),
             offered: None,
         })
     }
@@ -194,7 +209,10 @@ impl Desk {
             return done(Some(Standing::Failed { why }));
         }
         // After a crash between a write and its note, whichever is there.
-        let there = |entry: &LaidEntry| files.find(&entry.own).len() == 1;
+        let there = |entry: &LaidEntry| match files.find(&entry.own).len() {
+            0 => false,
+            copies => copies == 1 || self.guest,
+        };
         let now = match laid.next {
             Some(next) if there(&next) => Some(next),
             Some(_) if laid.now.is_none() => None,
@@ -203,20 +221,23 @@ impl Desk {
         let Some(entry) = now else {
             return match (wish, item) {
                 (Wish::Entry(wanted), Some(item)) => self.add(index, &on, &files, wanted, &item, how),
-                (Wish::Never(why), _) => done(Some(Standing::Never { why })),
+                (Wish::Never(why), _) => done(Some(Standing::Never { why, now: Now::Nothing })),
                 _ => {
                     index.set_laid(&on.key, name, Laid::default());
                     done(None)
                 }
             };
         };
+        if let Some(settled) = self.down_to_one(index, &on, &files, &entry, how)? {
+            return Ok(settled);
+        }
         if let Wish::Entry(wanted) = &wish {
             if wanted.own == entry.own {
                 let stands = files.find(&entry.own);
                 let [(file, at)] = stands.as_slice() else { return self.changed(index, &on, &files, Some(entry), wish, how) };
                 // Claude Code runs what is there, whatever Luna has on record.
                 let standing = match self.machine.missing(on.provider).filter(|_| on.provider == Provider::Codex) {
-                    Some(why) => Standing::Never { why },
+                    Some(why) => Standing::Never { why, now: Now::Nothing },
                     None => self.standing(&files, *file, &entry.own, at),
                 };
                 // Wherever in the account's files the person moved it.
@@ -231,7 +252,7 @@ impl Desk {
         match wish {
             Wish::Entry(wanted) => {
                 if let Some(why) = self.hindered(on.provider, &wanted.program) {
-                    return done(Some(Standing::Never { why }));
+                    return done(Some(Standing::Never { why, now }));
                 }
                 let steps = [Step::Set(at.clone(), wanted.own.clone())];
                 if self.look || !how.adds {
@@ -272,9 +293,41 @@ impl Desk {
                 match self.write(index, &on, &files, (file, &steps), (Some(entry), None), how.told, why)? {
                     Wrote::Again => Ok(None),
                     Wrote::Moves(effects) => done(Some(Standing::Moves { effects, update: false, now })),
-                    Wrote::Done => done(never.map(|why| Standing::Never { why })),
+                    Wrote::Done => done(never.map(|why| Standing::Never { why, now: Now::Nothing })),
                 }
             }
+        }
+    }
+
+    /// In an environment nobody can be asked which copy of an entry is the one
+    /// too many, and a CLI runs each: all but the first go, whatever left them.
+    /// None: there is no more than one.
+    fn down_to_one(
+        &self,
+        index: &mut Index,
+        on: &Spot<'_>,
+        files: &HookFiles,
+        entry: &LaidEntry,
+        how: &How<'_>,
+    ) -> Result<Option<Option<Option<Standing>>>, String> {
+        let copies = files.find(&entry.own);
+        let [(first, at), rest @ ..] = copies.as_slice() else { return Ok(None) };
+        let Some((file, _)) = rest.last().filter(|_| self.guest) else { return Ok(None) };
+        let mut places: Vec<_> = rest.iter().filter(|(f, _)| f == file).map(|(_, at)| at.clone()).collect();
+        places.sort_by_key(|at| std::cmp::Reverse((at.group, at.handler)));
+        let steps: Vec<_> = places.into_iter().map(Step::Take).collect();
+        let now = self.now_there(files, *first, entry, at);
+        let moves = |effects| Ok(Some(Some(Some(Standing::Moves { effects, update: false, now }))));
+        if self.look {
+            return match files.effects(*file, &steps)? {
+                effects if effects == Effects::default() => Ok(Some(Some(Some(Standing::Waits { now, out: None })))),
+                effects => moves(effects),
+            };
+        }
+        let kept = || Some(LaidEntry { file: *first, ..entry.clone() });
+        match self.write(index, on, files, (*file, &steps), (kept(), kept()), how.told, "it was there more than once")? {
+            Wrote::Done | Wrote::Again => Ok(Some(None)),
+            Wrote::Moves(effects) => moves(effects),
         }
     }
 
@@ -290,17 +343,21 @@ impl Desk {
         let done = |standing| Ok(Some(Some(standing)));
         let own_hook = |why: String| done(Standing::Own { why });
         let stands = files.find(&wanted.own);
-        let once = matches!(stands.as_slice(), [_]);
+        // In an environment any number is: `down_to_one` sees to the rest.
+        let ours = matches!(stands.as_slice(), [_]) || self.guest && !stands.is_empty();
         // Kept as the account's own once, left by an index that is lost, or put
         // there by hand: beside it, Luna's would run a script twice.
         let strays = self.strays(index, on, files, None, Some(&wanted));
-        if strays.iter().any(|(file, named, _)| !once || !stands.iter().any(|(f, at)| f == file && *at == named.at)) {
+        if strays.iter().any(|(file, named, _)| !ours || !stands.iter().any(|(f, at)| f == file && *at == named.at)) {
             return self.changed(index, on, files, None, Wish::Entry(wanted), how);
         }
         // Luna's to the letter, and no note of it.
-        if let [(file, _)] = stands.as_slice() {
+        if let Some((file, _)) = stands.first().filter(|_| ours) {
             index.set_laid(&on.key, on.name, Laid { now: Some(wanted.into_entry(*file)), next: None });
             return Ok(None);
+        }
+        if let Some(file) = self.guest.then(|| self.twin(files, &wanted.digest)).flatten() {
+            return own_hook(format!("{} runs the same script already", file.name()));
         }
         let (file, steps, swaps) = match self.gives_way(files, item.replaces.as_ref(), &wanted.own)? {
             GivesWay::Nothing => (files.for_new(), vec![Step::Add(wanted.own.clone())], false),
@@ -308,7 +365,7 @@ impl Desk {
             GivesWay::Stays(why) => return own_hook(why),
         };
         if let Some(why) = self.hindered(on.provider, &item.program) {
-            return done(Standing::Never { why });
+            return done(Standing::Never { why, now: Now::Nothing });
         }
         if self.look || !how.adds {
             return done(Standing::Waits { now: Now::Nothing, out: None });
@@ -319,6 +376,14 @@ impl Desk {
             Wrote::Moves(_) if swaps => own_hook(MOVED_OTHERS.into()),
             Wrote::Moves(effects) => done(Standing::Moves { effects, update: true, now: Now::Nothing }),
         }
+    }
+
+    /// The file with a hook of the account's own that runs a script of the same
+    /// text on the same event: beside Luna's it would run twice. This PC knows
+    /// such a one by the script's path, which means nothing here.
+    pub(super) fn twin(&self, files: &HookFiles, digest: &str) -> Option<HookFile> {
+        let form = self.store.read(digest, false).ok()?.form;
+        files.same_script(&form.event, &form.matcher, &form.text)
     }
 
     /// What becomes of the account's own hook that the shared one was made
@@ -364,7 +429,15 @@ impl Desk {
     fn cover(&self, index: &mut Index, name: &str, key: String) -> Covered {
         let away = Standing::Away { there: index.laid(&key, name) != Laid::default() };
         let Ok(account) = self.account(&key) else {
-            return Covered { account: key, running: false, standing: Some(away), replaces: false, beside: Vec::new() };
+            return Covered {
+                account: key,
+                running: false,
+                standing: Some(away),
+                replaces: false,
+                beside: Vec::new(),
+                environment: None,
+                stays: None,
+            };
         };
         let had = index.laid(&key, name) != Laid::default();
         let settled = self.settle(index, account, name, How::default());
@@ -385,7 +458,8 @@ impl Desk {
         if to_write && files.is_some_and(|files| files.off()) {
             standing = Some(Standing::AllOff);
         }
-        Covered { account: key, running: crate::account_use::running(&account.path), standing, replaces, beside }
+        let running = crate::account_use::running(&account.path);
+        Covered { account: key, running, standing, replaces, beside, environment: None, stays: None }
     }
 
     /// Whether an entry of Luna's that is to go or to change is one that runs.
@@ -426,7 +500,7 @@ impl Desk {
     ) -> Result<Option<Option<Standing>>, String> {
         let (wanted, never) = match wish {
             Wish::Entry(wanted) => (Some(wanted), None),
-            Wish::Never(why) => (None, Some(Standing::Never { why })),
+            Wish::Never(why) => (None, Some(Standing::Never { why, now: Now::Nothing })),
             _ => (None, None),
         };
         let mut strays = self.strays(index, on, files, entry.as_ref(), wanted.as_ref());
@@ -439,6 +513,13 @@ impl Desk {
                 index.set_laid(&on.key, on.name, Laid::default());
             }
             return Ok(Some(never));
+        }
+        // Taken out by hand in an environment, where nobody can be asked: the
+        // tick stands on This PC, so it is written again.
+        if self.guest && strays.is_empty() {
+            entry.iter().for_each(|entry| index.used(&entry.digest, &on.key, self.now));
+            index.set_laid(&on.key, on.name, Laid::default());
+            return Ok(None);
         }
         // One file at a time: that of the first, and of the entry with none.
         let file = strays.first().map(|(file, ..)| *file).or(entry.as_ref().map(|e| e.file)).unwrap_or_else(|| files.for_new());
