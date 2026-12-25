@@ -160,6 +160,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("codex_models", Lane::Call),
     ("chat_folder_check", Lane::Call),
     ("claude_folder_trusted", Lane::Call),
+    ("claude_trusted_folders", Lane::Call),
     ("list_accounts", Lane::Call),
     ("folder_children", Lane::Call),
     ("project_folder_create", Lane::Call),
@@ -170,6 +171,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("save_account_config", Lane::Call),
     ("codex_folder_trusted", Lane::Call),
     ("claude_trust_folder", Lane::Call),
+    ("claude_untrust_folder", Lane::Call),
 ];
 
 /// The lane `cmd` comes on, or None for a command the window may not pass on.
@@ -651,6 +653,10 @@ pub fn dispatch_as(
         ),
         "codex_folder_trusted" => call!(res args, crate::codex::trust::codex_folder_trusted, account_path: AccountPath, folder: AbsPath),
         "claude_trust_folder" => call!(res args, crate::claude::trust::claude_trust_folder, account_path: AccountPath, folder: AbsPath),
+        "claude_trusted_folders" => call!(res args, crate::claude::trust::claude_trusted_folders, account_path: AccountPath),
+        "claude_untrust_folder" => {
+            call!(res args, crate::claude::trust::claude_untrust_folder, account_path: AccountPath, folder: String)
+        }
         other => Err(format!("the core has no command {other}")),
     }
 }
@@ -858,6 +864,7 @@ mod tests {
                 ("claude_defaults", json!({ "accountPath": account, "folder": "" })),
                 ("claude_default_model", json!({ "accountPath": account, "folder": "" })),
                 ("claude_folder_trusted", json!({ "accountPath": account, "folder": elsewhere })),
+                ("claude_trusted_folders", json!({ "accountPath": account })),
                 ("account_limits", json!({ "accountPath": account, "force": true })),
                 ("codex_limits", json!({ "accountPath": account, "force": true })),
                 ("saved_title", json!({ "provider": "claude", "accountPath": account, "sessionId": "x" })),
@@ -867,7 +874,7 @@ mod tests {
             }
             // The core's, which the window passes on as they are: their
             // arguments are read where they land (corecmd.rs).
-            for cmd in ["codex_folder_trusted", "claude_trust_folder"] {
+            for cmd in ["codex_folder_trusted", "claude_trust_folder", "claude_untrust_folder"] {
                 assert_eq!(lane(cmd), Some(Lane::Call));
                 let r = dispatch(cmd, json!({ "accountPath": account, "folder": elsewhere }));
                 assert!(r.as_ref().is_err_and(|e| e.starts_with("bad arguments")), "{cmd} {account}: {r:?}");
@@ -954,9 +961,10 @@ mod tests {
     /// of its own: neither the window nor the core's connection waits on them.
     #[test]
     fn writes_that_may_wait_on_a_model_ask_run_off_every_shared_thread() {
-        let cmd = "claude_trust_folder";
-        assert!(COMMANDS.iter().any(|(c, lane)| *c == cmd && matches!(lane, Lane::Call)), "{cmd} is a core call");
-        assert!(!in_order(cmd), "{cmd} is not answered on the connection's thread");
+        for cmd in ["claude_trust_folder", "claude_untrust_folder"] {
+            assert!(COMMANDS.iter().any(|(c, lane)| *c == cmd && matches!(lane, Lane::Call)), "{cmd} is a core call");
+            assert!(!in_order(cmd), "{cmd} is not answered on the connection's thread");
+        }
     }
 
     #[test]
@@ -1027,6 +1035,8 @@ mod tests {
             ("codex_folder_trusted", json!({ "accountPath": elsewhere, "folder": elsewhere })),
             ("codex_folder_trusted", json!({ "accountPath": up, "folder": elsewhere })),
             ("claude_trust_folder", json!({ "accountPath": elsewhere, "folder": elsewhere })),
+            ("claude_untrust_folder", json!({ "accountPath": elsewhere, "folder": elsewhere })),
+            ("claude_trusted_folders", json!({ "accountPath": up })),
             ("chat_folder_check", json!({ "folder": up, "worktree": true })),
             ("set_accounts_root", json!({ "path": up })),
             ("edit_codex_trusted_root", json!({ "root": up, "add": true })),

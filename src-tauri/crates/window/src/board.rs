@@ -236,7 +236,7 @@ impl Board {
         if models.host.session_paths().is_guest() && models.core.read(cx).link().state != crate::dto::LinkState::Up {
             return Err(format!("No connection. {}. Input is blocked until Luna reconnects.", crate::link_label(&models, cx)));
         }
-        let spec = models.workspace.read(cx).spec_of(id.id())?;
+        let spec = models.workspace.read(cx).spec_of(id.id(), cx)?;
         let term = cx.new(|cx| TermPane::new(models, spec, window, cx));
         self.terms.insert(id.to_owned(), term.clone());
         Ok(term)

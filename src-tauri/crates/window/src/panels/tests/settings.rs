@@ -462,7 +462,9 @@ fn a_core_replaced_since_the_question_is_not_restarted(cx: &mut TestAppContext) 
     f.connect(2);
     let (_, body) = asked(&mut f, &s).unwrap();
     assert!(body.starts_with("What runs your sessions has changed since you were asked"), "{body}");
-    hit(&mut f, "settings-ask-yes");
+    // There is one thing left to do with it.
+    assert!(f.cx.debug_bounds("settings-ask-yes").is_none());
+    hit(&mut f, "settings-ask-no");
     assert!(asked(&mut f, &s).is_none() && restarts(&f).is_empty());
     hit(&mut f, "settings-core-restart");
     hit(&mut f, "settings-ask-yes");

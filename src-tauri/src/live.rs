@@ -27,6 +27,7 @@
 
 use crate::provider::Provider;
 use serde_json::{json, Value};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 /// The Codex the live suite runs by hand (`codex sandbox`), as its sessions
@@ -731,6 +732,118 @@ fn claude_a_chat_runs_in_a_folder_without_git() {
 #[ignore = "live: signed in"]
 fn codex_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Codex);
+}
+
+/// Luna's word on whether Claude Code asks "Trust this folder?" against the
+/// dialog itself, which only the CLI can show: its rule is nowhere to be read
+/// (claude/trust/rule.rs). Offline, on an invented key: the CLI asks about the
+/// key once it has nothing to ask about the folder.
+#[test]
+#[ignore = "live: no sign-in; a config and folders of its own"]
+fn claude_asks_about_trust_where_luna_says_it_does() {
+    use luna_window::dto::ClaudeTrust;
+    let Some(live) = live(Provider::Claude) else { return };
+    let base = live.plain_folder(&format!("trust-{}", nonce()));
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let base = Gone(base.into());
+    let write = |rel: &str, text: &str| {
+        let file = base.0.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let at = |rel: &str| base.0.join(rel).components().collect::<PathBuf>();
+    std::fs::create_dir_all(at("plain/sub")).unwrap();
+    std::fs::create_dir_all(at("plain/stop/.git")).unwrap();
+    crate::checkout::link_dir(&at("link"), &at("plain/sub"));
+    write("repo/.git/HEAD", "ref: refs/heads/main\n");
+    write("repo/.git/worktrees/wt/commondir", "../..\n");
+    write("repo/.git/worktrees/wt/HEAD", "ref: refs/heads/wt\n");
+    write("repo/.git/worktrees/wt/gitdir", &at("wt/.git").to_string_lossy());
+    write("wt/.git", &format!("gitdir: {}\n", at("repo/.git/worktrees/wt").display()));
+    let mark = |folder: PathBuf| folder.to_string_lossy().replace('\\', if cfg!(windows) { "/" } else { "\\" });
+    let through = |rel| ClaudeTrust::Through(mark(at(rel)));
+    let cases = [
+        ("plain/sub", "plain", through("plain")),
+        ("plain/stop", "plain", ClaudeTrust::Asks),
+        ("plain", "plain/sub", ClaudeTrust::Asks),
+        ("link", "plain", through("plain")),
+        ("link", "link", ClaudeTrust::Asks),
+        ("wt", "repo", through("repo")),
+    ];
+    std::thread::scope(|all| {
+        for (i, (start, marked, expected)) in cases.into_iter().enumerate() {
+            let account = at(&format!("account-{i}"));
+            let projects = json!({ mark(at(marked)): { "hasTrustDialogAccepted": true } });
+            let config = json!({ "hasCompletedOnboarding": true, "theme": "dark", "projects": projects });
+            write(&format!("account-{i}/.claude.json"), &config.to_string());
+            let start = at(start);
+            all.spawn(move || {
+                let said = crate::claude::trust::folder_trust(&account.to_string_lossy(), &start.to_string_lossy()).unwrap();
+                assert_eq!(said, expected, "Luna on {} with {marked} marked", start.display());
+                assert_eq!(asks_for_trust(&start, &account), !said.trusted(), "{} with {marked} marked", start.display());
+            });
+        }
+    });
+}
+
+/// Starts the CLI in `folder` and says whether its first question is about
+/// trust.
+fn asks_for_trust(folder: &Path, account: &Path) -> bool {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let cli = crate::cli::binary(Provider::Claude).or_else(|| crate::cli::live_cli(Provider::Claude)).expect("no Claude Code");
+    let pty = native_pty_system().openpty(PtySize { rows: 40, cols: 200, pixel_width: 0, pixel_height: 0 }).unwrap();
+    let mut cmd = CommandBuilder::new(cli);
+    // Nothing of the session this may run in, nor of the person's.
+    cmd.env_clear();
+    for name in ["PATH", "PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "CLAUDE_CONFIG_DIR"] {
+        cmd.env(name, account);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("ANTHROPIC_API_KEY", "sk-ant-invented");
+    cmd.env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+    cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    cmd.cwd(folder);
+    let mut child = pty.slave.spawn_command(cmd).unwrap();
+    let (mut reader, mut writer) = (pty.master.try_clone_reader().unwrap(), pty.master.take_writer().unwrap());
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 16 << 10];
+        while let Ok(n @ 1..) = reader.read(&mut bytes) {
+            if tell.send(bytes[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = vt100::Parser::new(40.try_into().unwrap(), 200.try_into().unwrap(), 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut asked = None;
+    while asked.is_none() && Instant::now() < deadline {
+        let Ok(bytes) = told.recv_timeout(Duration::from_millis(200)) else { continue };
+        screen.process(&bytes);
+        // The console waits for where the cursor is.
+        if bytes.windows(4).any(|w| w == b"\x1b[6n") {
+            writer.write_all(b"\x1b[1;1R").unwrap();
+        }
+        let text: String = screen.screen().contents().split_whitespace().collect();
+        asked = if text.contains("Trustthis") || text.contains("Trustevery") {
+            Some(true)
+        } else {
+            text.contains("customAPIkey").then_some(false)
+        };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    asked.unwrap_or_else(|| panic!("no question in {}: {}", folder.display(), screen.screen().contents()))
 }
 
 #[test]

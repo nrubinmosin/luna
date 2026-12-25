@@ -191,34 +191,45 @@ pub struct Confirm {
     pub yes: SharedString,
     /// The yes destroys or stops something.
     pub danger: bool,
-    pub on_yes: OnClick,
+    /// None: there is nothing left to say yes to, and the body says why. One
+    /// button closes it.
+    pub on_yes: Option<OnClick>,
     pub on_no: OnClick,
 }
 
 impl Confirm {
-    /// Over the whole panel, which it keeps from being clicked: a sheet
-    /// coming down from the top of it.
     pub fn render(self, p: &Palette, id: &str) -> Div {
         let Confirm { title, body, yes, danger, on_yes, on_no } = self;
-        let yes = Button::new(format!("{id}-yes"), yes).on_click_rc(on_yes);
-        let yes = if danger { yes.danger() } else { yes.gel() };
-        let no = Button::new(format!("{id}-no"), "Cancel").on_click_rc(on_no.clone());
-        let buttons = [no, yes].map(|button| button.render(p).focusable().tab_stop(true));
-        let buttons = div().flex().justify_end().gap(u(6.)).children(buttons);
-        let body = div().flex().flex_col().min_h_0().gap(u(10.)).p(u(10.)).child(div().flex_none().child(body)).child(buttons.flex_none());
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(u(24.))
-            .bg(scrim(p))
-            .occlude()
-            .child(crate::motion::come_in(SharedString::from(format!("{id}-sheet")), false, frame(p, id, title, u(440.), on_no, body)))
+        let no = |label| Button::new(format!("{id}-no"), label).on_click_rc(on_no.clone());
+        let buttons = match on_yes {
+            Some(on_yes) => {
+                let yes = Button::new(format!("{id}-yes"), yes).on_click_rc(on_yes);
+                vec![no("Cancel"), if danger { yes.danger() } else { yes.gel() }]
+            }
+            None => vec![no("Close").gel()],
+        };
+        let buttons = buttons.into_iter().map(|button| button.render(p).focusable().tab_stop(true));
+        let body = div().flex_none().child(body);
+        sheet(p, id, title, u(440.), on_no, body, div().flex().justify_end().gap(u(6.)).children(buttons))
     }
+}
+
+/// A window over the whole panel, which it keeps from being clicked: it comes
+/// down from the top of it, its buttons under what it holds.
+pub fn sheet(p: &Palette, id: &str, title: impl Into<SharedString>, width: Pixels, close: OnClick, body: Div, buttons: Div) -> Div {
+    let body = div().flex().flex_col().min_h_0().gap(u(10.)).p(u(10.)).child(body).child(buttons.flex_none());
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(u(24.))
+        .bg(scrim(p))
+        .occlude()
+        .child(crate::motion::come_in(SharedString::from(format!("{id}-sheet")), false, frame(p, id, title, width, close, body)))
 }
 
 /// A section's heading, a fade line under it.
@@ -254,7 +265,7 @@ pub fn note(p: &Palette, text: impl Into<SharedString>) -> Div {
 pub fn marked(p: &Palette, tone: Tone, words: impl IntoElement) -> Div {
     let dot = dot(p, tone_fill(p, tone), 8.);
     // Level with the first line, where the words wrap.
-    div().flex().items_start().min_w_0().gap(u(6.)).text_color(p.text).child(dot.mt(u(5.5))).child(words)
+    div().flex().items_start().min_w_0().gap(u(6.)).text_color(p.text).child(dot.mt(u(5.5))).child(div().min_w_0().child(words))
 }
 
 /// What a line in a status fill says: trouble, a question, or Luna at work.
@@ -300,14 +311,9 @@ pub(crate) fn alert_content(p: &Palette, tone: Tone, content: impl IntoElement) 
         .child(div().relative().min_w_0().child(content))
 }
 
-/// A setting's row: its name and what it does on the left, its control on
-/// the right, and anything more under both. A tonal step under the pointer.
-pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
-    row_parts(p, div().font_weight(FontWeight::BOLD).child(label.into()), desc.map(|d| div().text_color(p.text_dim).child(d)), control)
-}
-
-/// A setting's description wraps beside its control. A label that runs
-/// out of room has its full text on hover.
+/// A setting's row: its name and what it does on the left, wrapping beside
+/// its control on the right. A tonal step under the pointer. A label that
+/// runs out of room has its full text on hover.
 pub fn setting_row(
     id: &str,
     p: &Palette,

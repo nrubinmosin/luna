@@ -81,7 +81,9 @@ pub fn new_chat(host: &FakeHost, scene: &str) {
             host.answer(cmd::CLAUDE_DEFAULTS, defaults);
         }
         "dialog-new-chat-codex-picked" => host.answer(cmd::CODEX_DEFAULTS, nothing_set(Provider::Codex)),
-        "dialog-new-chat-untrusted" | "dialog-new-chat-worktree-untrusted" => host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)),
+        "dialog-new-chat-untrusted" | "dialog-new-chat-worktree-untrusted" => host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")),
+        "dialog-new-chat-trusted-above" => host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!({ "through": "C:/work" })),
+        "dialog-new-chat-trust-unknown" => host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("unknown")),
         "dialog-new-chat-codex-untrusted" => {
             host.answer(
                 cmd::CODEX_FOLDER_TRUSTED,
@@ -218,7 +220,7 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::CODEX_DEFAULTS, codex_defaults());
     host.answer(cmd::CODEX_MODELS, codex_models());
     host.answer(cmd::CHAT_FOLDER_CHECK, json!({ "refusal": null, "inGit": true }));
-    host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(true));
+    host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("own"));
     host.answer(cmd::CODEX_FOLDER_TRUSTED, json!({ "trusted": true, "project": null }));
     host.answer(cmd::CLAUDE_TRUST_FOLDER, Value::Null);
     host.answer(cmd::DELETE_SESSION, json!(null));
@@ -285,6 +287,8 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-new-chat-models", vec!["dialog new-chat", "newchat menu model"]),
         ("dialog-new-chat-codex-models", vec!["dialog new-chat", "newchat account 3", "newchat menu model"]),
         ("dialog-new-chat-untrusted", vec!["dialog new-chat"]),
+        ("dialog-new-chat-trusted-above", vec!["dialog new-chat"]),
+        ("dialog-new-chat-trust-unknown", vec!["dialog new-chat", "newchat worktree on"]),
         ("dialog-new-chat-codex-untrusted", vec!["dialog new-chat", "newchat account 3"]),
         ("dialog-new-chat-worktree", vec!["dialog new-chat", "newchat worktree"]),
         ("dialog-new-chat-worktree-untrusted", vec!["dialog new-chat", "newchat worktree on"]),

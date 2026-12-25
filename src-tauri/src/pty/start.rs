@@ -2109,7 +2109,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         let s = start("golden-claude-copy-off", CopyOnSelect::Off);
         assert_eq!(s.value("copy-on-select"), Some("off: written into .claude.json"));
-        let cfg = crate::claude::config::read_config(&file);
+        let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!((cfg["copyOnSelect"].as_bool(), cfg["numStartups"].as_u64()), (Some(false), Some(2)));
         crate::claude::config::setting_for_test(&acc, None);
         let _ = std::fs::remove_dir_all(&account);

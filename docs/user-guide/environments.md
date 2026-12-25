@@ -59,7 +59,7 @@ environment's local skill rules in Library, under **Folders** on the skill's
 page, by choosing a folder in its `~/projects` directory. When you rename a
 This PC account, Luna names the environments whose own folder rules may need
 review. Use
-[Paste from in Accounts](accounts.md#paste-settings-from-another-account) for
+[Copy from another account in Accounts](accounts.md#copy-settings-from-another-account) for
 a one-time copy of Claude Code or Codex settings.
 
 **Folders of This PC it may read** and **Docker networks it may join** list

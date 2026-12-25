@@ -2663,7 +2663,7 @@ impl Workspace {
     /// sandbox. Keep the saved thread and account for the retry.
     pub(crate) fn choose_codex_full_access(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), Why> {
         self.unfrozen()?;
-        let spec = self.spec_of(id)?;
+        let spec = self.spec_of(id, cx)?;
         if !self.state.session_paths.is_guest() || spec.provider != Provider::Codex {
             return Err("This choice is for a Codex chat in a Docker environment.".into());
         }
@@ -2675,14 +2675,16 @@ impl Workspace {
 
     /// The session a chat's pane starts or reattaches to, as the page's
     /// `startSession` asked for it; the reason when it cannot yet.
-    pub fn spec_of(&self, id: &str) -> Result<SessionSpec, Why> {
+    pub fn spec_of(&self, id: &str, cx: &App) -> Result<SessionSpec, Why> {
         if let Some(reason) = self.list_wait() {
             return Err(reason);
         }
         let chat = self.state.find(id).ok_or_else(|| "This chat is no longer listed.".to_string())?;
         let folder = self.state.folder_of(id).map(|f| f.path.clone()).unwrap_or_default();
         let Some(accounts) = &self.accounts else {
-            return Err("Waiting for the list of accounts: the session starts once it has come.".into());
+            // While Luna's settings do not read there is no list to wait for.
+            let unread = crate::banner::settings_said(self.core.read(cx));
+            return Err(unread.unwrap_or_else(|| "Waiting for the list of accounts: the session starts once it has come.".into()));
         };
         let Some(account) = accounts.iter().find(|a| a.provider == chat.provider && a.name == chat.account) else {
             return Err(format!(

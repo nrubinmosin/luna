@@ -405,6 +405,16 @@ pub fn answer_all(host: &FakeHost) {
         cmd::ACCOUNT_HOOKS,
         json!([{ "file": "settings.json", "revision": "opened", "hooks": [], "error": null, "cut": false, "off": false, "willOverwriteOnSync": false }]),
     );
+    host.answer(
+        cmd::CLAUDE_TRUSTED_FOLDERS,
+        json!([
+            { "folder": "E:\\Projects\\Studio", "without": "asks" },
+            { "folder": "E:\\Projects\\Studio\\Shop\\shop-app", "without": { "through": "E:\\Projects\\Studio" } },
+            { "folder": "\\\\files\\team\\site", "without": "unknown" },
+            { "folder": "e:/projects/old", "without": "unused" }
+        ]),
+    );
+    host.answer(cmd::CLAUDE_UNTRUST_FOLDER, json!(true));
     host.answer(cmd::DELETE_ACCOUNT_CHECKED, Value::Null);
     let sync = json!({ "claude": "work", "codex": null, "onStart": false });
     for c in [cmd::SETTINGS_SYNC_STATE, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START] {
@@ -461,14 +471,28 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),
         ("accounts-targets", vec!["panel accounts", "accounts-target This PC"]),
-        ("accounts-guest", vec!["panel accounts", "accounts-target work"]),
+        ("accounts-guest", vec!["panel accounts", "accounts-target work", "account 1"]),
+        ("accounts-stopped", vec!["panel accounts", "accounts-target staging"]),
+        ("accounts-closed", vec!["panel accounts", "account-closed codex/office"]),
+        ("accounts-page", vec!["panel accounts", "account 0"]),
+        ("accounts-codex", vec!["panel accounts", "account 3"]),
+        ("accounts-refused", vec!["panel accounts", "account 1"]),
+        ("accounts-more", vec!["panel accounts", "account 0", "accounts-menu more"]),
+        ("accounts-folder", vec!["panel accounts", "accounts-menu folder"]),
+        ("accounts-root", vec!["panel accounts", "accounts-root other"]),
+        ("accounts-first", vec!["panel accounts"]),
+        ("accounts-unlisted", vec!["panel accounts"]),
+        ("accounts-shared", vec!["panel accounts", "account-shared claude"]),
+        ("accounts-shared-gone", vec!["panel accounts", "account-shared claude"]),
+        ("accounts-signed-out", vec!["panel accounts", "account 1"]),
+        ("accounts-late", vec!["panel accounts", "accounts-root own", "yes"]),
+        ("accounts-add-elsewhere", vec!["panel accounts", "accounts-target staging", "adding claude lab"]),
         ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
         ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
         ("accounts-paste-sources", vec!["panel accounts", "paste-settings 0"]),
         ("accounts-paste-review", vec!["panel accounts", "accounts-target This PC", "paste-settings 0", "paste-settings source work"]),
-        ("accounts-add", vec!["panel accounts", "adding"]),
-        ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
-        ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),
+        ("accounts-add", vec!["panel accounts", "adding codex lab"]),
+        ("accounts-parent", vec!["panel accounts", "account-shared claude", "accounts-menu parent"]),
         ("accounts-rename", vec!["panel accounts", "rename 0"]),
         ("accounts-delete", vec!["panel accounts", "delete 0"]),
         ("accounts-signin", vec!["panel accounts", "signin 2"]),
@@ -642,6 +666,17 @@ pub fn account_cards(host: &FakeHost) {
                 { "label": "5 hours", "used": 0.02, "resetsAt": "2026-12-02T20:38:00Z" },
                 { "label": "Weekly", "used": 0.05, "resetsAt": "2026-12-08T19:11:00Z" }
             ] }),
+    );
+    let hook = |event: &str, matcher: Option<&str>, runs: &str| {
+        json!({
+            "at": { "event": event, "group": 0, "handler": 0 }, "matcher": matcher, "kind": "command", "runs": runs, "timeout": null,
+            "fields": [], "editable": true, "removable": true, "missing": null, "review": null
+        })
+    };
+    let hooks = [hook("PreToolUse", Some("Bash"), "python3 check_command.py --strict"), hook("Stop", None, "pwsh -File notify.ps1")];
+    host.answer(
+        cmd::ACCOUNT_HOOKS,
+        json!([{ "file": "settings.json", "revision": "opened", "hooks": hooks, "error": null, "cut": false, "off": false, "willOverwriteOnSync": false }]),
     );
     host.answer(cmd::SETTINGS_SYNC_STATE, json!({ "claude": "main", "codex": null, "onStart": true }));
     host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"]));

@@ -34,7 +34,7 @@ pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, l
 pub use choice::{Tick, check, check_part, radio, stepper, switch};
 pub use frame::{
     Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, marked, meter, next_setting_row,
-    note, path_text, row, section, setting_row, well,
+    note, path_text, section, setting_row, sheet, well,
 };
 pub(crate) use frame::{alert_content, frame_with_close_focus};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};

@@ -36,7 +36,7 @@ const WHEN: [(&str, &str); 14] = [
     ("PostCompact", "after the context is compacted"),
 ];
 
-pub(super) fn event_when(event: &str) -> String {
+pub(crate) fn event_when(event: &str) -> String {
     let known = WHEN.iter().find(|(e, _)| *e == event).map(|(_, when)| (*when).to_owned());
     known.unwrap_or_else(|| format!("on {}", visible(event)))
 }
@@ -513,7 +513,7 @@ fn as_filed(hook: &Hook) -> Hook {
 /// settings file.
 pub(super) fn by_hand(file: HookFile) -> &'static str {
     match file {
-        HookFile::Settings | HookFile::Config => "Use Edit settings in Accounts to change it.",
+        HookFile::Settings | HookFile::Config => "Use Edit… on its page in Accounts to change it.",
         HookFile::Hooks => "Use another editor to change it.",
     }
 }

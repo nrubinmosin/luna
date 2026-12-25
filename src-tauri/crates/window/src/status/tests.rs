@@ -1192,7 +1192,7 @@ fn show_lists_each_orphan_and_adopt_puts_it_in_a_chat_of_its_own(cx: &mut TestAp
     // Its first start attaches to the session it was adopted for alone; the
     // starts after it are any chat's.
     assert_eq!(starts[0]["attach"], json!({ "generation": 11, "core": "c1" }));
-    let later = s.models.workspace.read_with(s.cx, |w, _| w.spec_of("s-claude").map(|spec| spec.args.get("attach").cloned()));
+    let later = s.models.workspace.read_with(s.cx, |w, cx| w.spec_of("s-claude", cx).map(|spec| spec.args.get("attach").cloned()));
     assert_eq!(later, Ok(None));
     // Off the list at once, and no chat's session from the next look on.
     assert_eq!(s.v(|v| v.orphans().iter().map(|o| o.id.clone()).collect::<Vec<_>>()), ["s-codex"]);
@@ -1371,8 +1371,8 @@ fn an_adopted_pane_attaches_to_its_session_alone_or_starts_nothing(cx: &mut Test
     // Nor a core come up again.
     s.tell(host_event::CORE_STATE, up_again(3, CORE));
     assert_eq!(ensured(&s, host_cmd::ENSURE_CLAUDE_SESSION, "s-late").len(), 1, "nor after a core came up again");
-    let (listed, attach, ended) = s.models.workspace.update(s.cx, |w, _| {
-        let attach = w.spec_of("s-late").map(|spec| spec.args.get("attach").cloned());
+    let (listed, attach, ended) = s.models.workspace.update(s.cx, |w, cx| {
+        let attach = w.spec_of("s-late", cx).map(|spec| spec.args.get("attach").cloned());
         (w.state.find("s-late").is_some_and(|c| c.adopt.is_none()), attach, w.take_ended("s-late"))
     });
     assert!(listed, "the chat stays, its start no longer held, to be started again when asked");
@@ -2080,13 +2080,14 @@ fn no_core_restart_is_asked_while_an_update_holds_the_core(cx: &mut TestAppConte
     s.do_v(|v, cx| v.call_off_stop(cx));
     assert!(!s.v(Vitals::core_held));
     // Asked before an update takes the core: the question then says so, and
-    // its button only closes it.
+    // all that is left on it closes it.
     s.click("settings-core-restart");
     let left = s.host.calls_of(host_cmd::CORE_RESTART).len();
     s.do_v(install_as_shown);
     assert!(s.v(Vitals::core_held));
-    s.click("settings-ask-yes");
     assert!(!s.drawn("settings-ask-yes"));
+    s.click("settings-ask-no");
+    assert!(!s.drawn("settings-ask-no"));
     assert_eq!(s.host.calls_of(host_cmd::CORE_RESTART).len(), left);
     s.do_v(|v, cx| v.call_off_stop(cx));
     s.click("settings-core-restart");

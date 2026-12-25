@@ -651,7 +651,7 @@ impl TermPane {
             cx.notify();
             return;
         }
-        if let Ok(spec) = self.models.workspace.read(cx).spec_of(&self.spec.id) {
+        if let Ok(spec) = self.models.workspace.read(cx).spec_of(&self.spec.id, cx) {
             self.spec = spec;
         }
         self.link_start_folder = Self::start_folder(&self.models, &self.spec, cx);

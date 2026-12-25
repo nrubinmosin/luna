@@ -50,8 +50,8 @@ the account's a link or junction, and inside the root once resolved), and
 the native window's is bound to the folder its question named, by path and
 identity on the drive (`account_identity`, `delete_account_checked`).
 
-Accounts initially selects the focused pane's core, defaulting to This PC.
-Switching targets replaces the panel and cancels any pending sign-in.
+The Accounts panel reads every core that is up, and opens on the focused pane's,
+defaulting to This PC. A core that goes away ends its pending sign-in.
 Each core lists, validates and changes its own accounts.
 Sign-in cleanup is keyed by target and login
 session ID, so another target can sign in to a same-named account while
@@ -94,8 +94,10 @@ accounts root's device), holds the account's to the identity asked about
 where there is one, and removes it through that handle
 (`held::Dir::remove_tree`): a link inside goes as itself, a mount inside
 refuses the removal before anything goes. List is a readdir of the two
-subfolders. A fresh account gets no file. A rename carries local chats, the native
-settings parent and the Library ledger along. Luna refuses it while a chat or
+subfolders. A fresh account gets no file. A rename carries local chats, the
+settings parent of its place and the Library ledger along; a deletion clears that
+parent (`SettingsParents::follow`), or a new account of the name would be copied
+over the others. Luna refuses it while a chat or
 helper runs on it, an idle or restored helper included
 (`background::uses_account`) and a start waiting for its library pass
 (`library::lay_out_for`), asked again under the library's lock. A rename and a
@@ -255,8 +257,30 @@ sign it out.
 ## Trust
 
 A ticked Claude Code trust box writes `hasTrustDialogAccepted` to the
-account's `.claude.json` before spawn. Claude Code requires this consent in
+account's `.claude.json` before spawn, under the name the CLI looks for: a
+link's target, the drive letter as the chat's folder has it. Claude Code requires this consent in
 advance when starting with `--worktree`.
+
+`claude_trusted_folders` lists the folders an account has marked, read as a
+write reads the file: one that will not read is an error, not an empty list.
+Beside each it says what an interactive Claude Code does there without that mark
+(`without`): trusts the folder `through` another one, `asks`, or `unknown`; or
+that it goes by no mark under that name (`unused`). `claude_folder_trusted`
+answers the same for the folder of a new chat. Both follow
+[the CLI's own rule](../cli-compatibility.md#when-claude-code-asks-about-trust)
+in `claude/trust/rule.rs`, which is not Codex's. `unknown` stands wherever Luna
+is not sure, since a person told that Claude Code will ask relies on it: another
+spelling of a marked folder, a worktree git has not registered as Luna reads it
+or whose repository was made with `--separate-git-dir`, a mark on a link to a
+repository that may have worktrees, a short name of Windows's (`PROGRA~1`), a
+folder that is gone, a network share or drive, every folder where the account
+has a `.config.json` or Luna's environment `CLAUDE_CODE_SANDBOXED`
+(`beyond_marks`), and what 3 seconds did not suffice for (`in_time`; a look that hangs goes on in its own thread, at most 16
+of them).
+
+`claude_untrust_folder` takes the mark off one of those names, matched word for
+word, under the locks of every other write there (`claude/config.rs` `edit`),
+leaves the rest of the entry, and answers whether there was a mark.
 
 Luna supplies Codex trust for one run via
 `-c projects={"<project>"={trust_level="trusted"}}` (`trust_override`).
@@ -564,7 +588,7 @@ continue to consume these through their existing launch paths.
 Account roots, Codex trust, account health, library source and per-folder
 paths remain local. The delivery report counts skipped host paths without
 naming them. The guest resolves its own volume paths and disables
-keep-awake. Parent selection and Copy on every start are local to each
+keep-awake. Parent selection and Copy at every start are local to each
 core. A missing Luna settings file uses defaults. A malformed or
 unreadable file fails the transaction.
 

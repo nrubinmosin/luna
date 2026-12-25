@@ -1,1568 +1,1210 @@
-//! The accounts window's view, and what each of its controls asks of the host.
+//! The Accounts panel: the list of every account in every place, each with a
+//! line on how it stands, and the page of the one chosen (page.rs). In a
+//! narrow window one of the two is up at a time. What a place holds, and the
+//! windows an action of its opens, are the place's (place.rs); which page is
+//! up, the menus, the form of a new account and the question before another
+//! accounts folder are the panel's.
 
-mod paste;
-mod selectors;
-mod targets;
-
-use super::editor::ConfigEditor;
-
-use super::login::{Closed, LoginWindow};
-use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badge, label};
-use crate::desktop::{Pick, PickKind};
-use crate::host::{Answer, Attachment};
-use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tipped, Tone};
-use crate::models::{Models, NewEpoch};
-use crate::panels::{PanelLayer, Provider, ask, cmd};
+use super::page::{Draw, usage_color};
+use super::place::{LimitsState, Moved, Place};
+use super::state::standing;
+use super::{Account, root_question};
+use crate::environments::{WayIn, start_environment, way_in};
+use crate::identity::Target;
+use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, Line, MenuItem, OnClick, Segment, Segmented, Tipped, Tone};
+use crate::models::Models;
+use crate::panels::{PanelLayer, Provider};
 use crate::scale::u;
+use crate::selector::Selector;
 use crate::theme::Palette;
+use crate::{Targets, TargetsChanged};
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    SharedString, Styled, Subscription, WeakEntity, Window, div,
+    AnyElement, App, AppContext, Context, Div, Entity, EntityId, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
 };
 use gpui_component::input::{InputEvent, InputState};
-use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-/// An account as `create_account` answers it: with its folder's identity.
-#[derive(serde::Deserialize)]
-struct Made {
-    #[serde(flatten)]
-    account: Account,
-    id: String,
-}
+/// How often the panel looks whether a limit has started over.
+const LOOK_EVERY: Duration = Duration::from_secs(20);
+/// Below it the list and the page take turns.
+const NARROW: f32 = 800.;
+/// More places than this are a menu in the form of a new account.
+const PLACES_SIDE_BY_SIDE: usize = 4;
 
-struct Rename {
-    account: Account,
-    field: Entity<InputState>,
-    identity: Option<Identity>,
-    scope: Attachment,
-}
-
-/// An account's limits, as far as they came.
+/// The page chosen.
 #[derive(Clone, Debug, PartialEq)]
-pub enum LimitsState {
-    Loading,
-    Got(Limits),
-    Failed(String),
+pub(super) enum Sel {
+    Account(Target, Provider, String),
+    /// What the accounts of a CLI in a place share.
+    Shared(Target, Provider),
+    /// A name kept from helpers that no account here has.
+    Closed(Provider, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Menu {
+    More,
+    Folder,
+    /// Whose settings the accounts of a CLI copy.
+    Parent(Provider),
+    /// The place of the new account.
+    Where,
+}
+
+impl Menu {
+    pub fn id(self) -> &'static str {
+        match self {
+            Menu::More => "accounts-more",
+            Menu::Folder => "accounts-root",
+            Menu::Parent(Provider::Claude) => "accounts-parent-claude",
+            Menu::Parent(Provider::Codex) => "accounts-parent-codex",
+            Menu::Where => "accounts-add-where",
+        }
+    }
+}
+
+/// Whether the page chosen can be drawn.
+enum Stands {
+    Here,
+    /// Its place is not read now.
+    Unread,
+    Gone,
+}
+
+/// The form of a new account.
+struct Adding {
+    /// Told apart by it, and alive as long as the form is up.
+    form: Rc<()>,
+    provider: Provider,
+    at: Target,
+    /// The place it was asked for, which takes none now.
+    not_at: Option<String>,
+    name: Entity<InputState>,
+    problem: Option<String>,
+    /// The core is making it.
+    busy: bool,
+    _sub: Subscription,
+}
+
+/// What came, or is still to come, of something asked where the person no
+/// longer is: a line over the list until it is put away.
+struct Late {
+    /// The page it is of; None: the panel as a whole.
+    of: Option<Sel>,
+    tone: Tone,
+    text: String,
 }
 
 pub struct AccountsPanel {
     models: Models,
     layer: WeakEntity<PanelLayer>,
-    displayed_on: Option<Attachment>,
-    pub accounts: Option<Vec<Account>>,
-    accounts_request: u64,
-    /// The accounts agents may not spawn on, as `provider/name`, once read.
-    pub blocked: Option<Vec<String>>,
-    /// By account path.
-    pub limits: HashMap<String, LimitsState>,
-    /// Accounts whose Refresh is waiting on its answer, by path.
-    /// With the path's generation each was asked under (`Vitals::usage_gen`).
-    refreshing: HashMap<String, u64>,
-    pub sync: Option<SyncState>,
-    /// What the last Sync now did, by CLI.
-    pub sync_note: HashMap<Provider, String>,
-    syncing: Option<Provider>,
-    creating: bool,
-    pub add_provider: Provider,
-    add_name: Entity<InputState>,
-    /// The account being renamed, and its name field.
-    renaming: Option<Rename>,
-    choice: Option<Rc<selectors::Question>>,
-    /// The drop-down list open, by its selector.
-    pub menu: Option<String>,
-    scroll: ScrollHandle,
+    /// In the order of the board's, This PC first.
+    pub(super) places: Vec<(String, Entity<Place>)>,
+    followed: HashMap<EntityId, [Subscription; 2]>,
+    pub(super) chosen: Option<Sel>,
+    /// The place the panel is on: a page chosen is of it, and with none
+    /// chosen the page says how it is there.
+    at: Target,
+    /// As it was last drawn: the list and the page take turns.
+    narrow: bool,
+    /// In a narrow window: the page is up, not the list.
+    opened: bool,
+    pub(super) menu: Option<Menu>,
+    adding: Option<Adding>,
+    late: Vec<Late>,
+    /// How many limits have started over since they were read.
+    over: usize,
+    /// The question before another accounts folder; `true`, Luna's own.
+    asking_root: Option<bool>,
     focus: FocusHandle,
-    root: Option<AccountsRoot>,
-    root_error: Option<String>,
-    root_request: u64,
-    changing_root: bool,
-    mutating_account: bool,
-    /// The account whose deletion waits on a yes, with the folder the
-    /// question names (`account_identity`), to which the yes is bound.
-    deleting: Option<(Account, Identity, Attachment)>,
-    /// The sign-in window over this one, and its end told.
-    login: Option<(Entity<LoginWindow>, Subscription)>,
-    editor: Option<Entity<ConfigEditor>>,
-
-    paste: Option<Entity<paste::Paste>>,
-    paste_offer: Option<Account>,
-    checking_login: bool,
-    login_offer: Option<String>,
-    pub error: Option<String>,
+    rows: RefCell<HashMap<String, FocusHandle>>,
+    list_scroll: ScrollHandle,
+    page_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
+    _look: Task<()>,
 }
 
-impl AccountsPanel {
-    pub(crate) fn belongs_to(&self, models: &Models) -> bool {
-        self.models.workspace == models.workspace
-    }
-
-    pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> AccountsPanel {
-        let add_name = cx.new(|cx| InputState::new(window, cx).placeholder("Account name, e.g. work"));
-        let subs = vec![
-            cx.observe(&models.shell, |v, shell, cx| {
-                v.reconcile(cx);
-                let palette = shell.read(cx).palette();
-                if let Some(editor) = &v.editor {
-                    editor.update(cx, |e, cx| e.set_palette(palette, cx));
-                }
-
-                cx.notify();
-            }),
-            cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.reconcile(cx)),
-            cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| {
-                v.reconcile(cx);
-                cx.notify();
-            }),
-            cx.subscribe_in(&add_name, window, |this, _, e: &InputEvent, window, cx| match e {
-                InputEvent::PressEnter { .. } => this.create(window, cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            }),
-        ];
-        let mut panel = AccountsPanel {
-            models,
-            layer,
-            displayed_on: None,
-            accounts: None,
-            accounts_request: 0,
-            blocked: None,
-            limits: HashMap::new(),
-            refreshing: HashMap::new(),
-            sync: None,
-            sync_note: HashMap::new(),
-            syncing: None,
-            creating: false,
-            add_provider: Provider::Claude,
-            add_name,
-            renaming: None,
-            choice: None,
-            menu: None,
-            scroll: ScrollHandle::new(),
-            focus: cx.focus_handle(),
-            root: None,
-            root_error: None,
-            root_request: 0,
-            changing_root: false,
-            mutating_account: false,
-            deleting: None,
-            login: None,
-            editor: None,
-            paste: None,
-            paste_offer: None,
-            checking_login: false,
-            login_offer: None,
-            error: None,
-            _subs: subs,
-        };
-        if panel.models.core.read(cx).link().state == crate::dto::LinkState::Up {
-            panel.load_initial(cx);
-        }
-        panel
-    }
-
-    fn load_initial(&mut self, cx: &mut Context<Self>) {
-        self.displayed_on = Some(Attachment::capture(&self.models.host));
-        self.accounts = None;
-        self.blocked = None;
-        self.sync = None;
-        self.syncing = None;
-        self.sync_note.clear();
-        self.limits.clear();
-        self.refreshing.clear();
-        self.root = None;
-        self.root_error = None;
-        self.error = None;
-        self.menu = None;
-        self.load(cx);
-        self.load_sync(cx);
-        if !self.native() {
-            return;
-        }
-        let scope = Attachment::capture(&self.models.host);
-        let root = ask::<AccountsRoot>(&scope, cmd::GET_ACCOUNTS_ROOT, json!({}));
-        let request = self.root_request;
-        cx.spawn(async move |this, cx| {
-            let result = root.await;
-            let _ = this.update(cx, |v, cx| {
-                if v.root_request == request && scope.ensure_current().is_ok() {
-                    match result {
-                        Ok(root) => v.root = Some(root),
-                        Err(e) => v.root_error = Some(e),
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
-        let this = cx.weak_entity();
-        Rc::new(move |window, cx| {
-            let _ = this.update(cx, |v, cx| f(v, window, cx));
-        })
-    }
-
-    fn act_on_display(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
-        let shown = self.displayed_on.clone();
-        self.act(cx, move |v, window, cx| {
-            if shown.as_ref().is_some_and(|scope| v.still_displayed_on(scope)) {
-                f(v, window, cx);
-            }
-        })
-    }
-
-    /// The accounts, and each one's limits; the switch of each, as it stands.
-    pub fn load(&mut self, cx: &mut Context<Self>) {
-        self.load_blocked(cx);
-        self.reload_accounts(cx);
-    }
-
-    pub(crate) fn reload_accounts(&mut self, cx: &mut Context<Self>) {
-        self.accounts_request += 1;
-        let request = self.accounts_request;
-        let scope = Attachment::capture(&self.models.host);
-        let answer = ask::<Vec<Account>>(&scope, cmd::LIST_ACCOUNTS, json!({}));
-        cx.spawn(async move |this, cx| {
-            let got = answer.await;
-            let _ = this.update(cx, |v, cx| {
-                if v.accounts_request != request || scope.ensure_current().is_err() {
-                    return;
-                }
-                match got {
-                    Ok(accounts) => {
-                        let fresh: Vec<Account> = accounts.iter().filter(|a| !v.limits.contains_key(&a.path)).cloned().collect();
-                        v.limits.retain(|path, _| accounts.iter().any(|a| a.path == *path));
-                        v.accounts = Some(accounts);
-                        for a in fresh {
-                            v.ask_limits_on(scope.clone(), &a, false, cx);
-                        }
-                    }
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// The accounts agents may not spawn on (`agent_blocked_accounts`).
-    pub(crate) fn load_blocked(&mut self, cx: &mut Context<Self>) {
-        if !self.native() {
-            return;
-        }
-        let scope = Attachment::capture(&self.models.host);
-        let answer = ask::<Vec<String>>(&scope, cmd::AGENT_BLOCKED_ACCOUNTS, json!({}));
-        cx.spawn(async move |this, cx| {
-            let got = answer.await;
-            let _ = this.update(cx, |v, cx| {
-                if scope.ensure_current().is_err() {
-                    return;
-                }
-                match got {
-                    Ok(list) => v.blocked = Some(list),
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Whether agents may spawn on the account; so until the list is read.
-    pub fn agents_may(&self, a: &Account) -> bool {
-        let key = format!("{}/{}", a.provider.key(), a.name);
-        self.blocked.as_ref().is_none_or(|b| !b.contains(&key))
-    }
-
-    /// The account's switch: agents may, or may not, spawn on it. Refused
-    /// while an update installs, as any change of an account is. The core
-    /// answers the list as it is then.
-    pub fn set_agents_may(&mut self, a: &Account, allowed: bool, cx: &mut Context<Self>) {
-        self.set_access(a.provider, &a.name, allowed, cx);
-    }
-
-    pub(crate) fn set_access(&mut self, provider: Provider, name: &str, allowed: bool, cx: &mut Context<Self>) {
-        if !self.native() {
-            return;
-        }
-        if let Err(why) = self.models.workspace.read(cx).unfrozen() {
-            self.error = Some(why);
-            cx.notify();
-            return;
-        }
-        let args = json!({ "provider": provider, "name": name, "allowed": allowed });
-        self.run(cmd::SET_AGENT_ACCOUNT, args, cx, |v, list, cx| {
-            v.blocked = serde_json::from_value(list).ok();
-            if let Some(blocked) = v.blocked.clone() {
-                v.models.status.update(cx, |status, cx| status.set_blocked(blocked, cx));
-            }
-        });
-    }
-
-    /// A shared block can outlive the local folder or move to a name
-    /// that exists only on a guest. There is no local card to clear it.
-    pub(crate) fn other_blocks(&self) -> Vec<(Provider, String)> {
-        let (Some(accounts), Some(blocked)) = (&self.accounts, &self.blocked) else { return Vec::new() };
-        blocked
-            .iter()
-            .filter_map(|key| {
-                let (kind, name) = key.split_once('/')?;
-                let provider = Provider::ALL.into_iter().find(|p| p.key() == kind)?;
-                (!accounts.iter().any(|a| a.provider == provider && a.name == name)).then(|| (provider, name.to_owned()))
-            })
-            .collect()
-    }
-
-    fn load_sync(&mut self, cx: &mut Context<Self>) {
-        let scope = Attachment::capture(&self.models.host);
-        let answer = ask::<SyncState>(&scope, cmd::SETTINGS_SYNC_STATE, json!({}));
-        cx.spawn(async move |this, cx| {
-            let got = answer.await;
-            let _ = this.update(cx, |v, cx| {
-                if scope.ensure_current().is_err() {
-                    return;
-                }
-                match got {
-                    Ok(s) => v.sync = Some(s),
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// An account's limits; `force`, Refresh: past the CLI's cache and a
-    /// 429 cool-off, renewing an expired token on the way. What comes back
-    /// goes to the status bar's model too, which tells the core
-    /// (`Vitals::took_limits`): a Refresh or a sign-in reaches the bar and the
-    /// agents' usage at once, not at the bar's next poll.
-    pub fn ask_limits(&mut self, a: &Account, force: bool, cx: &mut Context<Self>) {
-        self.ask_limits_on(Attachment::capture(&self.models.host), a, force, cx);
-    }
-
-    fn ask_limits_on(&mut self, scope: Attachment, a: &Account, force: bool, cx: &mut Context<Self>) {
-        let command = match a.provider {
-            Provider::Claude => cmd::ACCOUNT_LIMITS,
-            Provider::Codex => cmd::CODEX_LIMITS,
-        };
-        let answer = scope.call(command, json!({ "accountPath": a.path, "force": force }));
-        let (path, provider) = (a.path.clone(), a.provider);
-        let status = self.models.status.clone();
-        // The path's generation as it is asked: an answer that comes after the
-        // account went, or was made again, is not handed on, nor shown here.
-        let generation = status.read(cx).usage_gen(&path);
-        if force {
-            self.refreshing.insert(path.clone(), generation);
-        }
-        self.limits.entry(path.clone()).or_insert(LimitsState::Loading);
-        cx.spawn(async move |this, cx| {
-            let answer = answer.await;
-            if let Ok(value) = &answer {
-                status.update(cx, |s, cx| s.took_limits_on(&scope, provider.into(), &path, generation, value.clone(), cx));
-            }
-            let got = answer.and_then(|v: Value| Limits::read(provider, v));
-            let _ = this.update(cx, |v, cx| {
-                if !v.still_displayed_on(&scope) {
-                    return;
-                }
-                // Its own Refresh is over; a newer one, asked since the
-                // account was made again, still runs.
-                if v.refreshing.get(&path) == Some(&generation) {
-                    v.refreshing.remove(&path);
-                }
-                if v.models.status.read(cx).usage_gen(&path) == generation {
-                    v.limits.insert(path, got.map_or_else(LimitsState::Failed, LimitsState::Got));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        cx.notify();
-        if let Some((login, _)) = &self.login {
-            login.update(cx, |l, cx| l.close(cx));
-            return false;
-        }
-        if self.paste.is_some() {
-            self.close_paste(window, cx);
-            return false;
-        }
-        if self.editor.is_some() {
-            self.close_editor(window, cx);
-            return false;
-        }
-
-        !(self.choice.take().is_some() || self.deleting.take().is_some() || self.menu.take().is_some() || self.renaming.take().is_some())
-    }
-
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if let Some(layer) = self.layer.upgrade() {
-            layer.update(cx, |l, cx| l.close(cx));
-        }
-    }
-
-    /// Answers `then` once `command` is done; a failure is said at the top.
-    fn run(
-        &mut self,
-        command: &str,
-        args: Value,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static,
-    ) {
-        let Some(scope) = self.edit_scope(cx) else { return };
-        let answer = scope.call(command, args);
-        cx.spawn(async move |this, cx| {
-            let got = answer.await;
-            let _ = this.update(cx, |v, cx| {
-                if !v.still_displayed_on(&scope) {
-                    return;
-                }
-                match got {
-                    Ok(value) => {
-                        v.error = None;
-                        then(v, value, cx);
-                    }
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn current(&self) -> Option<Attachment> {
-        self.displayed_on.clone().filter(|scope| scope.ensure_current().is_ok())
-    }
-
-    fn still_displayed_on(&self, scope: &Attachment) -> bool {
-        self.current().is_some_and(|shown| shown.same(scope))
-    }
-
-    fn edit_scope(&mut self, cx: &mut Context<Self>) -> Option<Attachment> {
-        if self.models.core.read(cx).link().state == crate::dto::LinkState::Up
-            && let Some(scope) = self.displayed_on.as_ref().filter(|scope| self.still_displayed_on(scope))
-        {
-            return Some(scope.clone());
-        }
-        self.error = Some(Attachment::CHANGED.into());
-        cx.notify();
-        None
-    }
-
-    /// The name typed, made an account of the CLI chosen, and its sign-in
-    /// opened over this window, as the page's store did: a fresh folder has
-    /// no login, and the CLI's own login run in it is what puts one there.
-    /// The account signed in is the one the core says it made, and only on
-    /// the very folder it made (`Made::id`): one put in its place meanwhile,
-    /// or the root led elsewhere, gets no login.
-    pub fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.add_name.read(cx).value().trim().to_string();
-        if name.is_empty() || self.creating || self.changing_root {
-            return;
-        }
-        let Some(scope) = self.current() else { return };
-        self.creating = true;
-        cx.notify();
-        let field = self.add_name.clone();
-        let provider = self.add_provider;
-        let answer = scope.call(cmd::CREATE_ACCOUNT, json!({ "provider": provider, "name": name }));
-        // The workspace lists the accounts again itself, this window open or not.
-        let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
-        cx.spawn_in(window, async move |this, cx| {
-            let got = answer.await;
-            let _ = this.update_in(cx, |v, window, cx| {
-                if !v.still_displayed_on(&scope) {
-                    return;
-                }
-                v.creating = false;
-                match got {
-                    Ok(made) => {
-                        v.error = None;
-                        field.update(cx, |f, cx| f.set_value("", window, cx));
-                        v.load(cx);
-                        match serde_json::from_value::<Made>(made) {
-                            Ok(Made { account, id }) => {
-                                // A new account's numbers are its own: none
-                                // kept of one that had its name before.
-                                v.models.status.update(cx, |s, cx| s.forget_usage(&account.path, cx));
-                                v.open_login(scope, account, Some(id), window, cx);
-                            }
-                            Err(e) => log::warn!("accounts: the new account's answer is not one: {e}"),
-                        }
-                    }
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn start_rename(&mut self, a: Account, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_root || self.mutating_account || self.choice.is_some() {
-            return;
-        }
-        if let Some(why) = self.models.workspace.read(cx).list_wait() {
-            self.error = Some(why);
-            cx.notify();
-            return;
-        }
-        let Some(scope) = self.current() else { return };
-        let named = ask::<Identity>(&scope, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
-        let field = cx.new(|cx| InputState::new(window, cx).default_value(a.name.clone()));
-        cx.subscribe_in(&field, window, |this, _, e: &InputEvent, _, cx| {
-            if matches!(e, InputEvent::PressEnter { .. }) {
-                this.commit_rename(cx);
-            }
-        })
-        .detach();
-        field.update(cx, |f, cx| f.focus(window, cx));
-        self.renaming = Some(Rename { account: a, field: field.clone(), identity: None, scope });
-        cx.spawn(async move |this, cx| {
-            let result = named.await;
-            let _ = this.update(cx, |v, cx| {
-                let Some(rename) = v.renaming.as_mut().filter(|rename| rename.field == field) else { return };
-                match result {
-                    Ok(id) if id.path == rename.account.path => rename.identity = Some(id),
-                    Ok(_) => {
-                        v.renaming = None;
-                        v.error = Some("The account folder has changed. Open the account again.".into());
-                    }
-                    Err(e) => {
-                        v.renaming = None;
-                        v.error = Some(e);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Renames the account's folder; every chat on it follows (the core's).
-    pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
-        if self.renaming.as_ref().is_none_or(|rename| rename.identity.is_none()) {
-            return;
-        }
-        let Some(Rename { account, field, identity: Some(id), scope }) = self.renaming.take() else { return };
-        let to = field.read(cx).value().trim().to_string();
-        cx.notify();
-        if to.is_empty() || to == account.name {
-            return;
-        }
-        self.rename_on(scope, &account, &to, &id, cx);
-    }
-
-    /// The chats on it follow, as the page's store does: the workspace
-    /// renames and has them follow (`rename_account_on_host`), so they do
-    /// even when this window is closed before the answer; here only what
-    /// it said is shown. Not before the chat list has come, which would
-    /// put the old name back.
-    #[cfg(test)]
-    pub(crate) fn rename(&mut self, a: &Account, to: &str, id: &Identity, cx: &mut Context<Self>) {
-        self.rename_on(Attachment::capture(&self.models.host), a, to, id, cx);
-    }
-
-    /// Delete...: the account's folder named first (`account_identity`),
-    /// its path and its identity on the drive; the question asks of that one.
-    /// Not before the chat list has come: the question names the chats on it.
-    pub fn ask_delete_of(&mut self, a: Account, cx: &mut Context<Self>) {
-        if self.changing_root || self.mutating_account {
-            return;
-        }
-        if let Some(why) = self.models.workspace.read(cx).list_wait() {
-            self.error = Some(why);
-            cx.notify();
-            return;
-        }
-        let Some(scope) = self.current() else { return };
-        let named = ask::<Identity>(&scope, cmd::ACCOUNT_IDENTITY, json!({ "provider": a.provider, "name": a.name }));
-        let request = self.root_request;
-        cx.spawn(async move |this, cx| {
-            let got = named.await;
-            let _ = this.update(cx, |v, cx| {
-                if !v.still_displayed_on(&scope) || v.root_request != request || v.changing_root || v.mutating_account {
-                    return;
-                }
-                match got {
-                    Ok(id) if id.path == a.path => v.deleting = Some((a, id, scope)),
-                    Ok(_) => v.error = Some("The account folder has changed. Open the account again.".into()),
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// The yes: deleted only while the folder is still the one the question
-    /// named (`delete_account_checked`).
-    #[cfg(test)]
-    pub(crate) fn delete(&mut self, a: &Account, id: &Identity, cx: &mut Context<Self>) {
-        self.delete_on(&Attachment::capture(&self.models.host), a, id, cx);
-    }
-
-    fn delete_on(&mut self, scope: &Attachment, a: &Account, id: &Identity, cx: &mut Context<Self>) {
-        if !self.still_displayed_on(scope) || self.changing_root || self.mutating_account {
-            return;
-        }
-        if let Some(why) = self.models.workspace.read(cx).list_wait() {
-            self.error = Some(why);
-            cx.notify();
-            return;
-        }
-        let args = json!({ "provider": a.provider, "name": a.name, "path": id.path, "id": id.id });
-        let answer = scope.call(cmd::DELETE_ACCOUNT_CHECKED, args);
-        let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
-        self.mutation(answer, cx);
-    }
-
-    fn mutation(&mut self, answer: Answer, cx: &mut Context<Self>) {
-        let Some(scope) = self.current() else { return };
-        self.mutating_account = true;
-        cx.spawn(async move |this, cx| {
-            let result = answer.await;
-            let _ = this.update(cx, |v, cx| {
-                if !v.still_displayed_on(&scope) {
-                    return;
-                }
-                v.mutating_account = false;
-                v.error = result.err();
-                if v.error.is_none() {
-                    v.load(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub fn set_parent(&mut self, p: Provider, parent: Option<String>, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.run(cmd::SET_SETTINGS_PARENT, json!({ "provider": p, "parent": parent }), cx, |v, value, _| {
-            v.sync = serde_json::from_value(value).ok();
-        });
-    }
-
-    pub fn set_sync_on_start(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.run(cmd::SET_SETTINGS_SYNC_ON_START, json!({ "on": on }), cx, |v, value, _| {
-            v.sync = serde_json::from_value(value).ok();
-        });
-    }
-
-    /// Copies the parent's settings onto the others of its CLI now.
-    pub fn sync_now(&mut self, p: Provider, cx: &mut Context<Self>) {
-        if self.syncing.is_some() {
-            return;
-        }
-        let Some(scope) = self.edit_scope(cx) else { return };
-        self.syncing = Some(p);
-        let answer = ask::<SyncReport>(&scope, cmd::SYNC_SETTINGS_NOW, json!({ "provider": p }));
-        cx.spawn(async move |this, cx| {
-            let got = answer.await;
-            let _ = this.update(cx, |v, cx| {
-                if !v.still_displayed_on(&scope) {
-                    return;
-                }
-                v.syncing = None;
-                v.sync_note.insert(p, got.map_or_else(|e| e, |r| r.said()));
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Sign in: the account's CLI login in a terminal over this window.
-    pub fn sign_in(&mut self, a: Account, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(scope) = self.current() {
-            self.open_login(scope, a, None, window, cx);
-        }
-    }
-
-    /// The login of `a`; `bound`, the identity its folder must still have
-    /// where it is the one just made.
-    fn open_login(&mut self, scope: Attachment, a: Account, bound: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login.is_some() || self.checking_login || scope.ensure_current().is_err() {
-            return;
-        }
-        if self.native() {
-            self.start_login(scope, a, bound, None, window, cx);
-            return;
-        }
-        self.checking_login = true;
-        cx.spawn_in(window, async move |this, cx| {
-            let offer = paste::before_login(&scope, &a, bound.as_deref()).await;
-            let _ = this.update_in(cx, |v, window, cx| {
-                v.checking_login = false;
-                if v.still_displayed_on(&scope) {
-                    let bound = bound.or_else(|| offer.as_ref().map(|(id, _)| id.clone()));
-                    let offer = offer.and_then(|(id, eligible)| eligible.then_some(id));
-                    v.start_login(scope, a, bound, offer, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn start_login(
-        &mut self,
-        scope: Attachment,
-        a: Account,
-        bound: Option<String>,
-        offer: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.login_offer = offer;
-        let models = self.models.clone();
-        let login = cx.new(|cx| LoginWindow::new(models, scope, a, bound, window, cx));
-        let sub = cx.subscribe(&login, |this, _, _: &Closed, cx| this.login_closed(cx));
-        self.login = Some((login, sub));
-        cx.notify();
-    }
-
-    /// The sign-in window is done (the CLI exited, or it was closed): the
-    /// accounts are listed again, and the account's limits asked past the
-    /// cache, as its sign-in state may have changed.
-    fn login_closed(&mut self, cx: &mut Context<Self>) {
-        let Some((login, _)) = self.login.take() else { return };
-        let (account, scope) = (login.read(cx).account().clone(), login.read(cx).scope());
-        login.update(cx, |l, cx| l.end(cx));
-        self.load(cx);
-        self.ask_limits_on(scope.clone(), &account, true, cx);
-        if let Some(id) = self.login_offer.take() {
-            let offer = paste::after_login(&scope, &account, &id);
-            cx.spawn(async move |this, cx| {
-                if offer.await == Ok(true) {
-                    let _ = this.update(cx, |v, cx| {
-                        if v.still_displayed_on(&scope) {
-                            v.paste_offer = Some(account);
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
-    /// Whether the sign-in terminal has the keyboard: Esc is then the CLI's,
-    /// not this window's.
-    pub fn login_has_keyboard(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.login.as_ref().is_some_and(|(l, _)| l.read(cx).terminal_has_keyboard(window, cx))
-    }
-
-    fn open_editor(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.changing_root || self.mutating_account {
-            return;
-        }
-        let Some(host) = self.current() else { return };
-        let p = self.models.shell.read(cx).palette();
-        let close = self.act(cx, Self::close_editor);
-        self.editor = Some(cx.new(|cx| ConfigEditor::new(host, account, close, p, window, cx)));
-        cx.notify();
-    }
-
-    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| e.update(cx, |e, cx| e.may_close(window, cx))) {
-            self.editor = None;
-            self.focus.focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    /// The account's hooks, in Library in this window's place.
-    fn open_hooks(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_root || self.mutating_account {
-            return;
-        }
-        let Some(host) = self.current() else { return };
-        let account = crate::library::AccountRef { provider: account.provider, name: account.name };
-        crate::panels::open_account_hooks(host.target().clone(), account, window, cx);
-    }
-
-    fn change_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let scope = Attachment::capture(&self.models.host);
-        if scope.session_paths().is_guest() || !self.can_change_root(cx) {
-            return;
-        }
-        let pick = Pick { kind: PickKind::Folder, title: Some("The accounts folder".into()), start: None, filters: Vec::new() };
-        let picked = self.models.host.pick(pick, Some(window));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = picked.await;
-            let _ = this.update(cx, |v, cx| match result {
-                _ if scope.ensure_current().is_err() => {}
-                Ok(Some(path)) => v.set_root_on(&scope, path.to_string_lossy().into_owned(), cx),
-                Ok(None) => {}
-                Err(e) => {
-                    v.root_error = Some(e);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn can_change_root(&self, cx: &gpui::App) -> bool {
-        self.native()
-            && !self.changing_root
-            && !self.creating
-            && !self.mutating_account
-            && self.editor.as_ref().is_none_or(|editor| !editor.read(cx).saving())
-    }
-
-    pub(crate) fn set_root(&mut self, path: String, cx: &mut Context<Self>) {
-        self.set_root_on(&Attachment::capture(&self.models.host), path, cx);
-    }
-
-    fn set_root_on(&mut self, scope: &Attachment, path: String, cx: &mut Context<Self>) {
-        if !self.still_displayed_on(scope) || !self.can_change_root(cx) {
-            return;
-        }
-        self.root_request += 1;
-        self.renaming = None;
-        self.deleting = None;
-        self.editor = None;
-        self.menu = None;
-        self.changing_root = true;
-        let scope = scope.clone();
-        let answer = scope.call(cmd::SET_ACCOUNTS_ROOT, json!({ "path": path }));
-        let answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
-        cx.spawn(async move |this, cx| {
-            let result = answer.await.and_then(|value| serde_json::from_value::<AccountsRoot>(value).map_err(|e| e.to_string()));
-            let _ = this.update(cx, |v, cx| {
-                if !v.still_displayed_on(&scope) {
-                    return;
-                }
-                v.changing_root = false;
-                match result {
-                    Ok(root) => {
-                        v.error = None;
-                        v.root_error = None;
-                        v.root = Some(root);
-                        v.accounts = None;
-                        v.load(cx);
-                        v.load_sync(cx);
-                    }
-                    Err(e) => v.root_error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-}
-
-impl Render for AccountsPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.models.shell.read(cx).palette();
-        let tips = ui::tips_on(window);
-        let close = self.act(cx, |v, window, cx| {
-            if v.may_close(window, cx) {
-                v.close(cx);
-            }
-        });
-        let mut rows = Vec::new();
-        if let Some(account) = &self.paste_offer {
-            rows.push(self.paste_offer_row(account, &p, cx));
-        }
-        rows.extend(self.target_row(&p, tips, cx));
-        if let Some(row) = self.offline_row(&p, cx) {
-            rows.push(row);
-        } else {
-            rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
-            if let Some(e) = &self.error {
-                let paths = self.models.host.session_paths();
-                rows.push(div().child(ui::alert(&p, Tone::Trouble, paths.display_message(e).into_owned()).id("accounts-error").tip(
-                    tips && paths.is_guest(),
-                    &p,
-                    vec![paths.full_display(e).into_owned().into()],
-                )));
-            }
-            if self.native() {
-                let other = self.other_blocks();
-                if !other.is_empty() {
-                    rows.push(heading(&p, "Agent blocks without a local account"));
-                    rows.push(ui::note(&p, "Clearing a block lets agents use this provider and account name on every target."));
-                    for (i, (provider, name)) in other.into_iter().enumerate() {
-                        let key = format!("{}/{}", provider.key(), name);
-                        let clear = self.act_on_display(cx, move |v, _, cx| v.set_access(provider, &name, true, cx));
-                        rows.push(ui::row(
-                            &p,
-                            key,
-                            None,
-                            ui::button(&format!("accounts-unblock-{i}"), &p, "Clear block", !self.changing_root, clear),
-                        ));
-                    }
-                }
-            }
-            match &self.accounts {
-                None => rows.push(ui::note(&p, "Reading the accounts...")),
-                Some(accounts) => {
-                    for provider in Provider::ALL {
-                        let mine: Vec<_> = accounts.iter().enumerate().filter(|(_, a)| a.provider == provider).collect();
-                        let n = mine.len();
-                        rows.push(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(u(8.))
-                                .pt(u(6.))
-                                .child(badge(&p, provider))
-                                .child(format!("{n} {}", if n == 1 { "account" } else { "accounts" })),
-                        );
-                        rows.extend(mine.iter().map(|(i, a)| self.account(*i, a, &p, tips, cx)));
-                        rows.push(self.shared(provider, n, &p, tips, cx));
-                    }
-                }
-            }
-            if self.native() {
-                rows.push(heading(&p, "Accounts folder"));
-                rows.push(self.folder(&p, tips, cx));
-            } else {
-                let name = crate::target_name(&self.models.host.binding().target, cx);
-                rows.push(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(u(10.))
-                        .child(ui::note(&p, "Sign-in and account files stay in this environment. Manage agent access on This PC."))
-                        .children(name.map(|name| self.open_page("accounts-environment", name, &p, cx))),
-                );
-            }
-        }
-        // The menu is deferred past the scroll mask. Dismiss it when the
-        // panel scrolls so it cannot stay over an unrelated row.
-        let scroll = self.scroll.clone();
-        let menu_open = self.menu.is_some();
-        let area = div().flex_1().min_h_0().flex().flex_col().gap(u(6.)).p(u(10.)).children(rows);
-        let dismiss_menu = self.act(cx, |v, _, cx| {
-            v.menu = None;
-            cx.notify();
-        });
-        let scroll_area = div()
-            .id("accounts-body")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .on_scroll(move |_, window, cx| {
-                if menu_open {
-                    dismiss_menu(window, cx);
-                }
-            })
-            .child(ui::scroll("accounts-scroll", &p, area).tracked(&scroll));
-        let frame = ui::frame(&p, "accounts", "Accounts", u(1100.), close, scroll_area).h(u(900.)).relative().track_focus(&self.focus);
-        frame
-            .children(self.choice.as_ref().map(|q| self.selector_question(q, &p, cx)))
-            .children(self.deleting.clone().map(|(a, id, scope)| self.question(a, id, scope, cx).render(&p, "accounts-ask")))
-            .children(self.login.as_ref().map(|(login, _)| login.clone()))
-            .children(self.editor.clone())
-            .children(self.paste.clone())
-    }
-}
-
-fn heading(p: &Palette, title: &'static str) -> Div {
-    div().flex_none().pt(u(4.)).px(u(4.)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child(title)
-}
-
-impl AccountsPanel {
-    fn add_row(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let empty = self.add_name.read(cx).value().trim().is_empty();
-        let chosen = self.add_provider;
-        let ready = !self.creating && !self.changing_root;
-        ui::card(p).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(u(8.))
-                .child(ui::segmented(
-                    "accounts-add-cli",
-                    p,
-                    Provider::ALL
-                        .iter()
-                        .map(|&prov| {
-                            (
-                                SharedString::from(prov.label()),
-                                prov == chosen,
-                                self.act(cx, move |v, _, cx| {
-                                    v.add_provider = prov;
-                                    cx.notify();
-                                }),
-                            )
-                        })
-                        .collect(),
-                    ready,
-                ))
-                .child(div().w(u(240.)).max_w_full().child(ui::field(p, &self.add_name, ready)))
-                .child(ui::note(p, format!("Created under {}/<name>. You sign in next.", provider_dir(chosen))).flex_1().min_w(u(116.)))
-                .child(ui::primary(
-                    "accounts-create",
-                    p,
-                    if self.creating { "Adding..." } else { "Add account" },
-                    ready && !empty,
-                    self.act_on_display(cx, |v, window, cx| v.create(window, cx)),
-                )),
-        )
-    }
-
-    fn account(&self, i: usize, a: &Account, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let limits = self.limits.get(&a.path);
-        let refreshing = self.refreshing.contains_key(&a.path);
-        let (dot, state) = match limits {
-            _ if a.blocked.is_some() => (p.error, "Blocked".to_owned()),
-            None | Some(LimitsState::Loading) => (p.muted(), "Loading...".to_owned()),
-            Some(LimitsState::Failed(_)) => (p.error, "Limits unavailable".to_owned()),
-            Some(LimitsState::Got(l)) if !l.signed_in => (p.error, "Not signed in".to_owned()),
-            Some(LimitsState::Got(l)) => {
-                let state = [l.plan.as_deref(), l.email.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                (usage_color(p, l.worst()), state)
-            }
-        };
-        let signed_out = matches!(limits, Some(LimitsState::Got(l)) if !l.signed_in);
-        let needs_login = signed_out || a.blocked.is_some() || matches!(limits, Some(LimitsState::Failed(_)));
-        let rename_row = self.renaming.as_ref().filter(|rename| rename.account.path == a.path).map(|rename| {
-            div()
-                .flex()
-                .flex_wrap()
-                .min_w_0()
-                .items_center()
-                .gap(u(6.))
-                .child(div().w(u(200.)).max_w_full().child(ui::field(p, &rename.field, true)))
-                .child(ui::primary(
-                    &format!("accounts-rename-ok-{i}"),
-                    p,
-                    "Rename",
-                    rename.identity.is_some(),
-                    self.act_on_display(cx, |v, _, cx| v.commit_rename(cx)),
-                ))
-                .child(ui::button(
-                    &format!("accounts-rename-cancel-{i}"),
-                    p,
-                    "Cancel",
-                    true,
-                    self.act(cx, |v, _, cx| {
-                        v.renaming = None;
-                        cx.notify();
-                    }),
-                ))
-        });
-        let identity = div()
-            .flex()
-            .items_center()
-            .gap(u(6.))
-            .flex_1()
-            .min_w(u(225.))
-            .max_w_full()
-            .child(ui::dot(p, dot, 10.))
-            .child(badge(p, a.provider))
-            .child(label(format!("account-name-{i}"), p, a.name.clone(), false, tips).font_weight(FontWeight::BOLD).max_w(u(150.)))
-            .child(label(format!("account-state-{i}"), p, state, false, tips).text_color(p.text_dim).flex_1())
-            .children(match limits {
-                Some(LimitsState::Got(l)) if l.signed_in && a.blocked.is_none() && l.worst() >= 0.7 => {
-                    Some(ui::badge(p, Some(dot), "Limit near"))
-                }
-                _ => None,
-            });
-        let enabled = !self.changing_root && !self.mutating_account;
-        let paste = a.clone();
-        let (rename, refresh, delete, sign_in, edit, hooks) = (a.clone(), a.clone(), a.clone(), a.clone(), a.clone(), a.clone());
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(u(4.))
-            .children(needs_login.then(|| {
-                ui::primary(
-                    &format!("accounts-signin-{i}"),
-                    p,
-                    "Sign in",
-                    enabled && self.login.is_none() && !self.checking_login,
-                    self.act_on_display(cx, move |v, window, cx| v.sign_in(sign_in.clone(), window, cx)),
-                )
-            }))
-            .child(ui::button(
-                &format!("accounts-rename-{i}"),
-                p,
-                "Rename...",
-                enabled && self.renaming.is_none(),
-                self.act_on_display(cx, move |v, window, cx| v.start_rename(rename.clone(), window, cx)),
-            ))
-            .children((!signed_out || a.blocked.is_some()).then(|| {
-                ui::button(
-                    &format!("accounts-refresh-{i}"),
-                    p,
-                    if refreshing { "Refreshing..." } else { "Refresh" },
-                    enabled && !refreshing,
-                    self.act_on_display(cx, move |v, _, cx| {
-                        v.load_blocked(cx);
-                        v.ask_limits(&refresh, true, cx);
-                    }),
-                )
-            }))
-            .child(ui::button(
-                &format!("accounts-edit-{i}"),
-                p,
-                "Edit settings",
-                enabled,
-                self.act_on_display(cx, move |v, window, cx| v.open_editor(edit.clone(), window, cx)),
-            ))
-            .child(
-                ui::button(
-                    &format!("accounts-hooks-{i}"),
-                    p,
-                    "Hooks",
-                    enabled,
-                    self.act_on_display(cx, move |v, window, cx| v.open_hooks(hooks.clone(), window, cx)),
-                )
-                .tip(tips, p, vec!["Opens Library on this account's hooks".into()]),
-            )
-            .child(ui::button(
-                &format!("accounts-paste-{i}"),
-                p,
-                "Paste from...",
-                enabled,
-                self.act_on_display(cx, move |v, window, cx| v.open_paste(paste.clone(), window, cx)),
-            ))
-            .child(
-                Button::new(format!("accounts-delete-{i}"), "Delete...")
-                    .danger()
-                    .enabled(enabled)
-                    .on_click_rc(self.act_on_display(cx, move |v, _, cx| v.ask_delete_of(delete.clone(), cx)))
-                    .render(p),
-            );
-        let mut card = ui::card(p)
-            .child(div().flex().flex_wrap().justify_between().items_center().gap(u(6.)).child(identity).child(actions))
-            .children(rename_row);
-        if let Some(block) = &a.blocked {
-            let text = chrono::DateTime::from_timestamp_millis(block.last_seen_at_ms).map_or_else(
-                || block.reason.clone(),
-                |at| format!("{} Last seen {}.", block.reason, at.with_timezone(&chrono::Local).format("%b %-d, %Y at %-I:%M %p")),
-            );
-            card = card.child(ui::alert(p, Tone::Trouble, text));
-        } else if let Some(LimitsState::Got(l)) = limits {
-            if l.have_usage {
-                card = card.children(l.windows.iter().enumerate().map(|(n, w)| limit_bar(p, &format!("accounts-limit-{i}-{n}"), w, tips)));
-            }
-            if l.signed_in {
-                card = card.children(l.usage_note().map(|why| ui::note(p, why)));
-            }
-            card = card.children(l.refresh_error.as_ref().map(|e| ui::alert(p, Tone::Trouble, e.clone())));
-        } else if let Some(LimitsState::Failed(e)) = limits {
-            card = card.child(ui::alert(p, Tone::Trouble, e.clone()));
-        }
-        if !self.native() {
-            return card;
-        }
-        let may = self.agents_may(a);
-        let toggle = a.clone();
-        card.children(matches!(limits, Some(LimitsState::Got(l)) if l.signed_in && a.blocked.is_none()).then(|| ui::fade(p))).child(
-            ui::row(
-                p,
-                "Agents may spawn sessions on this account",
-                Some(if !may && (signed_out || a.blocked.is_some()) {
-                    "Allow agents on this name across all targets. Local sign-in and limits stay the same.".into()
-                } else if signed_out {
-                    "Sign in to let this account start sessions.".into()
-                } else if cx.global::<crate::Targets>().0.len() == 1 {
-                    "Off keeps helpers and leads off this account. Your own chats are unaffected.".into()
-                } else {
-                    "Off blocks helpers and leads on this provider and account name on every target. Your chats are unaffected.".into()
-                }),
-                ui::check(
-                    &format!("accounts-agents-{i}"),
-                    p,
-                    "",
-                    may && !signed_out,
-                    enabled && self.blocked.is_some() && (!may || (!signed_out && a.blocked.is_none())),
-                    self.act_on_display(cx, move |v, _, cx| {
-                        let now = v.agents_may(&toggle);
-                        v.set_agents_may(&toggle, !now, cx);
-                    }),
-                ),
-            ),
-        )
-    }
-
-    fn shared(&self, prov: Provider, count: usize, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let ready = count >= 2 && self.sync.is_some() && self.syncing.is_none() && !self.changing_root;
-        let parent = self.sync.as_ref().and_then(|state| state.parent(prov)).map(str::to_owned);
-        let id = format!("accounts-parent-{}", prov.key());
-        let open = self.menu.as_deref() == Some(id.as_str()) && ready;
-        let mut items = vec![DropItem {
-            label: "No parent".into(),
-            chosen: parent.is_none(),
-            enabled: true,
-            group: None,
-            pick: self.act_on_display(cx, move |v, _, cx| v.set_parent(prov, None, cx)),
-        }];
-        items.extend(self.accounts.iter().flatten().filter(|a| a.provider == prov).map(|a| {
-            let name = a.name.clone();
-            DropItem {
-                label: name.clone().into(),
-                chosen: parent.as_deref() == Some(name.as_str()),
-                enabled: true,
-                group: None,
-                pick: self.act_on_display(cx, move |v, _, cx| v.set_parent(prov, Some(name.clone()), cx)),
-            }
-        }));
-        let face = parent.as_deref().unwrap_or("No parent");
-        let toggle = id.clone();
-        let syncing = self.syncing == Some(prov);
-        let chooser = Dropdown {
-            id,
-            face: face.into(),
-            open,
-            enabled: ready,
-            width: u(120.),
-            items,
-            on_toggle: self.act(cx, move |v, _, cx| {
-                v.menu = if v.menu.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) };
-                cx.notify();
-            }),
-            on_close: self.act(cx, |v, _, cx| {
-                v.menu = None;
-                cx.notify();
-            }),
-        }
-        .render_fitted(p, u(280.), tips);
-        let copy = match prov {
-            Provider::Claude => "Copies the parent's settings.json to other Claude Code accounts. Logins stay each account's own.",
-            Provider::Codex => {
-                "Copies the parent's config.toml to other Codex accounts that have valid settings. Logins, trusted projects, and hooks stay each account's own."
-            }
-        };
-        let on = self.sync.as_ref().is_some_and(|state| state.on_start);
-        let controls = div()
-            .flex()
-            .flex_col()
-            .opacity(if ready { 1. } else { 0.55 })
-            .child(ui::row(
-                p,
-                "Copy settings from a parent account",
-                Some(format!("{copy} Sync now replaces settings unique to the other accounts.").into()),
-                div().flex().items_center().gap(u(6.)).child(chooser).child(ui::button(
-                    &format!("accounts-sync-{}", prov.key()),
-                    p,
-                    if syncing { "Syncing..." } else { "Sync now" },
-                    ready && parent.is_some(),
-                    self.act_on_display(cx, move |v, _, cx| v.sync_now(prov, cx)),
-                )),
-            ))
-            .child(ui::fade(p))
-            .child(ui::row(
-                p,
-                "Copy on every start",
-                Some("Applies to both providers when a parent is set.".into()),
-                ui::check(
-                    &format!("accounts-sync-on-start-{}", prov.key()),
-                    p,
-                    "",
-                    on,
-                    ready && parent.is_some(),
-                    self.act_on_display(cx, move |v, _, cx| v.set_sync_on_start(!on, cx)),
-                ),
-            ));
-        ui::card(p)
-            .child(div().px(u(10.)).font_weight(FontWeight::BOLD).child(format!("{} · shared settings", prov.label())))
-            .children((count < 2).then(|| {
-                let text = if count == 1 {
-                    format!("Only one {} account. Add a second account to choose a parent.", prov.label())
-                } else {
-                    format!("Add two {} accounts to choose a parent.", prov.label())
-                };
-                div().rounded(u(ui::R_WELL)).bg(p.well).shadow(ui::sunk(p)).px(u(10.)).py(u(6.)).child(ui::note(p, text))
-            }))
-            .child(controls)
-            .children(self.sync_note.get(&prov).map(|n| ui::note(p, n.clone()).px(u(10.))))
-    }
-
-    fn folder(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let ready = self.can_change_root(cx) && !self.models.host.session_paths().is_guest();
-        let path = self.root.as_ref().map_or_else(
-            || if self.root_error.is_some() { "Accounts folder unavailable" } else { "Reading the accounts folder..." },
-            |r| r.path.as_str(),
-        );
-        let paths = self.models.host.session_paths();
-        ui::card(p).children(self.root_error.as_ref().map(|error| {
-            ui::alert(p, Tone::Trouble, paths.display_message(error).into_owned())
-                .id("accounts-root-error").tip(tips && paths.is_guest(), p, vec![paths.full_display(error).into_owned().into()])
-        })).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(u(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(super::path_label("accounts-root-path", p, paths, path, tips))
-                        .child(ui::note(
-                            p,
-                            "Claude Code accounts live under anthropic/, Codex accounts under openai/. Move your account folders before changing the location. Running sessions keep their paths.",
-                        )),
-                )
-                .child(ui::button("accounts-root-change", p, "Change...", ready, self.act(cx, Self::change_root)))
-                .child(ui::button(
-                    "accounts-root-default",
-                    p,
-                    "Default",
-                    ready && self.root.as_ref().is_some_and(|r| !r.is_default),
-                    self.act(cx, |v, _, cx| v.set_root(String::new(), cx)),
-                )),
-        )
-    }
-    fn question(&self, a: Account, id: Identity, scope: Attachment, cx: &Context<Self>) -> Confirm {
-        Confirm {
-            title: crate::target_text(scope.target(), "Delete account".into(), cx).into(),
-            body: self.question_text(&a, &id, cx).into(),
-            yes: "Delete".into(),
-            danger: true,
-            on_yes: self.act_on_display(cx, move |v, _, cx| {
-                if !v.deleting.as_ref().is_some_and(|(current, identity, _)| current == &a && identity == &id) {
-                    return;
-                }
-                v.deleting = None;
-                v.delete_on(&scope, &a, &id, cx);
-            }),
-            on_no: self.act(cx, |v, _, cx| {
-                v.deleting = None;
-                cx.notify();
-            }),
-        }
-    }
-
-    /// What the question says: the folder, and the chats set to the account,
-    /// which have nowhere to start once it is gone.
-    fn question_text(&self, a: &Account, id: &Identity, cx: &gpui::App) -> String {
-        let mut text = format!(
-            "Deletes the folder {} and the login stored in it. Nothing signs you out anywhere else, and nothing here can bring it back.",
-            self.models.host.session_paths().full_display(&id.path)
-        );
-        let chats = self.models.workspace.read(cx).chats_on(a.provider.into(), &a.name);
-        if !chats.is_empty() {
-            const NAMED: usize = 5;
-            let named: Vec<&str> = chats.iter().take(NAMED).map(String::as_str).collect();
-            let more = chats.len().saturating_sub(NAMED);
-            text += &format!(
-                " Chats are still set to this account, and have nowhere to start until you point them at another one: {}{}.",
-                named.join(", "),
-                if more > 0 { format!(" and {more} more") } else { String::new() }
-            );
-        }
-        text
-    }
-
-    /// The name field of an account to add, filled in (the driver's).
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub(crate) fn add_field_value(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_name.update(cx, |f, cx| f.set_value(name.to_owned(), window, cx));
-    }
-
-    /// For the tests: whether a Refresh of the account at `path` runs.
-    #[cfg(test)]
-    pub fn refreshing(&self, path: &str) -> bool {
-        self.refreshing.contains_key(path)
-    }
-
-    /// For the tests: the name field of an account to add.
-    #[cfg(test)]
-    pub fn add_field(&self) -> Entity<InputState> {
-        self.add_name.clone()
-    }
-
-    /// For the tests: the account whose deletion asks.
-    #[cfg(test)]
-    pub fn asking_delete(&self) -> Option<&Account> {
-        self.deleting.as_ref().map(|(a, _, _)| a)
-    }
-
-    /// Delete... on the `i`th account: its deletion asks first.
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn ask_delete(&mut self, i: usize, cx: &mut Context<Self>) {
-        if let Some(a) = self.accounts.as_ref().and_then(|a| a.get(i)).cloned() {
-            self.ask_delete_of(a, cx);
-        }
-    }
-
-    /// The add form open, as Add account opens it (the driver's).
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_name.update(cx, |f, cx| f.focus(window, cx));
-        cx.notify();
-    }
-
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn edit_nth(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.accounts.as_ref().and_then(|a| a.get(i)).cloned() {
-            self.open_editor(a, window, cx);
-        }
-    }
-
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn editor_drive(&mut self, verb: &str, rest: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.editor.as_ref().is_some_and(|editor| editor.update(cx, |e, cx| e.drive(verb, rest, window, cx)))
-    }
-
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn hooks_nth(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let account = self.accounts.as_ref().and_then(|accounts| accounts.get(i).cloned());
-        account.map(|account| self.open_hooks(account, window, cx)).is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn editor_state(&self, cx: &gpui::App) -> Option<(String, bool, bool, bool)> {
-        self.editor.as_ref().map(|editor| editor.read(cx).test_state(cx))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rename_field(&self) -> Option<Entity<InputState>> {
-        self.renaming.as_ref().map(|rename| rename.field.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn root_state(&self, cx: &gpui::App) -> (bool, Option<&str>) {
-        (self.can_change_root(cx), self.root_error.as_deref())
-    }
-
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn open_parent_menu(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut row = 2 + usize::from(self.error.is_some()) + usize::from(cx.global::<crate::Targets>().0.len() > 1);
-        let blocks = self.other_blocks().len();
-        if blocks > 0 {
-            row += 2 + blocks;
-        }
-        for prov in Provider::ALL {
-            row += 1 + self.accounts.iter().flatten().filter(|a| a.provider == prov).count();
-            if id == format!("accounts-parent-{}", prov.key()) {
-                self.scroll.scroll_to_top_of_item(row);
-                self.menu = Some(id.to_owned());
-                cx.notify();
-                return;
-            }
-            row += 1;
-        }
-    }
-
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub(crate) fn rename_to(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(rename) = &self.renaming {
-            rename.field.update(cx, |f, cx| f.set_value(name.to_owned(), window, cx));
-            self.commit_rename(cx);
-        }
-    }
-
-    #[cfg(luna_test)]
-    pub(crate) fn account_state(&self, cx: &gpui::App) -> String {
-        let target = crate::target_name(&self.models.host.binding().target, cx).unwrap_or("Removed");
-        let ready = self.renaming.as_ref().is_some_and(|r| r.identity.is_some());
-        // Only the isolated fake CLI acceptance run needs account names.
-        let names = if std::env::var_os("LUNA_FAKE_CLI").is_some() {
-            self.accounts.iter().flatten().map(|a| format!("{}/{}", a.provider.key(), a.name)).collect::<Vec<_>>().join(",")
-        } else {
-            String::new()
-        };
-        if self.models.host.session_paths().is_guest() && std::env::var("LUNA_TEST_PROVIDER_PROBE").as_deref() == Ok(target) {
-            let fixture = |a: &Account| a.name == format!("acceptance-{}", a.provider.key());
-            let count = self.accounts.as_ref().filter(|list| list.iter().all(fixture)).map(Vec::len);
-            let deleting = self.deleting.as_ref().is_some_and(|(a, _, _)| fixture(a));
-            return format!("target {target} probe {count:?} deleting {deleting}");
-        }
-        format!("target {target} accounts [{names}] rename-ready {ready}")
-    }
-
-    /// The `i`th account's name in edit, as its Rename starts it (the driver's).
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn rename_nth(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.accounts.as_ref().and_then(|a| a.get(i)).cloned() {
-            self.start_rename(a, window, cx);
-        }
-    }
-
-    /// Sign in on the `i`th account, as its button does (the driver's).
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn sign_in_nth(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.accounts.as_ref().and_then(|a| a.get(i)).cloned() {
-            self.sign_in(a, window, cx);
-        }
-    }
-
-    /// What the Delete question says, while one is up.
-    #[cfg(test)]
-    pub fn asking_text(&self, cx: &gpui::App) -> Option<String> {
-        self.deleting.as_ref().map(|(a, id, _)| self.question_text(a, id, cx))
-    }
-
-    /// The sign-in window's session and its phase, for the driver's `panels`.
-    #[cfg(luna_test)]
-    pub fn login_state(&self, cx: &gpui::App) -> Option<String> {
-        self.login.as_ref().map(|(l, _)| l.read(cx).state(cx))
-    }
-
-    /// The sign-in window up, for the tests.
-    #[cfg(test)]
-    pub fn login(&self) -> Option<Entity<LoginWindow>> {
-        self.login.as_ref().map(|(l, _)| l.clone())
-    }
-
-    /// The question up answered yes, as its button does (the driver's).
-    #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn answer_yes(&mut self, cx: &mut Context<Self>) {
-        if let Some((a, id, scope)) = self.deleting.take() {
-            self.delete_on(&scope, &a, &id, cx);
-        }
-    }
-}
-
-/// One usage window: what it is, a meter, how full, and when it resets, as
-/// the clock time it falls on.
-fn limit_bar(p: &Palette, id: &str, w: &super::UsageWindow, tips: bool) -> gpui::Stateful<Div> {
-    let fill = usage_color(p, w.used);
-    let reset = w.resets_at.as_deref().and_then(crate::panels::local_reset).map(|t| format!("Resets {t}")).unwrap_or_default();
-    div()
-        .id(SharedString::from(id.to_owned()))
-        .flex()
-        .items_center()
-        .gap(u(8.))
-        .px(u(4.))
-        .child(label(format!("{id}-name"), p, w.label.clone(), false, tips).w(u(130.)))
-        .child(ui::meter(p, Some(w.used), fill))
-        .child(div().w(u(44.)).flex_none().text_right().font_weight(FontWeight::BOLD).child(format!("{}%", (w.used * 100.).round() as i32)))
-        .child(label(format!("{id}-reset"), p, reset, false, tips).w(u(190.)).text_color(p.text_dim))
-}
-
-fn usage_color(p: &Palette, used: f32) -> gpui::Hsla {
-    if used >= 0.9 {
-        p.error
-    } else if used >= 0.7 {
-        p.attention
-    } else {
-        p.ok
-    }
+/// Why a new account cannot have this name; the core refuses the same.
+fn name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("Give the account a name.");
+    }
+    if name.len() > 64 {
+        return Some("That name is too long.");
+    }
+    let held = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control();
+    (name.chars().any(held) || name.ends_with('.')).then_some("A name cannot hold \\ / : * ? \" < > | or end in a dot.")
 }
 
 fn provider_dir(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "anthropic",
         Provider::Codex => "openai",
+    }
+}
+
+impl AccountsPanel {
+    pub fn new(models: Models, layer: WeakEntity<PanelLayer>, _: &mut Window, cx: &mut Context<Self>) -> AccountsPanel {
+        let look = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_EVERY).await;
+                if this.update(cx, |v, cx| v.look(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let subs = vec![
+            cx.observe(&models.shell, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.shell, |v, _, _: &TargetsChanged, cx| {
+                v.follow_places(cx);
+                cx.notify();
+            }),
+        ];
+        let at = models.host.binding().target;
+        let mut panel = AccountsPanel {
+            models,
+            layer,
+            places: Vec::new(),
+            followed: HashMap::new(),
+            chosen: None,
+            at,
+            narrow: false,
+            opened: false,
+            menu: None,
+            adding: None,
+            late: Vec::new(),
+            over: 0,
+            asking_root: None,
+            focus: cx.focus_handle(),
+            rows: Default::default(),
+            list_scroll: ScrollHandle::new(),
+            page_scroll: ScrollHandle::new(),
+            _subs: subs,
+            _look: look,
+        };
+        panel.follow_places(cx);
+        panel.settle(cx);
+        panel
+    }
+
+    pub(super) fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
+        let this = cx.weak_entity();
+        Rc::new(move |window, cx| {
+            let _ = this.update(cx, |v, cx| f(v, window, cx));
+        })
+    }
+
+    /// Drawn again once a limit has started over: its numbers are of before.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        let over = |(_, place): &(String, Entity<Place>)| {
+            let place = place.read(cx);
+            let now = place.models.status.read(cx).clock_ms();
+            let windows = place.limits.values().filter_map(|state| if let LimitsState::Got(l) = state { Some(&l.windows) } else { None });
+            windows.flatten().filter(|w| w.started_over(now)).count()
+        };
+        let over = self.places.iter().map(over).sum();
+        if std::mem::replace(&mut self.over, over) != over {
+            cx.notify();
+        }
+    }
+
+    /// One `Place` for each place there is, kept while its models are the
+    /// same: an environment attached anew is another.
+    fn follow_places(&mut self, cx: &mut Context<Self>) {
+        let targets = cx.global::<Targets>().0.clone();
+        let same = |(name, place): &(String, Entity<Place>), (other, models): &(String, Models)| {
+            name == other && place.read(cx).belongs_to(models)
+        };
+        if targets.len() == self.places.len() && self.places.iter().zip(&targets).all(|(held, there)| same(held, there)) {
+            return;
+        }
+        let mut old = std::mem::take(&mut self.places);
+        for (name, models) in targets {
+            let held = old.iter().position(|(_, place)| place.read(cx).belongs_to(&models));
+            let place = held.map(|i| old.swap_remove(i).1).unwrap_or_else(|| self.follow(models, cx));
+            self.places.push((name, place));
+        }
+        for (_, gone) in old {
+            self.followed.remove(&gone.entity_id());
+            // Nothing more comes from it.
+            let of = gone.read(cx).target();
+            self.late.retain(|late| late.tone != Tone::Working || !matches!(&late.of, Some(Sel::Account(at, ..)) if *at == of));
+            gone.update(cx, |place, cx| place.cancel_login(cx));
+        }
+        if self.adding.as_ref().is_some_and(|adding| self.place_at(&adding.at, cx).is_none()) {
+            self.adding = None;
+        }
+        self.settle(cx);
+    }
+
+    fn follow(&mut self, models: Models, cx: &mut Context<Self>) -> Entity<Place> {
+        let focus = self.focus.clone();
+        let place = cx.new(|cx| Place::new(models, focus, cx));
+        place.update(cx, |place, _| {
+            place.page_is(self.chosen.clone());
+            place.page_up(self.page_up());
+        });
+        let subs = [
+            cx.observe(&place, |v, _, cx| {
+                v.settle(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&place, |v, place, moved: &Moved, cx| v.moved(&place, moved, cx)),
+        ];
+        self.followed.insert(place.entity_id(), subs);
+        place
+    }
+
+    fn place_at(&self, target: &Target, cx: &App) -> Option<&(String, Entity<Place>)> {
+        self.places.iter().find(|(_, place)| place.read(cx).target() == *target)
+    }
+
+    /// This PC's.
+    pub(super) fn native(&self, cx: &App) -> Option<&Entity<Place>> {
+        self.place_at(&Target::ThisPc, cx).map(|(_, place)| place)
+    }
+
+    /// The place the panel is on.
+    pub(crate) fn place(&self, cx: &App) -> Option<&Entity<Place>> {
+        self.place_at(&self.at, cx).map(|(_, place)| place)
+    }
+
+    /// The names kept from helpers that no account listed has: such a rule
+    /// can outlive the folder, or move to a name no place has yet. None while
+    /// This PC's are not listed: any name could be one of them.
+    pub(crate) fn closed(&self, cx: &App) -> Vec<(Provider, String)> {
+        let pc = self.native(cx).map(|pc| pc.read(cx)).filter(|pc| pc.listed(cx).is_some());
+        let blocked = pc.and_then(|pc| pc.blocked.clone()).unwrap_or_default();
+        let named = |provider: Provider, name: &str| {
+            let listed = |(_, place): &(String, Entity<Place>)| {
+                place.read(cx).listed(cx).is_some_and(|list| list.iter().any(|a| a.provider == provider && a.name == name))
+            };
+            self.places.iter().any(listed)
+        };
+        let names = blocked.iter().filter_map(|key| {
+            let (kind, name) = key.split_once('/')?;
+            let provider = Provider::ALL.into_iter().find(|p| p.key() == kind)?;
+            (!named(provider, name)).then(|| (provider, name.to_owned()))
+        });
+        names.collect()
+    }
+
+    fn account(&self, sel: &Sel, cx: &App) -> Option<(Entity<Place>, Account)> {
+        let Sel::Account(target, provider, name) = sel else { return None };
+        let (_, place) = self.place_at(target, cx)?;
+        let account = place.read(cx).listed(cx)?.iter().find(|a| a.provider == *provider && a.name == *name)?.clone();
+        Some((place.clone(), account))
+    }
+
+    fn stands(&self, sel: &Sel, cx: &App) -> Stands {
+        let of = |target: &Target, found: &dyn Fn(&[Account]) -> bool| {
+            let Some((_, place)) = self.place_at(target, cx) else { return Stands::Gone };
+            let place = place.read(cx);
+            match place.listed(cx) {
+                Some(list) if found(list) => Stands::Here,
+                // A new one, or a new name, comes with the list on its way.
+                Some(_) if !place.listing() => Stands::Gone,
+                _ => Stands::Unread,
+            }
+        };
+        match sel {
+            Sel::Account(target, provider, name) => of(target, &|list| list.iter().any(|a| a.provider == *provider && a.name == *name)),
+            Sel::Shared(target, provider) => of(target, &|list| list.iter().filter(|a| a.provider == *provider).count() > 1),
+            Sel::Closed(provider, name) => match self.native(cx) {
+                Some(pc) if pc.read(cx).blocked.is_none() || pc.read(cx).listed(cx).is_none() => Stands::Unread,
+                _ if self.closed(cx).contains(&(*provider, name.clone())) => Stands::Here,
+                _ => Stands::Gone,
+            },
+        }
+    }
+
+    /// Puts the page `sel` up; what each place said was of the one before.
+    fn choose(&mut self, sel: Option<Sel>, cx: &mut Context<Self>) {
+        if self.chosen != sel {
+            for (_, place) in &self.places {
+                place.update(cx, |place, _| place.page_is(sel.clone()));
+            }
+            self.chosen = sel;
+        }
+    }
+
+    fn page_up(&self) -> bool {
+        !self.narrow || self.opened
+    }
+
+    /// In a narrow window puts the page up, or the list. What comes for a
+    /// page that cannot be seen is said over the list.
+    fn open(&mut self, opened: bool, cx: &mut Context<Self>) {
+        self.opened = opened;
+        let up = self.page_up();
+        for (_, place) in &self.places {
+            place.update(cx, |place, _| place.page_up(up));
+        }
+    }
+
+    /// Keeps a page chosen. What was chosen stays while its place is not
+    /// read; gone, the first account of the same place comes. Never another
+    /// place's: the panel does not move away from where a person opened it.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        if self.place_at(&self.at, cx).is_none() {
+            self.at = Target::ThisPc;
+        }
+        if let Some(sel) = &self.chosen {
+            match self.stands(sel, cx) {
+                Stands::Here => return self.read_details(false, cx),
+                Stands::Unread => return,
+                Stands::Gone => {}
+            }
+            self.choose(None, cx);
+            self.menu = None;
+            // A narrow window shows the list again.
+            self.open(false, cx);
+        }
+        let first = self.place(cx).and_then(|place| {
+            let place = place.read(cx);
+            place.listed(cx)?.first().map(|a| Sel::Account(place.target(), a.provider, a.name.clone()))
+        });
+        if first.is_some() {
+            self.choose(first, cx);
+            self.page_scroll.set_offset(Default::default());
+            self.read_details(false, cx);
+        }
+    }
+
+    fn read_details(&mut self, again: bool, cx: &mut Context<Self>) {
+        if let Some((place, account)) = self.chosen.as_ref().and_then(|sel| self.account(sel, cx)) {
+            place.update(cx, |place, cx| place.read_details(&account, again, cx));
+        }
+    }
+
+    pub(super) fn show(&mut self, sel: Sel, cx: &mut Context<Self>) {
+        if let Sel::Account(target, ..) | Sel::Shared(target, _) = &sel {
+            self.at = target.clone();
+        }
+        self.choose(Some(sel), cx);
+        self.open(true, cx);
+        self.menu = None;
+        self.page_scroll.set_offset(Default::default());
+        self.read_details(true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn back_to_list(&mut self, cx: &mut Context<Self>) {
+        self.open(false, cx);
+        self.menu = None;
+    }
+
+    /// A chat changed Luna's settings: which accounts helpers may use is one,
+    /// This PC's for every place.
+    pub(crate) fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(pc) = self.native(cx).cloned() {
+            pc.update(cx, |pc, cx| pc.load_blocked(cx));
+        }
+    }
+
+    /// The panel on the place `target`, from another screen. A window of an
+    /// action keeps it where it is.
+    pub(crate) fn go(&mut self, target: Target, cx: &mut Context<Self>) {
+        if self.at == target || self.covered(cx) || self.place_at(&target, cx).is_none() {
+            return;
+        }
+        self.at = target;
+        self.choose(None, cx);
+        self.menu = None;
+        self.open(false, cx);
+        self.settle(cx);
+        cx.notify();
+    }
+
+    fn moved(&mut self, place: &Entity<Place>, moved: &Moved, cx: &mut Context<Self>) {
+        let target = place.read(cx).target();
+        match moved {
+            Moved::Added { form, provider, name } => {
+                let sel = Sel::Account(target, *provider, name.clone());
+                if self.adding.as_ref().is_some_and(|adding| Rc::downgrade(&adding.form).ptr_eq(form)) {
+                    self.adding = None;
+                    self.show(sel, cx);
+                } else {
+                    let text = format!("{} was added. Sign in on its page.", self.named(&sel, cx));
+                    self.say_late(Some(sel), Tone::Done, text);
+                }
+            }
+            Moved::NotAdded { form, provider, name, why } => {
+                match self.adding.as_mut().filter(|adding| Rc::downgrade(&adding.form).ptr_eq(form)) {
+                    Some(adding) => (adding.busy, adding.problem) = (false, Some(why.clone())),
+                    None => {
+                        let sel = Sel::Account(target, *provider, name.clone());
+                        let text = format!("{} was not added: {}", self.named(&sel, cx), Self::displayed(place, why, cx));
+                        self.say_late(Some(sel), Tone::Trouble, text);
+                    }
+                }
+            }
+            Moved::Renamed { provider, from, to } => {
+                if self.chosen == Some(Sel::Account(target.clone(), *provider, from.clone())) {
+                    self.choose(Some(Sel::Account(target, *provider, to.clone())), cx);
+                }
+            }
+            Moved::Late { of, told } => {
+                let who = match of {
+                    Some(sel) => self.named(sel, cx),
+                    None => self.place_at(&target, cx).map(|(name, _)| name.clone()).unwrap_or_default(),
+                };
+                let (tone, text) = match told {
+                    Ok(said) => (Tone::Done, said),
+                    Err(why) => (Tone::Trouble, why),
+                };
+                self.say_late(of.clone(), tone, format!("{who}: {}", Self::displayed(place, text, cx)));
+            }
+            Moved::RootStays(why) => {
+                self.say_late(None, Tone::Trouble, format!("The accounts folder stays the one it was: {why}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// A page's name in a line that stands on another: the place too, where
+    /// there are several.
+    fn named(&self, sel: &Sel, cx: &App) -> String {
+        let (name, at) = match sel {
+            Sel::Account(at, provider, name) => (format!("{}/{name}", provider.key()), Some(at)),
+            Sel::Shared(at, cli) => (format!("Shared settings, {}", cli.label()), Some(at)),
+            Sel::Closed(provider, name) => (format!("{}/{name}", provider.key()), None),
+        };
+        match at.filter(|_| self.places.len() > 1).and_then(|at| self.place_at(at, cx)) {
+            Some((place, _)) => format!("{name} on {place}"),
+            None => name,
+        }
+    }
+
+    fn displayed(place: &Entity<Place>, text: &str, cx: &App) -> String {
+        place.read(cx).models.host.session_paths().display_message(text).into_owned()
+    }
+
+    /// One line for each page: the newest.
+    fn say_late(&mut self, of: Option<Sel>, tone: Tone, text: String) {
+        self.late.retain(|late| late.of != of);
+        self.late.push(Late { of, tone, text });
+    }
+
+    /// Closes the form of a new account; whether it was up. One the core is
+    /// making goes on.
+    fn leave_form(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(adding) = self.adding.take() else { return false };
+        if adding.busy {
+            let sel = Sel::Account(adding.at.clone(), adding.provider, adding.name.read(cx).value().trim().to_owned());
+            let text = format!("Luna is still adding {}. It comes into the list once it is made.", self.named(&sel, cx));
+            self.say_late(Some(sel), Tone::Working, text);
+        }
+        true
+    }
+
+    /// The place these models are of.
+    pub(crate) fn place_of(&self, models: &Models, cx: &App) -> Option<Entity<Place>> {
+        self.places.iter().find(|(_, place)| place.read(cx).belongs_to(models)).map(|(_, place)| place.clone())
+    }
+
+    // ------------------------------------------------------ over the panel
+
+    /// Whether a window or a question is over the panel.
+    fn covered(&self, cx: &App) -> bool {
+        self.adding.is_some() || self.asking_root.is_some() || self.places.iter().any(|(_, place)| place.read(cx).covered())
+    }
+
+    /// Esc and the close box: what is over the panel goes first.
+    pub(crate) fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if self.menu.take().is_some() {
+            self.focus.focus(window, cx);
+            return false;
+        }
+        // The last one drawn is on top: a place's over the panel's own.
+        let top = self.places.iter().rev().find(|(_, place)| place.read(cx).covered()).map(|(_, place)| place.clone());
+        if let Some(place) = top {
+            return place.update(cx, |place, cx| place.may_close(window, cx));
+        }
+        if self.leave_form(cx) || self.asking_root.take().is_some() {
+            self.focus.focus(window, cx);
+            return false;
+        }
+        true
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        let _ = self.layer.update(cx, |l, cx| l.close(cx));
+    }
+
+    /// Whether a sign-in terminal has the keyboard: Esc is then the CLI's,
+    /// not this window's.
+    pub(crate) fn login_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.places.iter().any(|(_, place)| place.read(cx).login_has_keyboard(window, cx))
+    }
+
+    /// Whether some place can take a new account.
+    pub(super) fn can_add(&self, cx: &App) -> bool {
+        self.places.iter().any(|(_, place)| place.read(cx).can_add(cx))
+    }
+
+    /// The form of a new account, over the panel.
+    pub(crate) fn ask_add(&mut self, provider: Option<Provider>, at: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = at.unwrap_or_else(|| self.at.clone());
+        let takes = |(_, place): &&(String, Entity<Place>)| place.read(cx).can_add(cx);
+        let Some(at) = self.place_at(&asked, cx).filter(takes).or_else(|| self.places.iter().find(takes)) else { return };
+        if self.covered(cx) {
+            return;
+        }
+        let at = at.1.read(cx).target();
+        let not_at = self.place_at(&asked, cx).filter(|_| asked != at).map(|(name, _)| name.clone());
+        let provider = provider.unwrap_or(match &self.chosen {
+            Some(Sel::Account(_, provider, _) | Sel::Shared(_, provider)) => *provider,
+            _ => Provider::Claude,
+        });
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Your own word for it, such as work"));
+        let sub = cx.subscribe_in(&name, window, |v, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => v.add(window, cx),
+            InputEvent::Change => {
+                if let Some(adding) = &mut v.adding {
+                    adding.problem = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        name.update(cx, |field, cx| field.focus(window, cx));
+        self.menu = None;
+        self.adding = Some(Adding { form: Rc::new(()), provider, at, not_at, name, problem: None, busy: false, _sub: sub });
+        cx.notify();
+    }
+
+    /// Adds the account the form names, and opens its sign-in.
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(adding) = self.adding.as_ref().filter(|adding| !adding.busy) else { return };
+        let name = adding.name.read(cx).value().trim().to_owned();
+        let (form, provider) = (adding.form.clone(), adding.provider);
+        let place = self.place_at(&adding.at, cx).map(|(_, place)| place.clone());
+        let asked = match (name_problem(&name), place) {
+            (Some(why), _) => Err(why.to_owned()),
+            (None, Some(place)) => place.update(cx, |place, cx| place.create(&form, provider, &name, window, cx)),
+            (None, None) => Err("This environment was removed.".into()),
+        };
+        let Some(adding) = &mut self.adding else { return };
+        adding.busy = asked.is_ok();
+        adding.problem = asked.err();
+        if adding.problem.is_some() {
+            // The button has the focus after a click: back to the name.
+            adding.name.update(cx, |field, cx| field.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The question before another accounts folder; `own`, Luna's.
+    pub(super) fn question_up(&mut self, own: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.asking_root = Some(own);
+        cx.notify();
+    }
+
+    /// The yes to it.
+    fn answer_root(&mut self, own: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking_root = None;
+        self.focus.focus(window, cx);
+        if let Some(pc) = self.native(cx).cloned() {
+            pc.update(cx, |pc, cx| if own { pc.set_root(String::new(), cx) } else { pc.change_root(window, cx) });
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------- drawing
+
+    /// `words`, its two lines: the name and how it stands.
+    fn row(
+        &self,
+        id: String,
+        sel: Sel,
+        words: (String, String),
+        beside: Option<AnyElement>,
+        d: &Draw<'_>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (name, line) = words;
+        let chosen = self.chosen.as_ref() == Some(&sel);
+        let focus = self.rows.borrow_mut().entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        let selector = id.clone();
+        ui::list::row_for(d.p, chosen, &focus)
+            .h(u(41.))
+            .child(ui::list::two_lines(d.p, chosen, name.clone(), beside, line.clone()))
+            .id(SharedString::from(id))
+            .selector(move || selector.clone())
+            .when(d.free, |of| of.track_focus(&focus))
+            .tip(d.tips, d.p, vec![name.into(), line.into()])
+            .on_click(cx.listener(move |v, _, _, cx| v.show(sel.clone(), cx)))
+    }
+
+    fn account_row(&self, id: String, place: &Place, a: &Account, d: &Draw<'_>, cx: &Context<Self>) -> Stateful<Div> {
+        let is = standing(a, place.limits.get(&a.path), place.models.status.read(cx).clock_ms());
+        let beside = if is.marked {
+            Some(ui::badge(d.p, Some(d.p.error), "!").into_any_element())
+        } else {
+            is.used
+                .map(|used| div().flex().flex_none().w(u(46.)).child(ui::meter(d.p, Some(used), usage_color(d.p, used))).into_any_element())
+        };
+        self.row(id, Sel::Account(place.target(), a.provider, a.name.clone()), (a.full(), is.line), beside, d, cx)
+    }
+
+    fn shared_row(&self, id: String, place: &Place, cli: Provider, d: &Draw<'_>, cx: &Context<Self>) -> Stateful<Div> {
+        let line = match &place.sync {
+            Some(_) => match place.source(cli) {
+                Some((from, true)) => format!("off: {}/{from} is gone", cli.key()),
+                Some((from, false)) => format!("the others copy {}/{from}", cli.key()),
+                None => "off: each has its own".into(),
+            },
+            None if place.sync_error.is_some() => "not read".into(),
+            None => "reading…".into(),
+        };
+        self.row(id, Sel::Shared(place.target(), cli), (format!("Shared settings, {}", cli.label()), line), None, d, cx)
+    }
+
+    /// Why a place's accounts are not listed, for its heading; None while
+    /// they are.
+    fn away(&self, place: &Place, cx: &App) -> Option<String> {
+        if let Some(why) = place.unread(cx) {
+            return Some(why);
+        }
+        if place.is_up(cx) {
+            return match (&place.accounts, &place.list_error) {
+                (Some(_), _) => None,
+                (None, Some(_)) => Some("They cannot be listed.".into()),
+                (None, None) => Some("Reading them…".into()),
+            };
+        }
+        let core = place.models.core.read(cx);
+        Some(match core.link().state {
+            crate::dto::LinkState::Stopped if place.models.workspace.read(cx).environment_start.pending() => "Starting…".into(),
+            crate::dto::LinkState::Stopped => "Its accounts show once it runs.".into(),
+            _ => format!("{}. Its accounts show once it is connected.", crate::link_label(&place.models, cx).trim_end_matches('…')),
+        })
+    }
+
+    /// Start for a stopped environment, its page for one in trouble.
+    fn way_in(&self, id: &str, name: &str, place: &Place, d: &Draw<'_>, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if place.native() {
+            return None;
+        }
+        Some(match way_in(&place.models, cx)? {
+            WayIn::Start => {
+                let models = place.models.clone();
+                let start: OnClick = Rc::new(move |_, cx| start_environment(models.clone(), cx, |_| true));
+                d.link(&format!("{id}-start"), "Start", start)
+            }
+            WayIn::Open => d.link(&format!("{id}-open"), "Open", self.to_environment(name, cx)),
+        })
+    }
+
+    fn list(&self, d: &Draw<'_>, cx: &Context<Self>) -> Div {
+        let mut col = div().size_full().flex().flex_col().py(u(4.));
+        let hint = |text: String| div().flex_none().px(u(12.)).pb(u(4.)).text_color(d.p.text_dim).child(text);
+        for (at, (name, place)) in self.places.iter().enumerate() {
+            let place = place.read(cx);
+            let accounts = place.listed(cx).unwrap_or_default();
+            let way = self.way_in(&format!("accounts-place-{at}"), name, place, d, cx);
+            if self.places.len() > 1 || accounts.is_empty() {
+                // A long name gives way to what stands beside it.
+                let of = ui::list::heading(d.p, name.clone()).flex_initial().min_w_0().pr(u(4.));
+                let way = way.map(|way| div().flex_none().pb(u(2.)).text_size(u(12.)).font_weight(FontWeight::BOLD).child(way));
+                col = col.child(div().flex().flex_none().items_end().pr(u(12.)).child(of).children(way));
+            }
+            if let Some(why) = self.away(place, cx) {
+                col = col.child(hint(why));
+                continue;
+            }
+            if accounts.is_empty() {
+                col = col.child(hint("No accounts yet.".into()));
+            }
+            for (i, a) in accounts.iter().enumerate() {
+                col = col.child(self.account_row(format!("accounts-row-{at}-{i}"), place, a, d, cx));
+            }
+            for cli in Provider::ALL {
+                if accounts.iter().filter(|a| a.provider == cli).count() > 1 {
+                    col = col.child(self.shared_row(format!("accounts-shared-{at}-{}", cli.key()), place, cli, d, cx));
+                }
+            }
+        }
+        let closed = self.closed(cx);
+        if !closed.is_empty() {
+            col = col.child(ui::list::heading(d.p, "Names without an account"));
+        }
+        for (i, (provider, name)) in closed.into_iter().enumerate() {
+            let full = format!("{}/{name}", provider.key());
+            let line = "kept from helpers".to_owned();
+            col = col.child(self.row(format!("accounts-closed-{i}"), Sel::Closed(provider, name), (full, line), None, d, cx));
+        }
+        let list = ui::inset(d.p, ui::scroll("accounts-list", d.p, col).tracked(&self.list_scroll)).flex_none();
+        if d.narrow { list.w_full() } else { list.w(u(278.)) }
+    }
+
+    /// The place the panel is on, where it has no account to show: why, and
+    /// what helps.
+    fn place_page(&self, d: &Draw<'_>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let (name, entity) = match &self.chosen {
+            Some(Sel::Account(target, ..) | Sel::Shared(target, _)) => self.place_at(target, cx),
+            Some(Sel::Closed(..)) => self.place_at(&Target::ThisPc, cx),
+            None => self.place_at(&self.at, cx),
+        }
+        .map(|(name, place)| (name.clone(), place.clone()))
+        .unzip();
+        let (Some(name), Some(entity)) = (name, entity) else { return Vec::new() };
+        let place = entity.read(cx);
+        let title = match &self.chosen {
+            Some(Sel::Account(_, provider, account)) => format!("{}/{account}", provider.key()),
+            Some(Sel::Shared(_, cli)) => format!("Shared settings, {}", cli.label()),
+            Some(Sel::Closed(provider, account)) => format!("{}/{account}", provider.key()),
+            None => name.clone(),
+        };
+        let mut out = vec![self.head(title, None, None, d, cx).into_any_element()];
+        match self.away(place, cx) {
+            Some(why) => {
+                let way = self.way_in("accounts-place", &name, place, d, cx);
+                let why = if self.chosen.is_some() && self.places.len() > 1 { format!("{name}: {why}") } else { why };
+                let row = div().flex().flex_none().flex_wrap().items_center().gap(u(8.)).child(ui::note(d.p, why)).children(way);
+                out.push(row.selector(|| "accounts-away".into()).into_any_element());
+            }
+            None if self.chosen.is_some() => out.push(ui::note(d.p, "Reading it…").into_any_element()),
+            None => {
+                let to = place.target();
+                let add = self.act(cx, move |v, window, cx| v.ask_add(None, Some(to.clone()), window, cx));
+                let add = d.button(Button::new("accounts-place-add", "Add account…").gel(), place.can_add(cx), add);
+                out.push(ui::note(d.p, format!("No accounts on {name} yet. An account is signed in where it runs.")).into_any_element());
+                out.push(div().flex().flex_none().child(add).into_any_element());
+            }
+        }
+        out
+    }
+
+    fn page(&self, d: &Draw<'_>, cx: &Context<Self>) -> Stateful<Div> {
+        let here = self.chosen.as_ref().filter(|sel| matches!(self.stands(sel, cx), Stands::Here));
+        let parts = match here {
+            Some(Sel::Account(target, provider, name)) => {
+                let held = self.place_at(target, cx).and_then(|(of, place)| {
+                    let account = place.read(cx).listed(cx)?.iter().find(|a| a.provider == *provider && a.name == *name)?;
+                    Some(self.account_page(of, place, account, d, cx))
+                });
+                held.unwrap_or_default()
+            }
+            Some(Sel::Shared(target, cli)) => {
+                self.place_at(target, cx).map(|(of, place)| self.shared_page(of, place, *cli, d, cx)).unwrap_or_default()
+            }
+            Some(Sel::Closed(provider, name)) => self.closed_page(*provider, name, d, cx),
+            None => self.place_page(d, cx),
+        };
+        let area = div().size_full().flex().flex_col().gap(u(8.)).px(u(4.)).pb(u(4.)).children(parts);
+        // A menu is drawn over the scrolled page and would stay where it was.
+        let menu_up = self.menu.is_some();
+        let dismiss = self.act(cx, |v, _, cx| {
+            v.menu = None;
+            cx.notify();
+        });
+        div()
+            .id("accounts-page-body")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .on_scroll(move |_, window, cx| {
+                if menu_up {
+                    dismiss(window, cx);
+                }
+            })
+            .child(ui::scroll("accounts-page", d.p, area).tracked(&self.page_scroll))
+    }
+
+    /// What is wrong with the accounts of a place as a whole.
+    fn overs(&self, d: &Draw<'_>, cx: &Context<Self>) -> Vec<Div> {
+        let mut lines = Vec::new();
+        for (at, (name, entity)) in self.places.iter().enumerate() {
+            let place = entity.read(cx);
+            let listed = place.list_error.is_none();
+            let Some(why) =
+                place.list_error.as_ref().or(place.root_error.as_ref()).filter(|_| place.is_up(cx) && place.unread(cx).is_none())
+            else {
+                continue;
+            };
+            let paths = place.models.host.session_paths();
+            let what = if listed {
+                "Luna cannot tell which folder the accounts are in.".into()
+            } else if self.places.len() > 1 {
+                format!("Luna cannot read the accounts on {name}.")
+            } else {
+                "Luna cannot read the accounts.".into()
+            };
+            let again = place.act(|place, _, cx| place.read_again(cx));
+            let again = d.button(Button::new(format!("accounts-again-{at}"), "Try again").small(), true, again);
+            let other = place.native().then(|| {
+                let ask = self.act(cx, |v, window, cx| v.question_up(false, window, cx));
+                d.button(Button::new("accounts-over-root", "Choose another…").small(), place.can_change_root(cx), ask)
+            });
+            let words = div().flex_1().min_w(u(200.)).child(format!("{what} {}", paths.display_message(why)));
+            let line = div().flex().flex_wrap().items_center().gap(u(8.)).child(words).child(again).children(other);
+            lines.push(ui::alert_content(d.p, Tone::Trouble, line).flex_none().selector(move || format!("accounts-over-{at}")));
+        }
+        lines
+    }
+
+    /// What came of things asked on pages that are no longer up.
+    fn lates(&self, d: &Draw<'_>, cx: &Context<Self>) -> Vec<Div> {
+        let line = |(at, late): (usize, &Late)| {
+            let of = late.of.clone();
+            let away = self.act(cx, move |v, _, cx| {
+                v.late.retain(|late| late.of != of);
+                cx.notify();
+            });
+            let away = d.button(Button::new(format!("accounts-late-{at}-ok"), "OK").small(), true, away);
+            let words = div().flex_1().min_w(u(200.)).child(late.text.clone());
+            let line = div().flex().flex_wrap().items_center().gap(u(8.)).child(words).child(away);
+            ui::alert_content(d.p, late.tone, line).flex_none().selector(move || format!("accounts-late-{at}"))
+        };
+        self.late.iter().enumerate().map(line).collect()
+    }
+
+    /// Add account… and the accounts folder, in the title bar.
+    fn controls(&self, some: bool, d: &Draw<'_>, cx: &Context<Self>) -> Div {
+        let row = div().flex().flex_1().justify_end().gap(u(6.));
+        let row = row.when(some, |row| {
+            let add = self.act(cx, |v, window, cx| v.ask_add(None, None, window, cx));
+            row.child(d.button(Button::new("accounts-add", "Add account…").gel(), self.can_add(cx), add))
+        });
+        let Some(pc) = self.native(cx).map(|pc| pc.read(cx)).filter(|pc| pc.is_up(cx) && pc.unread(cx).is_none()) else { return row };
+        let ready = pc.can_change_root(cx);
+        let path = pc
+            .root
+            .as_ref()
+            .map_or_else(|| if pc.root_error.is_some() { "Not known" } else { "Reading it…" }.to_owned(), |r| r.path.clone());
+        let ask = |own| self.act(cx, move |v, window, cx| v.question_up(own, window, cx));
+        let own = pc.root.as_ref().is_some_and(|r| !r.is_default);
+        let lines = vec![
+            Line::Item(MenuItem::information("accounts-root-path", path.clone()).truncate(d.tips, vec![path.into()])),
+            Line::Rule,
+            Line::Item(MenuItem::new("accounts-root-change", "Choose another…", ask(false)).enabled(ready).keyboard()),
+            Line::Item(MenuItem::new("accounts-root-default", "Use Luna's own", ask(true)).enabled(ready && own).keyboard()),
+        ];
+        row.child(self.menu_button(Menu::Folder, if d.narrow { "Folder" } else { "Accounts folder" }, lines, u(280.), d, cx))
+    }
+
+    fn root_sheet(&self, own: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        let (title, body, yes) = root_question(own, self.native(cx).and_then(|pc| pc.read(cx).root.as_ref()));
+        let on_yes = self.act(cx, move |v, window, cx| v.answer_root(own, window, cx));
+        let on_no = self.act(cx, |v, window, cx| {
+            v.asking_root = None;
+            v.focus.focus(window, cx);
+            cx.notify();
+        });
+        Confirm { title: title.into(), body: body.into(), yes: yes.into(), danger: false, on_yes: Some(on_yes), on_no }
+            .render(p, "accounts-root-ask")
+    }
+
+    fn add_sheet(&self, adding: &Adding, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
+        let free = !adding.busy;
+        let cli = Provider::ALL.into_iter().fold(Segmented::new().keyboard().enabled(free), |row, provider| {
+            row.segment(Segment {
+                id: format!("accounts-add-{}", provider.key()),
+                label: provider.label().into(),
+                on: provider == adding.provider,
+                tip: None,
+                on_click: self.act(cx, move |v, _, cx| {
+                    if let Some(adding) = &mut v.adding {
+                        (adding.provider, adding.problem) = (provider, None);
+                    }
+                    cx.notify();
+                }),
+            })
+        });
+        let field = |label: &'static str, control: AnyElement| {
+            let label = div().flex_none().w(u(50.)).font_weight(FontWeight::BOLD).child(label);
+            div().flex().items_center().gap(u(10.)).child(label).child(control)
+        };
+        let name = div().flex_1().min_w_0().child(ui::field(p, &adding.name, free).selector(|| "accounts-add-name".into()));
+        let not_at = adding.not_at.as_ref().map(|asked| {
+            let at = self.place_at(&adding.at, cx).map(|(name, _)| name.as_str()).unwrap_or_default();
+            let words = format!("{asked} cannot take a new account now, so this one goes to {at}.");
+            ui::marked(p, Tone::Attention, div().selector(|| "accounts-add-not-at".into()).child(words))
+        });
+        let under = match &adding.problem {
+            Some(why) => ui::alert(p, Tone::Trouble, why.clone()).selector(|| "accounts-add-problem".into()),
+            None => ui::note(p, self.folder_of(adding, cx)),
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .children(not_at)
+            .child(field("For", cli.render(p, tips).into_any_element()))
+            .children((self.places.len() > 1).then(|| field("Where", self.wheres(adding, free, p, tips, cx))))
+            .child(field("Name", name.into_any_element()))
+            .child(under);
+        let close = self.act(cx, |v, window, cx| {
+            v.leave_form(cx);
+            v.focus.focus(window, cx);
+            cx.notify();
+        });
+        let cancel = Button::new("accounts-add-cancel", "Cancel").on_click_rc(close.clone()).render(p).focusable().tab_stop(true);
+        let words = if adding.busy { "Adding…" } else { "Add and sign in" };
+        let ok = Button::new("accounts-add-ok", words).gel().enabled(free).on_click_rc(self.act(cx, |v, window, cx| v.add(window, cx)));
+        let ok = ok.render(p).when(free, |ok| ok.focusable().tab_stop(true));
+        ui::sheet(
+            p,
+            "accounts-add-sheet",
+            "Add an account",
+            u(490.),
+            close,
+            body,
+            div().flex().justify_end().gap(u(6.)).child(cancel).child(ok),
+        )
+    }
+
+    /// Where the new account's folder will be, as far as Luna knows.
+    fn folder_of(&self, adding: &Adding, cx: &App) -> String {
+        let name = adding.name.read(cx).value().trim().to_owned();
+        let place = self.place_at(&adding.at, cx);
+        match place.and_then(|(_, place)| place.read(cx).root.clone()) {
+            Some(root) => {
+                let name = if name.is_empty() { "<name>" } else { &name };
+                let path = std::path::Path::new(&root.path).join(provider_dir(adding.provider)).join(name);
+                format!("Luna makes the folder {} for it. Next you sign in.", path.display())
+            }
+            None => "Luna makes a folder for it there. Next you sign in.".into(),
+        }
+    }
+
+    /// The places a new account can be in.
+    fn wheres(&self, adding: &Adding, free: bool, p: &Palette, tips: bool, cx: &Context<Self>) -> AnyElement {
+        let places = self.places.iter().map(|(name, place)| {
+            let place = place.read(cx);
+            (name.clone(), place.target(), place.can_add(cx))
+        });
+        let pick = |target: Target| {
+            self.act(cx, move |v, _, cx| {
+                v.menu = None;
+                if let Some(adding) = &mut v.adding {
+                    (adding.at, adding.not_at, adding.problem) = (target.clone(), None, None);
+                }
+                cx.notify();
+            })
+        };
+        // Only those that can take one now.
+        let places: Vec<_> = places.filter(|(_, target, can)| *can || *target == adding.at).collect();
+        if places.len() <= PLACES_SIDE_BY_SIDE {
+            let row = places.into_iter().enumerate().fold(Segmented::new().keyboard().enabled(free), |row, (i, (name, target, _))| {
+                row.segment(Segment {
+                    id: format!("accounts-add-where-{i}"),
+                    label: name.into(),
+                    on: target == adding.at,
+                    tip: None,
+                    on_click: pick(target),
+                })
+            });
+            return row.render(p, tips).into_any_element();
+        }
+        let face = places.iter().find(|(_, target, _)| *target == adding.at).map(|(name, ..)| name.clone()).unwrap_or_default();
+        let set = |menu: Option<Menu>| {
+            self.act(cx, move |v, _, cx| {
+                v.menu = menu.filter(|menu| v.menu != Some(*menu));
+                cx.notify();
+            })
+        };
+        let items = places.into_iter().map(|(name, target, _)| DropItem {
+            label: name.into(),
+            chosen: target == adding.at,
+            enabled: true,
+            group: None,
+            pick: pick(target),
+        });
+        let dropdown = Dropdown {
+            id: Menu::Where.id().into(),
+            face: face.into(),
+            open: free && self.menu == Some(Menu::Where),
+            enabled: free,
+            width: u(220.),
+            items: items.collect(),
+            on_toggle: set(Some(Menu::Where)),
+            on_close: set(None),
+        };
+        dropdown.render_fitted(p, u(280.), tips).when(free, |of| of.focusable().tab_stop(true)).into_any_element()
+    }
+
+    // -------------------------------------------------------------- driver
+
+    /// `accounts-target <place>`, and what the clicks on the place's `n`th
+    /// account do: `account|signin|rename|delete|edit-account|hooks <n>`,
+    /// `paste-settings <n>|...` (place/paste.rs); `account-shared
+    /// claude|codex`, `account-closed <cli>/<name>`, `adding [<cli> [name]]`,
+    /// `add-account <cli> <name>`, `accounts-menu more|folder|parent|where`,
+    /// `accounts-root own|other`, `untrust <n>`, the `n`th folder on the page
+    /// up, `rename-to <name>`, `yes`, and `config
+    /// <verb> …` (editor.rs).
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive(&mut self, verb: &str, rest: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (first, more) = rest.split_once(' ').unwrap_or((rest, ""));
+        let cli = |key: &str| Provider::ALL.into_iter().find(|p| p.key() == key);
+        if verb == "accounts-target" {
+            let to = self.places.iter().find(|(name, _)| name == rest).map(|(_, place)| place.read(cx).target());
+            return to.map(|to| self.go(to, cx)).is_some();
+        }
+        let Some(place) = self.place(cx).cloned() else { return false };
+        let nth = || {
+            let i = first.parse::<usize>().ok()?;
+            let place = place.read(cx);
+            Some((
+                i,
+                Sel::Account(place.target(), place.accounts.as_ref()?.get(i)?.provider, place.accounts.as_ref()?.get(i)?.name.clone()),
+            ))
+        };
+        match verb {
+            "account" | "signin" | "rename" | "delete" | "edit-account" | "hooks" => {
+                let Some((i, sel)) = nth() else { return false };
+                self.show(sel, cx);
+                place.update(cx, |place, cx| match verb {
+                    "signin" => place.sign_in_nth(i, window, cx),
+                    "rename" => place.rename_nth(i, window, cx),
+                    "delete" => place.ask_delete(i, cx),
+                    "edit-account" => place.edit_nth(i, window, cx),
+                    "hooks" => {
+                        place.hooks_nth(i, window, cx);
+                    }
+                    _ => {}
+                });
+            }
+            "paste-settings" => {
+                if let Some((_, sel)) = nth() {
+                    self.show(sel, cx);
+                }
+                return place.update(cx, |place, cx| place.paste_drive(rest, window, cx));
+            }
+            "account-shared" => {
+                let Some(cli) = cli(first) else { return false };
+                self.show(Sel::Shared(self.at.clone(), cli), cx);
+            }
+            "account-closed" => {
+                let Some((cli, name)) = first.split_once('/').and_then(|(key, name)| Some((cli(key)?, name))) else { return false };
+                self.show(Sel::Closed(cli, name.to_owned()), cx);
+            }
+            "adding" | "add-account" => {
+                self.ask_add(cli(first), None, window, cx);
+                let Some(name) = self.adding.as_ref().map(|adding| adding.name.clone()) else { return false };
+                name.update(cx, |name, cx| name.set_value(more.to_owned(), window, cx));
+                if verb == "add-account" {
+                    self.add(window, cx);
+                }
+            }
+            "accounts-menu" => {
+                self.menu = match (first, &self.chosen) {
+                    ("more", _) => Some(Menu::More),
+                    ("folder", _) => Some(Menu::Folder),
+                    ("where", _) => Some(Menu::Where),
+                    ("parent", Some(Sel::Shared(_, cli))) => Some(Menu::Parent(*cli)),
+                    _ => return false,
+                };
+                cx.notify();
+            }
+            "accounts-root" => self.question_up(first == "own", window, cx),
+            "untrust" => {
+                let Some((place, account)) = self.chosen.as_ref().and_then(|sel| self.account(sel, cx)) else { return false };
+                return first.parse().is_ok_and(|n| place.update(cx, |place, cx| place.untrust_nth(&account, n, cx)));
+            }
+            "rename-to" => place.update(cx, |place, cx| place.rename_to(rest, window, cx)),
+            "yes" => match self.asking_root {
+                Some(own) => self.answer_root(own, window, cx),
+                None => place.update(cx, |place, cx| place.answer_yes(cx)),
+            },
+            "config" => return place.update(cx, |place, cx| place.editor_drive(first, more, window, cx)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A sign-in's session and its phase, for the driver's `panels`.
+    #[cfg(luna_test)]
+    pub(crate) fn login_state(&self, cx: &App) -> Option<String> {
+        self.places.iter().find_map(|(_, place)| place.read(cx).login_state(cx))
+    }
+
+    #[cfg(luna_test)]
+    pub(crate) fn account_state(&self, cx: &App) -> String {
+        self.place(cx).map_or_else(|| "target Removed accounts [] rename-ready false".into(), |place| place.read(cx).account_state(cx))
+    }
+
+    /// The page up, for the tests: its account, or what else it is.
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Option<String> {
+        self.chosen.as_ref().map(|sel| match sel {
+            Sel::Account(_, provider, name) => format!("{}/{name}", provider.key()),
+            Sel::Shared(_, cli) => format!("shared {}", cli.key()),
+            Sel::Closed(provider, name) => format!("closed {}/{name}", provider.key()),
+        })
+    }
+
+    /// The new account's name field, while its form is up.
+    #[cfg(test)]
+    pub(crate) fn add_field(&self) -> Option<Entity<InputState>> {
+        self.adding.as_ref().map(|adding| adding.name.clone())
+    }
+
+    /// The lines of what came too late for its page.
+    #[cfg(test)]
+    pub(crate) fn lates_said(&self) -> Vec<&str> {
+        self.late.iter().map(|late| late.text.as_str()).collect()
+    }
+
+    /// What the form of a new account says went wrong.
+    #[cfg(test)]
+    pub(crate) fn add_problem(&self) -> Option<&str> {
+        self.adding.as_ref()?.problem.as_deref()
+    }
+}
+
+impl Render for AccountsPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.models.shell.read(cx).palette();
+        let narrow = crate::scale::width(window) < NARROW;
+        if std::mem::replace(&mut self.narrow, narrow) != narrow {
+            self.open(self.opened, cx);
+        }
+        let d = Draw { p: &p, tips: ui::tips_on(window), narrow, free: !self.covered(cx) };
+        let close = self.act(cx, |v, window, cx| {
+            if v.may_close(window, cx) {
+                v.close(cx);
+            }
+        });
+        // None anywhere, and none of a place that could not be read.
+        let none =
+            self.places.iter().all(|(_, place)| place.read(cx).listed(cx).is_some_and(<[_]>::is_empty)) && self.closed(cx).is_empty();
+        let body = div().flex().flex_col().flex_1().min_h_0().p(u(if d.narrow { 8. } else { 10. })).gap(u(8.));
+        let body = body.children(self.overs(&d, cx)).children(self.lates(&d, cx));
+        let body = if none {
+            let area = div().size_full().flex().flex_col().items_center().p(u(16.)).child(self.first(&d, cx));
+            body.child(div().flex_1().min_h_0().child(ui::scroll("accounts-first-scroll", &p, area)))
+        } else {
+            body.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(u(10.))
+                    .when(!d.narrow || !self.opened, |of| of.child(self.list(&d, cx)))
+                    .when(!d.narrow || self.opened, |of| of.child(self.page(&d, cx))),
+            )
+        };
+        let mut over = Vec::new();
+        over.extend(self.asking_root.map(|own| self.root_sheet(own, &p, cx).into_any_element()));
+        over.extend(self.adding.as_ref().map(|adding| self.add_sheet(adding, &p, d.tips, cx).into_any_element()));
+        for (_, place) in &self.places {
+            over.extend(place.read(cx).overlays(&p, cx));
+        }
+        ui::frame_with_controls(&p, "accounts", "Accounts", u(1240.), close, body, self.controls(!none, &d, cx))
+            .h(u(1080.))
+            .relative()
+            .track_focus(&self.focus)
+            .children(over)
     }
 }

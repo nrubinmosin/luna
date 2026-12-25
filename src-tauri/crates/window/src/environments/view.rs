@@ -319,7 +319,7 @@ impl EnvironmentsPanel {
         match act {
             Act::AddAccount => {
                 if let Some(guest) = guest(id, cx) {
-                    window.defer(cx, move |window, cx| panels::open_for(Panel::Accounts, guest, window, cx));
+                    window.defer(cx, move |window, cx| panels::add_account(guest, window, cx));
                 }
             }
             Act::Terminal => self.store.update(cx, |store, cx| store.open_terminal(id, cx)),
@@ -388,21 +388,8 @@ impl EnvironmentsPanel {
             let line = entry.is.line();
             let name = entry.name.clone();
             let fill = if entry.is.tone == Tone::Trouble { p.error } else { p.attention };
-            let words = div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(u(6.))
-                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(name.clone()))
-                        .children(entry.is.marked().then(|| ui::badge(p, Some(fill), "!"))),
-                )
-                .child(div().truncate().font_weight(FontWeight::NORMAL).when(!chosen, |d| d.text_color(p.text_dim)).child(line.clone()));
+            let mark = entry.is.marked().then(|| ui::badge(p, Some(fill), "!"));
+            let words = ui::list::two_lines(p, chosen, name.clone(), mark, line.clone());
             let id = format!("environment-row-{i}");
             let selector = id.clone();
             col = col.child(

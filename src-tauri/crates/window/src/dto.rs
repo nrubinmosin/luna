@@ -127,6 +127,58 @@ pub struct CodexFolderTrust {
     pub project: Option<ProjectTrust>,
 }
 
+/// Whether Claude Code trusts the folder a chat would start in.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeTrust {
+    /// By a mark of its own.
+    Own,
+    /// By the mark of another folder, this one.
+    Through(String),
+    Asks,
+    Unknown,
+}
+
+impl ClaudeTrust {
+    /// The core's answer. One from before Luna knew the CLI's rule says only
+    /// whether the folder has a mark of its own.
+    pub fn read(answer: &serde_json::Value) -> Option<ClaudeTrust> {
+        match answer.as_bool() {
+            Some(true) => Some(ClaudeTrust::Own),
+            Some(false) => Some(ClaudeTrust::Unknown),
+            None => ClaudeTrust::deserialize(answer).ok(),
+        }
+    }
+
+    pub fn trusted(&self) -> bool {
+        matches!(self, ClaudeTrust::Own | ClaudeTrust::Through(_))
+    }
+}
+
+/// A folder a Claude Code account's config marks trusted, by its name there.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeTrustedFolder {
+    pub folder: String,
+    pub without: ClaudeWithout,
+}
+
+/// What an interactive Claude Code does in a marked folder once its own mark
+/// is gone. The mark says more than that: a run with `-p` goes by it for some
+/// of the project's settings, whatever other folder is trusted.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeWithout {
+    /// Trusts it all the same, through this folder.
+    Through(String),
+    /// Asks again.
+    Asks,
+    /// May trust it all the same, for all Luna can tell.
+    Unknown,
+    /// Goes by no mark under this name.
+    Unused,
+}
+
 /// Claude Code reads the mode from its own settings on each start.
 pub const CLAUDE_OWN_MODE: &str = "claude";
 

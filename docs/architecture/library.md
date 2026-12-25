@@ -56,7 +56,7 @@ Each skill and instructions file has a **reach** in `settings.json`: `all`,
 For example, `["all", "!claude/home"]` applies to future accounts too, and
 `["all", "!claude", "claude/work"]` includes a specific Claude Code account
 alongside all Codex accounts. Named includes and exclusions follow
-renames only when the user chooses **Move rules** in Accounts. Deleting
+renames only when the user chooses **Give them to the new name** in Accounts. Deleting
 a native account drops its named reaches. Deleting a guest account leaves
 them alone. When an account falls outside an entry's reach, Luna removes
 the copy it manages for that account.

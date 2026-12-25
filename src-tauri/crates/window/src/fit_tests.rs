@@ -283,18 +283,32 @@ const OPENS: &[Opens] = &[
     popup("settings-back", "settings-ask-yes", "settings-ask"),
     popup("settings-updates-environments", "settings-open-environments", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
-    popup("accounts", "accounts-create", "accounts"),
-    popup("accounts-targets", "accounts-unblock-0", "accounts"),
-    popup("accounts-guest", "accounts-signin-1", "accounts"),
+    popup("accounts", "accounts-row-0-3", "accounts"),
+    popup("accounts-page", "accounts-untrust-0", "accounts"),
+    popup("accounts-codex", "accounts-open-trusted", "accounts"),
+    popup("accounts-refused", "accounts-signin", "accounts"),
+    popup("accounts-more", "accounts-delete", "accounts-more-list"),
+    popup("accounts-folder", "accounts-root-change", "accounts-root-list"),
+    popup("accounts-root", "accounts-root-ask-yes", "accounts-root-ask"),
+    popup("accounts-first", "accounts-first-codex", "accounts"),
+    popup("accounts-unlisted", "accounts-over-root", "accounts"),
+    popup("accounts-shared", "accounts-sync", "accounts"),
+    popup("accounts-shared-gone", "accounts-parent-claude", "accounts"),
+    popup("accounts-signed-out", "accounts-signin", "accounts"),
+    popup("accounts-late", "accounts-late-0-ok", "accounts"),
+    popup("accounts-add-elsewhere", "accounts-add-ok", "accounts-add-sheet"),
+    popup("accounts-targets", "accounts-place-2-start", "accounts"),
+    popup("accounts-stopped", "accounts-place-2-start", "accounts"),
+    popup("accounts-closed", "accounts-unblock", "accounts"),
+    popup("accounts-guest", "accounts-signin", "accounts"),
     popup("accounts-device", "login-close", "login"),
     popup("accounts-rules", "selectors-move", "selectors"),
     popup("accounts-paste-sources", "paste-source-0-1", "account-paste"),
     popup("accounts-paste-review", "paste-key-0", "account-paste"),
     popup("accounts-paste-confirmation", "paste-confirm-apply", "account-paste"),
-    popup("accounts-add", "accounts-create", "accounts"),
+    popup("accounts-add", "accounts-add-ok", "accounts-add-sheet"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
-    popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
-    popup("accounts-shared-single", "accounts-parent-codex", "accounts"),
+    popup("accounts-rename", "accounts-rename-ok", "accounts-rename-sheet"),
     popup("accounts-delete", "accounts-ask-yes", "accounts-ask"),
     popup("accounts-signin", "login-close", "login"),
     popup("accounts-editor-json", "config-check", "account-editor"),
@@ -346,6 +360,8 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-models", "newchat-model-0", "newchat-model-list"),
     popup("dialog-new-chat-codex-models", "newchat-model-0", "newchat-model-list"),
     popup("dialog-new-chat-untrusted", "newchat-trust", "newchat"),
+    popup("dialog-new-chat-trusted-above", "newchat-trust-through", "newchat"),
+    popup("dialog-new-chat-trust-unknown", "newchat-trust-it", "newchat"),
     popup("dialog-new-chat-codex-untrusted", "newchat-trust", "newchat"),
     popup("dialog-new-chat-worktree", "newchat-worktree", "newchat"),
     popup("dialog-new-chat-worktree-untrusted", "newchat-trust-it", "newchat"),
@@ -1133,13 +1149,13 @@ fn every_control_is_in_reach(cx: &mut TestAppContext, shard: usize) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
+fn accounts_rename_controls_fit_a_small_window(cx: &mut TestAppContext) {
     let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-rename" && s.theme == ThemePref::Light).unwrap();
     let at = (683., 400., 1.);
     let (_view, cx) = open(cx, &scene, at);
-    let selectors = ["accounts-rename-ok-0", "accounts-rename-cancel-0"];
+    let selectors = ["accounts-rename-ok", "accounts-rename-cancel"];
     for selector in selectors {
-        assert!(cx.debug_bounds(selector).is_some(), "{selector} is missing from the rename row");
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is missing from the question");
     }
     let opened = OPENS.iter().find(|o| o.scene == scene.name);
     let findings = out_of_reach(cx, scene.name, &selectors, size(px(at.0), px(at.1)), Reach::of(opened));
@@ -1183,7 +1199,14 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                 || (selector.starts_with("newchat") && !selector.starts_with(over))
                 || (frame == "newchat-model-list" && selector == "newchat-model-note")
         }
-        Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
+        Some(frame @ ("accounts-ask" | "accounts-add-sheet" | "accounts-rename-sheet" | "accounts-root-ask")) => {
+            let own = format!("{}-", frame.strip_suffix("-sheet").unwrap_or(frame));
+            selector.starts_with("accounts") && !selector.starts_with(&own)
+        }
+        Some("accounts-more-list") => {
+            selector.starts_with("accounts") && !matches!(selector, "accounts-more-list" | "accounts-rename" | "accounts-delete")
+        }
+        Some("accounts-root-list") => selector.starts_with("accounts") && !selector.starts_with("accounts-root-"),
         Some("selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept") => {
             selector == "accounts"
                 || selector.starts_with("accounts-")

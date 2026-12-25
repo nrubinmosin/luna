@@ -3,7 +3,7 @@
 
 use super::parts::Draw;
 use super::{CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
-use crate::accounts::AccountsRoot;
+use crate::accounts::{AccountsRoot, root_question};
 use crate::banner;
 use crate::desktop::{GsyncStatus, Pick, PickKind, cmd as desktop_cmd};
 use crate::dto::{LinkState, WaitingTexts};
@@ -1139,14 +1139,8 @@ impl SettingsPanel {
                 (title, self.restart_text(cx), "Restart", true)
             }
             Ask::AccountsRoot { own } => {
-                let now = self.accounts_root.as_ref().map(|root| format!("\n\nNow: {}", root.path)).unwrap_or_default();
-                let body = format!(
-                    "Luna then lists the accounts it finds in {}: Claude Code's in anthropic, Codex's in openai. It moves nothing. To keep the \
-                     accounts you have, move their folders there first. Running sessions stay where they are.{now}",
-                    if *own { "its own folder" } else { "the new folder" }
-                );
-                let title = if *own { "Use Luna's own accounts folder?" } else { "Choose another accounts folder?" };
-                (title.into(), body, if *own { "Use it" } else { "Choose…" }, false)
+                let (title, body, yes) = root_question(*own, self.accounts_root.as_ref());
+                (title.into(), body, yes, false)
             }
         };
         Confirm {
@@ -1154,7 +1148,7 @@ impl SettingsPanel {
             body: body.into(),
             yes: yes.into(),
             danger,
-            on_yes: self.act(cx, |v, window, cx| v.yes(window, cx)),
+            on_yes: Some(self.act(cx, |v, window, cx| v.yes(window, cx))),
             on_no: self.no(cx),
         }
     }
@@ -1168,7 +1162,7 @@ impl SettingsPanel {
 
     /// A question there is nothing left to say yes to: `why`, and a way out.
     fn notice(&self, title: String, why: &'static str, cx: &Context<Self>) -> Confirm {
-        Confirm { title: title.into(), body: why.into(), yes: "Close".into(), danger: false, on_yes: self.no(cx), on_no: self.no(cx) }
+        Confirm { title: title.into(), body: why.into(), yes: Default::default(), danger: false, on_yes: None, on_no: self.no(cx) }
     }
 
     // ------------------------------------------------------------- drawing

@@ -520,7 +520,7 @@ impl Scene {
             host.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
         }
         crate::dialogs::demo::new_chat(&host, self.name);
-        if matches!(self.name, "accounts" | "accounts-shared-single") {
+        if ACCOUNT_CARDS.contains(&self.name) {
             crate::panels::demo::account_cards(&host);
         }
         host.answer(cmd::SESSIONS_META, looks());
@@ -537,6 +537,10 @@ impl Scene {
             self.name,
             "accounts-targets"
                 | "accounts-guest"
+                | "accounts-stopped"
+                | "accounts-closed"
+                | "accounts-add"
+                | "accounts-add-elsewhere"
                 | "accounts-rules"
                 | "accounts-device"
                 | "accounts-paste-sources"
@@ -664,10 +668,15 @@ impl Scene {
                     );
                 }
                 guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
+                guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
+                guest.answer(
+                    crate::panels::cmd::CLAUDE_TRUSTED_FOLDERS,
+                    json!([{ "folder": "/home/agent/projects/shop-app", "without": "asks" }]),
+                );
             } else {
                 guest.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
             }
-            if self.name == "settings-updates-environments" {
+            if matches!(self.name, "settings-updates-environments" | "accounts-targets" | "accounts-stopped" | "accounts-add-elsewhere") {
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
                 *stopped.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
@@ -748,6 +757,18 @@ pub fn accounts() -> Value {
         { "provider": "codex", "name": "personal", "path": "C:\\accounts\\openai\\personal" },
     ])
 }
+
+/// The scenes of Accounts with four accounts, each in its own state.
+const ACCOUNT_CARDS: &[&str] = &[
+    "accounts",
+    "accounts-page",
+    "accounts-codex",
+    "accounts-refused",
+    "accounts-more",
+    "accounts-folder",
+    "accounts-shared",
+    "accounts-parent",
+];
 
 fn guest_chat_accounts() -> Value {
     json!([
@@ -1221,7 +1242,31 @@ pub fn scenes() -> Vec<Scene> {
                         json!({"revision":"revision","from":["agent block"],"to":["skill review"]}),
                     ));
                 }
-                "accounts-targets" => {
+                "accounts-refused" => {
+                    let mut list = crate::panels::demo::accounts();
+                    list[0]["blocked"] =
+                        json!({ "reason": "Your organization asks you to verify your identity.", "lastSeenAtMs": 1_763_540_000_000u64 });
+                    let main = json!({ "provider": "claude", "name": "main", "path": "C:\\Users\\me\\luna-accounts\\anthropic\\main" });
+                    list.as_array_mut().unwrap().insert(0, main);
+                    scene.answers.push((cmd::LIST_ACCOUNTS, list));
+                }
+                "accounts-shared-gone" => {
+                    let sync = json!({ "claude": "office", "codex": null, "onStart": true });
+                    scene.answers.push((crate::panels::cmd::SETTINGS_SYNC_STATE, sync));
+                }
+                "accounts-signed-out" => {
+                    let out = json!({ "signedIn": false, "refreshError": "sign-in expired — log in again" });
+                    scene.answers.push((crate::panels::cmd::ACCOUNT_LIMITS, out));
+                }
+                "accounts-late" => {
+                    scene.failures.push((crate::panels::cmd::SET_ACCOUNTS_ROOT, "Chats are running on these accounts — stop them first"))
+                }
+                "accounts-first" => {
+                    scene.answers.push((cmd::LIST_ACCOUNTS, json!([])));
+                    scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!([])));
+                }
+                "accounts-unlisted" => scene.failures.push((cmd::LIST_ACCOUNTS, "D:\\accounts: The device is not ready. (os error 21)")),
+                "accounts-targets" | "accounts-closed" => {
                     scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/home", "codex/office"])))
                 }
                 // Chats on the account the question names.

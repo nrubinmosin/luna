@@ -43,11 +43,12 @@ fn trouble(p: &Palette, tone: Tone, text: &str) -> AnyElement {
 
 impl LibraryPanel {
     /// The hooks of one account, as its button in Accounts asks: its own page,
-    /// or the first hook it has once they are read.
-    pub(crate) fn show_hooks_of(&mut self, target: Target, account: AccountRef, window: &mut Window, cx: &mut Context<Self>) {
+    /// or the first hook it has once they are read; `add`, the form of a new
+    /// one.
+    pub(crate) fn show_hooks_of(&mut self, target: Target, account: AccountRef, add: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.look(View::Everything, cx);
         self.group = Some(Group::Hooks);
-        self.guard(Next::HooksOf(target, account), window, cx);
+        self.guard(Next::HooksOf(target, account, add), window, cx);
         cx.notify();
     }
 
@@ -64,6 +65,9 @@ impl LibraryPanel {
         let Some(source) = hooks.source_at(&target, &account).filter(|s| s.read || s.error.is_some()) else { return };
         let owner = source.owner.clone();
         self.finding = false;
+        if std::mem::take(&mut self.adding) {
+            return self.add_hook(window, cx);
+        }
         let own = self.shown(cx).and_then(|s| s.hooks.iter().find(|h| h.has(&owner)).map(|h| Sel::Hook(h.key.clone())));
         let source = self.hooks.read(cx).source(&owner);
         let shared = || Some(self.shared_of(source?, cx).first()?.0.clone());
@@ -605,7 +609,7 @@ impl LibraryPanel {
             }
             "of" => {
                 let Scope::Account(account) = super::super::gets::scope_of(text) else { return false };
-                self.show_hooks_of(Target::ThisPc, account, window, cx);
+                self.show_hooks_of(Target::ThisPc, account, false, window, cx);
             }
             "event" => self.hooks.update(cx, |h, cx| h.set_event(text, cx)),
             "matcher" | "command" | "timeout" => {

@@ -1928,7 +1928,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | --- | --- | --- |
 | `library/` | a list and a page for each skill, instructions file, hook of an account and text of Luna's, with gpui-component's Markdown editor; **Check a session**; Review ([Library](library.md#the-window)) | `library_*`, `set_library_draft` (sent), `account_hooks`, `account_hook_effects`, `change_account_hook` |
 | `settings/` | a list of six pages with a line on how each stands, and the page chosen (`view.rs`): Window, New chats, Helpers, Trusted folders and This PC (`parts.rs`), Updates with Luna, its core and each CLI (`updates.rs`) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, the accounts' folder and the library's, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | target selector, account cards grouped by provider, usage, sign-in, per-account settings editor. An account's **Hooks** opens Library on them. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands |
+| `accounts/` | the accounts of every place in a list, and the page of the one chosen: how it stands, its limits, who may use it, its settings, hooks and trusted folders; what the accounts of a CLI share; names kept from helpers without an account | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `account_hooks`, `claude_trusted_folders`, `claude_untrust_folder`, `codex_trusted_roots`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
 Session Properties opens for the exact ID picked in the pane or chat row
@@ -2121,41 +2121,62 @@ of its own (`rename_account_on_attachment`, `accounts_changed_by`), so the chats
 follow and the list is asked again even when the accounts window was closed
 before the answer came.
 
-**The agents' switch** on This PC (`accounts/view.rs`). Each account card has a box
-below its usage windows:
-"Agents may spawn sessions on this account", over the core's own list of
-accounts kept from agents (`agent_blocked_accounts`, as `provider/name`, in the
-core's settings; the spawn code reads it, `agents/spawn/account.rs`). The list
-is asked as the window opens and on every load and Refresh, and the box stays
-disabled until it has come. Flipping it sends `set_agent_account` (`{ provider,
-name, allowed }`, the page's command) and takes the list the core answers. It
-is refused with the update freeze's reason before the core is asked
-(`Workspace::unfrozen`), as a rename is. Only This PC edits this rule. The
-provider and name apply across targets. Blocks without a matching
-local account appear above the cards with a Clear block action.
+**The Accounts panel** (`accounts/`). `view.rs` has the list, which page is up,
+the menus, the form of a new account and the question before another accounts
+folder. `place.rs` has a `Place` for each place there is: what is read of its
+core, what is asked of it, and the windows an action of its opens over the panel
+(the rename and delete questions, the sign-in, the editor, the copy of
+settings). `page.rs` draws the pages and `state.rs` words how an account stands,
+so that its sentence, its line in the list and its main button never part.
 
-**Accounts layout.** The selector lists This PC first, then environments in
-registration order. Offline targets are disabled. The choice belongs only
-to the panel. Switching creates a fresh entity bound to the target, closes
-a login on its original link and retires pending questions. A lost
-connection also closes the login. A healthy reader can keep a login
-through a coordinator change. The scroll area contains the add form and
-the provider cards. Shared settings and root controls appear on This PC
-only. See [Accounts](accounts.md) for the shared rename decision.
-Folder changes use the host picker and refresh the panel and workspace
-account lists. The panel clears open rename, delete confirmation, and
-editor state when changing the root. Rename takes the selected folder's
-identity before accepting the new name. The host serializes root changes,
-rename, delete, and editor writes with the shared account-settings lock.
-The on-start sync choice applies to both providers. The
-backend provides a copy report for manual syncs in the current panel
-session. Reset labels show the local clock time. Codex sync preserves
-account-specific trust and skips a child whose TOML is invalid, so its
-card describes those backend rules.
+- A `Place` is kept while its models are the same (`follow_places`): an
+  environment attached anew is another, and what goes away ends its sign-in. An
+  answer that comes for a place shows only there, whatever page is up.
+- What came of something asked on a page is said on that page (`Place::tell`).
+  With another one up by then, or a narrow window's list in its place
+  (`page_up`), it is a line over the list that names the account
+  (`Late`), until **OK**. The form of a new account is told apart by an `Rc` that
+  dies with it: an answer to a closed one neither touches the next form nor opens
+  the sign-in.
+- The account the others copy counts as gone once the list has none of its name
+  (`Place::source`): nothing is then called a copy of it. The core forgets it
+  with a deletion, an older one does not.
+- The page chosen stays while its place is not read, and says why. Once the
+  account is gone, the first of the same place comes, never one of another
+  place (`settle`). A new account and a new name are followed (`Moved`).
+- While a window or question is over the panel, `accounts-target` and other
+  screens' links leave it on the place it is on.
+- An account's hooks and trusted folders are read as its page is first shown,
+  and again each time it is chosen (`read_details`). The accounts and limits of
+  every connected place are read as the panel opens and on Refresh.
+- A trusted folder taken back is told by what the core said of it before
+  (`ClaudeWithout`, [accounts](accounts.md#trust)): Luna says that Claude Code
+  asks again only where the core knew it.
+
+**The switch for helpers** ("Helpers and leads may use it") goes over This PC's
+core's own list of accounts kept from agents (`agent_blocked_accounts`, as
+`provider/name`, in the core's settings; the spawn code reads it,
+`agents/spawn/account.rs`), on the pages of every place. The list is asked as
+the panel opens and on Refresh, and the switch stays off limits until it has
+come. Flipping it sends `set_agent_account` (`{ provider, name, allowed }`) and
+takes the list the core answers. It is refused with the update freeze's reason
+before the core is asked (`Workspace::unfrozen`), as a rename is. A name in it
+that no account listed has gets a page of its own.
+
+A lost connection closes a login. A healthy reader can keep a login through a
+coordinator change. See [Accounts](accounts.md) for the shared rename decision.
+Folder changes use the host picker and refresh the panel and workspace account
+lists. The panel clears an open rename, delete question and editor when changing
+the root. Rename takes the folder's identity before accepting the new name. The
+host serializes root changes, rename, delete, and editor writes with the shared
+account-settings lock. The on-start sync choice applies to both providers. The
+backend provides a copy report for manual syncs in the current panel session.
+Reset labels show the local clock time. Codex sync preserves account-specific
+trust and skips a child whose TOML is invalid.
 
 **Editing CLI settings** (`accounts/editor.rs`, ADR-0038). The editor
 obtains the account folder identity and checks its path against the
-selected card. The editor's held walk checks the root filesystem under
+account chosen. The editor's held walk checks the root filesystem under
 the platform policy in threat-model B5. Read, Check, Format, and Save
 all carry that identity.
 The JSON and TOML editor uses GPUI's tinted gutter and diagnostic
@@ -2178,7 +2199,7 @@ Default resolves the Documents directory before writing the root setting.
 
 **Signing in** (`accounts/login.rs`): Sign in, offered on an account whose
 limits say signed out or could not be read, and opened by itself for the
-account `create_account` answers it made (`AccountsPanel::create`, as the
+account `create_account` answers it made (`Place::create`, as the
 page's store did) and bound to that folder's identity, which the login's
 start carries (`accountId`) and the core checks, opens a window over the Accounts
 one with a `TermPane` on the account's login session. The host calls `ensure_claude_session` of a bare `claude` (model
@@ -2225,11 +2246,12 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 (`keys ctrl-s`, `text ...`) and the panels' own lines (`panel library`,
 `select skill review`, `new instructions <name>`, `rename skill <from>
 <to>`, `save`, `reload`, `overwrite`, `restore`, `source <folder>|default`,
-`sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
-claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
-terminal), `edit-account <n>` (the nth account's settings editor),
-`config check|format|save|reload|overwrite|yes`, `hooks <n>` (the nth
-account's hooks in Library), `library-hook find <text>|add|edit <n>|remove
+`sync`, `page updates`, `setting sound off`, `cli-check claude`; in Accounts, on
+the nth account of the place it is on (`accounts-target <place>`), `account
+<n>`, `signin <n>`, `rename <n>`, `delete <n>`, `edit-account <n>`, `hooks <n>`
+and `paste-settings <n>`, and `add-account claude <name>`, `account-shared
+claude`, `account-closed <cli>/<name>`, `accounts-menu <menu>`;
+`config check|format|save|reload|overwrite|yes`, `library-hook find <text>|add|edit <n>|remove
 <n>|account <key>|event <name>|matcher <text>|command <text>|timeout
 <text>|save|reload|yes`, `shared-hook <action> [text]` (`drive_shared` in
 `library/view/shared.rs` lists them), `library-check <session>`, `library-rule <environment>|pc
@@ -2346,7 +2368,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   ask it, whose answer is the folder's refusal and whether it is in git
   (`inGit`); outside git the line says so instead. It is a flag the CLI is
   given; Luna makes no worktree.
-  A folder the account has not trusted shows the trust box, unticked. A
+  A folder the account has not trusted shows the trust box, unticked. One
+  Claude Code trusts through another folder names that one, and where the
+  core cannot tell (`unknown`) the page does not say that the CLI would ask. A
   ticked Claude Code box writes the account's mark (`claude_trust_folder`)
   before the chat exists. A new Claude Code worktree requires account trust.
   The Codex trust lookup returns the project key and its directory identity
@@ -2721,9 +2745,13 @@ box ticked (`dialog-new-chat-worktree`), without it for a folder not in git
 `-sandboxes`, driver line `newchat menu <field>`), on a model its CLI no
 longer lists (`-retired`, `-codex-retired`), under the keyboard (`-keys`,
 driver line `keys`), and a quick chat (`dialog-quick-chat`); the
-accounts' their add form (`accounts-add`, driver line `adding`), a name in
-edit (`accounts-rename`, `rename <n>`) and the parent's list open
-(`accounts-parent`, `menu <id>`); the board's the peek's menu (`peek-menu`) and
+accounts' the form of a new one (`accounts-add`, driver line `adding`), a name in
+edit (`accounts-rename`, `rename <n>`), none yet (`accounts-first`), a folder that
+cannot be opened (`accounts-unlisted`), the list of whose settings to copy open
+(`accounts-parent`, `accounts-menu parent`), that account gone
+(`accounts-shared-gone`), a sign-in that ended (`accounts-signed-out`), a refusal
+that came late (`accounts-late`) and the form for a place that takes none
+(`accounts-add-elsewhere`); the board's the peek's menu (`peek-menu`) and
 a bottom pane's of four (`pane-menu-bottom`); the
 helpers' fourteen at work under one chat (`dialog-helpers-many`), and the
 popover hung from what opened it (driver line `dialog helpers <chat>|all

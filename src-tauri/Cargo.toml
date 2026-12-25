@@ -31,7 +31,9 @@ base64 = "0.23"
 jiff = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a settings file Luna edits keeps its keys where the user put them.
-serde_json = { version = "1", features = ["preserve_order"] }
+# A file of someone else's is written back with its keys in place and its
+# numbers to the last digit.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 dirs = "7"
 portable-pty = "0.9"
 # Luna's own requests (src/http.rs) and the updater's: rustls on ring with

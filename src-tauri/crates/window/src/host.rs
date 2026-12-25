@@ -173,6 +173,12 @@ impl SessionPaths {
         ch == '/' || (!self.is_guest() && ch == '\\')
     }
 
+    /// A path of Claude Code's, which writes them all with forward slashes,
+    /// as the window has the others.
+    pub fn native(self, path: &str) -> String {
+        if self.windows() { path.replace('/', "\\") } else { path.to_owned() }
+    }
+
     pub fn child(self, parent: &str, name: &str) -> String {
         if self.is_guest() {
             format!("{}/{name}", parent.trim_end_matches('/'))

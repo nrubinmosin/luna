@@ -115,7 +115,7 @@ are recorded by operation. Failed and canceled transfers give a fixed
 reason. An environment status read of 12 seconds or more records one
 `background-command` diagnostic per environment until a faster read
 completes or polling stops for two minutes. Overlapping readers share
-the same check. Stop, Remove, Update, Open in Terminal, Paste from, and
+the same check. Stop, Remove, Update, Open in Terminal, Copy from another account, and
 Library review and exchange retain their own background timings. These
 records omit paths, filenames, and settings keys.
 

@@ -22,7 +22,7 @@
   the account was chosen but does not get the item, with the reason beside it.
 - **New** in Library asks for accounts, sessions and places before it creates
   the item.
-- **Hooks** on an account's card opens Library on that account's hooks.
+- **Open in Library** on an account's page leads to that account's hooks.
 
 ### Fixed
 

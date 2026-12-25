@@ -26,6 +26,7 @@ mod view;
 pub use editor::EditorDoc;
 #[cfg(test)]
 pub use editor::StatusKind;
+pub(crate) use hooks::event_when;
 #[cfg(any(test, luna_test, feature = "shots"))]
 pub use view::Next;
 pub use view::{LibraryPanel, Sel};

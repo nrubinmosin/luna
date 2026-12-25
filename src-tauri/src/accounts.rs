@@ -314,17 +314,14 @@ pub(crate) fn rename_account(
             // Guest folder rules follow the local account in the same
             // transaction. The shared selectors still belong to This PC.
             if crate::core_volume::root().is_some() {
-                return crate::settings::update(|s| crate::library::rename_folder_account(&mut s.library, &old_key, &new_key));
+                return crate::settings::update(|s| {
+                    crate::library::rename_folder_account(&mut s.library, &old_key, &new_key);
+                    s.settings_parents.follow(provider, &name, Some(&to));
+                });
             }
             crate::settings::update_checked(|s| {
                 crate::library::apply_selector_choice(s, &old_key, &new_key, selectors.as_ref(), library)?;
-                let parent = match provider {
-                    Provider::Claude => &mut s.settings_parents.claude,
-                    Provider::Codex => &mut s.settings_parents.codex,
-                };
-                if parent.as_deref() == Some(name.as_str()) {
-                    *parent = Some(to.clone());
-                }
+                s.settings_parents.follow(provider, &name, Some(&to));
                 Ok(())
             })
         },
@@ -673,6 +670,7 @@ pub fn delete_account_checked(provider: Provider, name: String, path: String, id
                     library(&mut s.library);
                 }
                 s.provider_account_health.remove(&id);
+                s.settings_parents.follow(provider, &name, None);
             })
         },
     )

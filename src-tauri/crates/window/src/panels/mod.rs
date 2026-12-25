@@ -146,6 +146,11 @@ pub mod cmd {
     pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
     pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
     pub const ACCOUNT_HOOKS: &str = "account_hooks";
+    /// `{ accountPath }`: the folders a Claude Code account trusts
+    /// (dto.rs `ClaudeTrustedFolder`).
+    pub const CLAUDE_TRUSTED_FOLDERS: &str = "claude_trusted_folders";
+    /// `{ accountPath, folder }`: whether there was a mark to take back.
+    pub const CLAUDE_UNTRUST_FOLDER: &str = "claude_untrust_folder";
     /// The account's identity with `{ file, revision, change }`
     /// (account_hooks.rs `Change`): what it would do to other hooks.
     pub const ACCOUNT_HOOK_EFFECTS: &str = "account_hook_effects";
@@ -274,6 +279,8 @@ pub mod cmd {
         FORMAT_ACCOUNT_CONFIG,
         WRITE_ACCOUNT_CONFIG_CHECKED,
         ACCOUNT_HOOKS,
+        CLAUDE_TRUSTED_FOLDERS,
+        CLAUDE_UNTRUST_FOLDER,
         ACCOUNT_HOOK_EFFECTS,
         CHANGE_ACCOUNT_HOOK,
         ACCOUNT_CONFIG_DRAFT,
@@ -309,9 +316,9 @@ pub mod event {
 pub(crate) fn reconcile_accounts(models: &Models, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
-        && a.read(cx).belongs_to(models)
+        && let Some(place) = a.read(cx).place_of(models, cx)
     {
-        a.update(cx, |a, cx| a.reconcile(cx));
+        place.update(cx, |place, cx| place.reconcile(cx));
     }
 }
 
@@ -320,9 +327,9 @@ pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut Ap
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     if name == event::ACCOUNT_HEALTH {
         if let Some(Open::Accounts(a)) = layer.read(cx).open.clone()
-            && a.read(cx).belongs_to(models)
+            && let Some(place) = a.read(cx).place_of(models, cx)
         {
-            a.update(cx, |a, cx| a.reload_accounts(cx));
+            place.update(cx, |place, cx| place.reload_accounts(cx));
         }
         return;
     }
@@ -766,31 +773,43 @@ pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// `panel` from another screen: Accounts of the place `models` is, or one
+/// `panel` from another screen: Accounts on the place `models` is, or one
 /// that is This PC's. A panel in the way goes only as Esc would take it.
 pub(crate) fn open_for(panel: Panel, models: Models, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| {
-            let there = matches!(&l.open, Some(Open::Accounts(v)) if v.read(cx).belongs_to(&models));
-            let stays = if panel == Panel::Accounts { there } else { l.shown() == Some(panel) };
-            if !stays && !l.may_go(window, cx) {
+            if l.shown() != Some(panel) && !l.may_go(window, cx) {
                 return;
             }
-            if panel == Panel::Accounts && !there {
-                let layer = cx.weak_entity();
-                l.open = Some(Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))));
-                l.focus.focus(window, cx);
-                cx.notify();
-            } else {
-                l.open(panel, window, cx);
+            l.open(panel, window, cx);
+            if let Some(Open::Accounts(v)) = &l.open {
+                v.update(cx, |v, cx| v.go(models.host.binding().target, cx));
             }
         });
     }
 }
 
-/// Library, on the hooks of `account`: Accounts' Hooks. Accounts goes only as
+/// Accounts, with the form of a new account for the place `models` is.
+pub(crate) fn add_account(models: Models, window: &mut Window, cx: &mut App) {
+    let target = models.host.binding().target;
+    open_for(Panel::Accounts, models, window, cx);
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade())
+        && let Some(Open::Accounts(v)) = layer.read(cx).open.clone()
+    {
+        v.update(cx, |v, cx| v.ask_add(None, Some(target), window, cx));
+    }
+}
+
+/// Library, on the hooks of `account`, `add` with the form of a new one:
+/// Accounts' Hooks. Accounts goes only as
 /// Esc would take it. Called from its own handler, so once that is over.
-pub(crate) fn open_account_hooks(target: crate::identity::Target, account: crate::library::AccountRef, window: &mut Window, cx: &mut App) {
+pub(crate) fn open_account_hooks(
+    target: crate::identity::Target,
+    account: crate::library::AccountRef,
+    add: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.defer(cx, move |window, cx| {
         let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
         layer.update(cx, |l, cx| {
@@ -801,7 +820,7 @@ pub(crate) fn open_account_hooks(target: crate::identity::Target, account: crate
             }
             l.open(Panel::Library, window, cx);
             if let Some(Open::Library(v)) = &l.open {
-                v.update(cx, |v, cx| v.show_hooks_of(target, account, window, cx));
+                v.update(cx, |v, cx| v.show_hooks_of(target, account, add, window, cx));
             }
         });
     });
@@ -819,7 +838,7 @@ pub(crate) fn settings_changed(cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     match layer.read(cx).open.clone() {
         Some(Open::Settings(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
-        Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.load_blocked(cx)),
+        Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
         Some(Open::Library(v)) => v.update(cx, |v, cx| v.settings_changed(cx)),
         _ => {}
     }
@@ -940,10 +959,8 @@ pub(crate) fn describe(cx: &App) -> String {
 /// `page <key>`, `settings-ask restart|accounts-root|claude|codex` (a
 /// question of Settings put up), `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
-/// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
-/// `adding` (the add form open), `rename <n>` (the nth account's name in edit),
-/// `delete <n>` (the nth account), `signin <n>` (its login terminal), `yes` (the library's or the accounts'
-/// question up), each doing what its click does. True when the line was one
+/// `update-check`, `update-confirm`, `yes` (the library's question up), and
+/// those of Accounts (accounts/view.rs), each doing what its click does. True when the line was one
 /// of these and its panel is up. No line answers Settings' questions: Luna's update
 /// takes a person's yes.
 #[cfg(any(test, luna_test, feature = "shots"))]
@@ -1082,10 +1099,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.answer_yes(window, cx));
             true
         }
-        ("yes", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| v.answer_yes(cx));
-            true
-        }
         ("page", Some(Open::Settings(v))) => match crate::settings::Page::ALL.into_iter().find(|p| p.key() == rest) {
             Some(page) => {
                 v.clone().update(cx, |v, cx| v.show(page, cx));
@@ -1110,10 +1123,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.toggle_menu(rest, cx));
             true
         }
-        ("menu", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| v.open_parent_menu(rest, cx));
-            true
-        }
         ("compare", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.compare_with_luna(rest.to_owned(), cx));
             true
@@ -1126,63 +1135,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.open_update(cx));
             true
         }
-        ("add-account", Some(Open::Accounts(v))) => {
-            let (provider, name) = rest.split_once(' ').unwrap_or((rest, ""));
-            let Some(provider) = Provider::ALL.into_iter().find(|p| p.key() == provider) else { return false };
-            v.clone().update(cx, |v, cx| {
-                v.add_provider = provider;
-                v.add_field_value(name, window, cx);
-                v.create(window, cx);
-            });
-            true
-        }
-        ("signin", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
-            Ok(i) => {
-                v.clone().update(cx, |v, cx| v.sign_in_nth(i, window, cx));
-                true
-            }
-            Err(_) => false,
-        },
-        ("adding", Some(Open::Accounts(v))) => {
-            v.clone().update(cx, |v, cx| v.open_add(window, cx));
-            true
-        }
-        ("edit-account", Some(Open::Accounts(v))) => {
-            let Ok(i) = rest.parse::<usize>() else { return false };
-            v.clone().update(cx, |v, cx| v.edit_nth(i, window, cx));
-            true
-        }
-        ("paste-settings", Some(Open::Accounts(v))) => v.update(cx, |v, cx| v.paste_drive(rest, window, cx)),
-        ("config", Some(Open::Accounts(v))) => {
-            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
-            v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
-        }
-        ("hooks", Some(Open::Accounts(v))) => {
-            let Ok(i) = rest.parse::<usize>() else { return false };
-            v.clone().update(cx, |v, cx| v.hooks_nth(i, window, cx))
-        }
-        ("accounts-target", Some(Open::Accounts(v))) => {
-            v.update(cx, |v, cx| v.pick_target(rest, window, cx));
-            true
-        }
-        ("rename-to", Some(Open::Accounts(v))) => {
-            v.update(cx, |v, cx| v.rename_to(rest, window, cx));
-            true
-        }
-        ("rename", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
-            Ok(i) => {
-                v.clone().update(cx, |v, cx| v.rename_nth(i, window, cx));
-                true
-            }
-            Err(_) => false,
-        },
-        ("delete", Some(Open::Accounts(v))) => match rest.parse::<usize>() {
-            Ok(i) => {
-                v.clone().update(cx, |v, cx| v.ask_delete(i, cx));
-                true
-            }
-            Err(_) => false,
-        },
         ("cli-check", Some(Open::Settings(v))) => match [Provider::Claude, Provider::Codex].into_iter().find(|p| p.key() == rest) {
             Some(provider) => {
                 v.clone().update(cx, |v, cx| v.check_cli(provider, cx));
@@ -1190,6 +1142,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             }
             None => false,
         },
+        (_, Some(Open::Accounts(v))) => v.clone().update(cx, |v, cx| v.drive(verb, rest, window, cx)),
         _ => false,
     }
 }

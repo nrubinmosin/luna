@@ -448,6 +448,8 @@ sign-in failures and usage limits according to their existing rules.
 | 2.1.354 | which `permissions.defaultMode` it starts in. The highest of the account's `settings.json`, the project's `.claude/settings.json` and `.claude/settings.local.json` that names a mode wins. If the winner is one of the project's two files and says `auto` or `bypassPermissions`, it is ignored, and the account's word goes, past any other word of the project's (account `acceptEdits`, project `plan`, local `auto`: `acceptEdits`). An ignored `auto` over the account's `bypassPermissions` leaves neither: `default` with `-p`, auto mode in the terminal. With no word in force `-p` starts in `default`; the terminal starts in auto mode, or in Manual where the ignored word was `bypassPermissions`. The folder being trusted or not changes none of it. A value that is no mode (an unknown word, another case, a space before it, an empty one, a number) is dropped, and the file below goes. The terminal first opens "Settings Error", which says that files with errors are skipped entirely, with Fix with Claude, Exit and fix manually, and Continue without these settings; continuing gives the mode of the file below. `manual` is `default`. A `defaultMode` outside `permissions` counts only in the account's file, only as `default` or `manual`, and only with no other word in force: the terminal then starts in Manual (managed files too, by the changelog of 2.1.341). Run on Windows on 2026-12-22, signed out, against a stub model server: 127 runs with `-p`, 53 in a ConPTY; 2.1.355 gave the same on the 52 runs with `-p` it was given. Managed files were not run. The changelog has `bypassPermissions` in a project's files ignored "like `auto`" since 2.1.257, so the oldest version Luna runs, 2.1.325, has the rule; it was not run there | one reader for New chat, `luna_account_get`, a helper's mode and whether a session is unrestricted (`claude/defaults.rs` `in_force`). Where it finds no word in force a helper is passed `auto` and a chat counts as held, so a version that differs makes nothing wider. Under a value that is no mode it shows the file below, but a chat counts as held and a helper left to the files as one that may be unrestricted |
 | 2.1.357 | `sandbox.autoAllowBashIfSandboxed` lets a sandboxed command run unasked in the modes that ask, and "still defaults to false". Read in the binary's strings, not run. That `permissions.allow` rules of every settings file hold together was not run either | New chat says "except what its rules allow" where a file has either (`claude/defaults.rs` `lets_go`). For Codex, what widens a sandbox is `[sandbox_workspace_write]` and its command rules, which New chat says too (`codex/defaults.rs` `WorkspaceWrite`, `codex/rules.rs`). For neither CLI does the sentence cover MCP tools set to approve, hooks that approve by themselves, or policy from the registry or a server |
 | 2.1.357 | what runs unasked with no rule and no sandbox: in `default` a built-in set of commands that only read (`ls`, `cat`, `git status`), in `acceptEdits` also file edits and `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed` on paths in the working folders. Read in its docs ([permission modes](https://code.claude.com/docs/en/permission-modes), [read-only commands](https://code.claude.com/docs/en/permissions#read-only-commands)) on 2026-12-24, not run | New chat says "asks before edits and commands that do more than read" and "changes files by itself and asks before commands that do more" |
+| 2.1.358 | when an interactive start asks whether to trust the folder, by a folder marked `hasTrustDialogAccepted` in the account's `.claude.json`: [the table](#when-claude-code-asks-about-trust). `--worktree` in a repository not trusted by that rule ends with "Workspace trust not yet accepted". A mark taken out of the file while the CLI ran in that folder stayed out: it wrote the file again after a prompt and as it exited (`/exit`, Ctrl+C twice), each time without the mark. The next start asked | New chat's sentence and the list of an account's trusted folders go by that rule (`claude/trust/rule.rs`), and say they cannot tell where Luna is not sure. The tick in New chat writes the mark under the name the CLI looks for. Codex decides by the folder, its project root, then its repository (`codex/trust.rs` `Decisions::layer_decision`) |
+| 2.1.358 | a run with `-p` never asks, and goes by the folder's own mark for some of what the project brings. With only a folder above marked, outside git, it ignored the folder's `permissions.allow` as untrusted and did not run the `headersHelper` of the project's MCP server; with the folder's own mark it ran it. Only `true` is a mark: `"yes"` and `1` are not | taking a mark back can change a `-p` run where another folder still keeps the question away, so no text of Luna's says that it changes nothing |
 | 2.1.354 | `claude --resume <id>` with no `--permission-mode` brings back the mode the session was last in, whatever `defaultMode` says: plan, `acceptEdits` and `auto` each came back. `bypassPermissions` and Manual (`default`) do not: the session follows the settings as they are now. The screen shows the mode before any prompt, the first `UserPromptSubmit` hook carries it, and `SessionStart` has no `permission_mode`. The CLI goes by the last `{"type":"permission-mode","permissionMode":…,"sessionId":…}` line of the transcript, over the `permissionMode` of any `user` line, which it uses only where there is no such entry. It writes the entry as a session starts, at each switch, also with no prompt after it, and again about every 100 KB. Seen live on 2026-12-22, offline with a dummy key in a Linux container; the [documentation](https://code.claude.com/docs/en/sessions.md#permission-mode-on-resume) says the same of the modes | a chat left to its settings and resumed counts by them only where that entry is one of those two (`agents/authority.rs` `resumes_by_settings`); a transcript with no entry counts as not known, and a hook settles it |
 | 2.1.322 | `claude -p --input-format stream-json --output-format stream-json --verbose` answers a `{"type":"control_request","request_id":…,"request":{"subtype":"initialize"}}` line on stdin with a `control_response` whose `response.response.models[]` is the SDK's `ModelInfo` (`value`, `resolvedModel`, `displayName`, `description`, `supportsEffort`, `supportedEffortLevels`, …; a first `value: "default"` entry whose `resolvedModel` is the model a session runs on when nothing names one), and `account.tokenSource`, before any prompt: no turn runs. Closing stdin then ends it. Seen live signed out (a fresh config folder): the four aliases, each `low`…`max`, `account: {tokenSource: "none", apiProvider}`. Seen live signed in (a clone of a Claude Ultra account): the same four aliases and levels, no older models, `account: {email, subscriptionType, apiProvider}` with no `tokenSource`; the run wrote no `cache/model-catalog/`, so the older models come only from the catalog the interactive CLI keeps | asked on the account when it has no current catalog, or for its default model, which the catalog does not say; the answer kept per account when signed in (fixtures `claude/testdata/initialize-2.1.322.json`, `initialize-signed-in-2.1.322.json`) |
 | 2.1.322 | `--permission-mode` takes `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` and `plan` (its help; `default` too, left out of the help): the binary's mode list is `acceptEdits, auto, bypassPermissions, default, dontAsk, plan`, and `manual` is read as `default` (`e==="manual"?"default":e`). In `auto` a model reviews what would go further, and where that review cannot run ("Auto mode is unavailable") the call is refused, not asked; `dontAsk` refuses what the allow rules do not let through. Read in the binary's strings and help, not run live with `-p` | a Claude Code helper may start in `auto` or `dontAsk` (`CLAUDE_MODES`) where its spawn names it; `manual` is not a helper mode Luna spells. A settings file's `defaultMode` is read as any of the six (`claude/defaults.rs`), `dontAsk` too: a new chat or helper that uses a configured mode gets no `--permission-mode`. |
@@ -521,6 +523,60 @@ Claude Code 2.1.332 ran a project-local `SessionStart` hook under `-p` on
 a fresh throwaway account that had never accepted project trust. The hook
 created a marker before the model call, which was directed to loopback.
 Luna needs no extra grant for Claude Code helpers.
+
+## When Claude Code asks about trust
+
+Claude Code 2.1.358 on Windows, seen on 2026-12-24: an interactive start in a
+pseudo-console, offline, with an invented key and an account whose
+`.claude.json` marks one folder. The question reads "Trust this folder?" or
+"Trust this repository?" and names the folder a yes would mark. Not tried: on
+Linux or macOS, on a network share, on a drive made with `subst`. The live test
+`claude_asks_about_trust_where_luna_says_it_does` asks the installed CLI about
+six of these; `claude/trust/rule.rs` holds the rest as unit tests.
+
+It compares names letter by letter with its own spelling of the start folder:
+forward slashes, links resolved to their targets, and otherwise the letters as
+they were given, the drive's included.
+
+| Started in | Marked | Asks |
+|---|---|---|
+| a folder outside git | the folder, or any folder above it, the drive's root and the home folder included | no |
+| | only a folder below it | yes |
+| `E:/r/p`, or a folder in it | `e:/r/p`, or `E:/r/P` | yes |
+| `e:/r/p` | `e:/r/p` | no |
+| `E:/r/P`, which is `p` on the disk | `E:/r/P` | no |
+| | `E:/r/p` | yes |
+| any folder | its name with backslashes, with a slash at the end, or in another Unicode form | yes |
+| a junction or a symlink, or a folder in one | the target, or a folder above the target | no |
+| | the link's own name, or the folder the link is in | yes |
+| a junction made to `e:/r/p` | `E:/r/p` | yes |
+| a folder in a repository | the root, or a folder between it and the start | no |
+| | a folder above the root, a repository there included | yes |
+| a folder with a `.git` that is an empty folder, a file of any text or a link to either | a folder above it | yes |
+| a folder with a `.git` link that leads nowhere | a folder above it | no |
+| a folder in a repository's `.git` | the repository | no |
+| a bare repository | a folder above it | no |
+| a submodule, or a folder with its repository elsewhere (`--separate-git-dir`) | the folder around it, or that repository | yes |
+| a linked worktree, or a folder in one | the worktree, or the main checkout; for a bare repository, the repository | no |
+| | a folder above either, or one in the main checkout | yes |
+| a linked worktree of a submodule | the submodule's folder in `.git/modules` | no |
+| | the submodule's checkout | yes |
+| a linked worktree of a repository made with `--separate-git-dir` | the repository's folder, or its checkout | yes |
+| a linked worktree reached through a junction | the main checkout | no |
+| a linked worktree whose `.git` file names the main checkout in other letters, or through a junction | the main checkout as that file names it | no |
+| | the main checkout as it is on the disk | yes |
+| a linked worktree started as `e:/…`, its `.git` file naming `E:/…` | the main checkout as `e:/…` | no |
+| | as `E:/…` | yes |
+| a worktree the repository has registered elsewhere, or without its `commondir` or `gitdir` | the main checkout | yes |
+| a folder whose `.git` file points at a repository's own `.git` | that repository | yes |
+
+A `.git` file with no space after `gitdir:` made it ask "Trust every worktree
+listed in this folder, now or later?", though the main checkout was marked.
+
+With its marks in `<account>/.config.json` and no `.claude.json` there, it went
+by them and did not ask; Luna reads only `.claude.json`. With
+`CLAUDE_CODE_SANDBOXED` set it asked nowhere. Not tried: both files at once, a
+short name such as `PROGRA~1`, and a `.git` file with a byte order mark.
 
 ## Codex
 

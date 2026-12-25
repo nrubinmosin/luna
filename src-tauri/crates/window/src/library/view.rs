@@ -170,7 +170,8 @@ pub enum Next {
     /// The window closes.
     Close,
     /// An account's hooks, as Accounts asks for them.
-    HooksOf(crate::identity::Target, AccountRef),
+    /// `true`, with the form of a new one.
+    HooksOf(crate::identity::Target, AccountRef, bool),
     /// Accounts in the window's place.
     Accounts,
     Rename(Entry, String),
@@ -265,6 +266,8 @@ pub struct LibraryPanel {
     hooks_of: Option<(crate::identity::Target, AccountRef)>,
     /// Its page goes to its first hook once they are read.
     finding: bool,
+    /// Once they are known, the form of a new hook for it.
+    adding: bool,
     pub selected: Option<Sel>,
     pub editor: Option<Entity<EditorDoc>>,
     /// What to go to once the editor's text is saved.
@@ -359,6 +362,7 @@ impl LibraryPanel {
             shared,
             hooks_of: None,
             finding: false,
+            adding: false,
             selected: None,
             editor: None,
             after_save: None,
@@ -567,9 +571,9 @@ impl LibraryPanel {
                 self.opened = true;
                 self.rule = Some((env, path));
             }
-            Next::HooksOf(target, account) => {
+            Next::HooksOf(target, account, add) => {
                 self.show(Sel::HooksOf(target.clone(), account.clone()), None, window, cx);
-                (self.hooks_of, self.finding) = (Some((target, account)), true);
+                (self.hooks_of, self.finding, self.adding) = (Some((target, account)), true, add);
                 self.find_hooks(window, cx);
             }
             Next::Close => self.close(cx),

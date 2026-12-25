@@ -41,11 +41,8 @@ gives to chats and no tool does yet is a `gap:` that names it.
 
 ## Gaps in the window
 
-The rows below whose **In the window** cell says `gap`. MCP gaps are too many to
-list: they are the rows with `gap` under **MCP tool**.
-
-- `claude_trust_folder`: the trust a Claude Code account gives a folder cannot
-  be listed or taken back.
+The rows below whose **In the window** cell says `gap`. There are none now. MCP
+gaps are too many to list: they are the rows with `gap` under **MCP tool**.
 
 ## To be removed
 
@@ -129,13 +126,13 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `library_hook_script` | Reads a script the person picked | a shared hook's form → **Choose a file…** | none: no session sees or changes them (ADR-0049) | This PC |
 | `library_hook_share` | Reads an account's own hook as one of the Library's, with the accounts that have it too | the page of an account's own hook → **Share…** | none: no session sees or changes them (ADR-0049) | This PC |
 | `get_accounts_root` | Reads the folder that holds the account folders | Settings → This PC → **Accounts**; Accounts → **Accounts folder** (This PC; an environment's folder is fixed, `core_volume.rs`) | `luna_settings_get` | both |
-| `set_accounts_root` | Changes that folder | Settings → This PC → Accounts → **Change…**, **Use Luna's own**; Accounts → Accounts folder → **Change...** or **Default** | none: another folder brings other sign-ins, hooks and permission rules at one stroke (ADR-0050) | This PC |
+| `set_accounts_root` | Changes that folder | Settings → This PC → Accounts → **Change…**, **Use Luna's own**; Accounts → **Accounts folder** → **Choose another…**, **Use Luna's own** | none: another folder brings other sign-ins, hooks and permission rules at one stroke (ADR-0050) | This PC |
 | `helper_settings` | Reads the helper limits | Settings → **Helpers** | `luna_settings_get` | both, from This PC |
 | `set_max_helpers` | Sets the helpers a chat may have | Settings → Helpers → **Helpers at work in one chat** | `luna_setting_set`, what takes away; what gives more is the person's until Luna can ask them (ADR-0050) | both, from This PC |
 | `set_delegate_auto_compact_tokens` | Sets the helpers' auto-compaction | Settings → Helpers → **Shorten long conversations** | `luna_setting_set` (ADR-0050) | both, from This PC |
 | `set_agent_settings` | Lets chats read and change Luna's settings, or not | Settings → Helpers → **Let chats read and change Luna's settings** | none: a chat does not let itself in (ADR-0050) | This PC |
 | `agent_blocked_accounts` | Reads the accounts agents may not spawn on | **Accounts**, Settings → Helpers → **Accounts helpers may not use** and the status bar's accounts | `luna_account_list` (lists only the accounts agents may use) | both |
-| `set_agent_account` | Lets or stops agents spawning on an account | Accounts → **Agents may spawn sessions on this account**; **Clear block** | `luna_setting_set`, what takes away; what gives more is the person's until Luna can ask them (ADR-0050); it is the operator's denylist over `luna_session_spawn` (threat model §5) | both, from This PC |
+| `set_agent_account` | Lets or stops agents spawning on an account | Accounts → **Helpers and leads may use it**; **Let them use the name** | `luna_setting_set`, what takes away; what gives more is the person's until Luna can ask them (ADR-0050); it is the operator's denylist over `luna_session_spawn` (threat model §5) | both, from This PC |
 | `codex_trusted_roots` | Reads Codex's trusted folders | Settings → **Trusted folders** | `luna_settings_get` | both |
 | `edit_codex_trusted_root` | Adds or removes a trusted folder | Trusted folders → **Add a folder…**, **Remove** | none: a trusted project's settings and hooks run (ADR-0050) | both |
 | `trust_codex_hooks` | Reads whether trusted folders' hooks are trusted | Settings → **Trusted folders** | `luna_settings_get` | both |
@@ -148,25 +145,25 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `cli_versions` | Reads each CLI's installed versions | Settings → **Updates**, for This PC and each environment; an environment's page in **Environments** | `luna_settings_get` | both |
 | `cli_update_now` | Looks for a CLI update now | Settings → Updates → **Check** and **Check all**; a failed update's status bar item and a chat pane's **Retry** after a failed first download | none: Luna looks by itself, and a failed download is retried from the window (ADR-0050) | both |
 | `cli_roll_back` | Goes back to the earlier CLI version | Settings → Updates → **Back to** the version before | none: it changes what every session runs and may bring back a fixed flaw (ADR-0050) | both |
-| `create_account` | Makes an account folder | Accounts → **Add account** | none: of no use before a sign-in, which only the person can do (ADR-0050) | both |
-| `account_identity` | Reads which folder an account is, so that it is the one changed | none: automatic with **Rename...** and **Delete...** (window crate `accounts/view.rs`) | none: a check of the window's own action (window crate `accounts/view.rs`) | both |
-| `edit_account_identity` | The same before an account's files are edited | none: automatic with **Edit settings**, **Paste from...** and a hook's change (window crate `accounts/`, `library/hooks.rs`) | none: a check of the window's own action (window crate `accounts/`) | both |
+| `create_account` | Makes an account folder | Accounts → **Add account…** | none: of no use before a sign-in, which only the person can do (ADR-0050) | both |
+| `account_identity` | Reads which folder an account is, so that it is the one changed | none: automatic with **Rename…** and **Delete…** (window crate `accounts/place.rs`) | none: a check of the window's own action (window crate `accounts/place.rs`) | both |
+| `edit_account_identity` | The same before an account's files are edited | none: automatic with **Edit…**, **Copy from another account** and a hook's change (window crate `accounts/`, `library/hooks.rs`) | none: a check of the window's own action (window crate `accounts/`) | both |
 | `account_selectors` | Finds agent blocks and library reaches that name an account | none: automatic while renaming (window crate `accounts/`) | none: part of renaming, see `rename_account` | both, from This PC |
-| `move_account_selectors` | Moves them to the account's new name | the question **Rename...** asks | none: part of renaming, see `rename_account` | both, from This PC |
-| `rename_account` | Renames an account | Accounts → **Rename...** | none: agent blocks and skills go by the name (ADR-0050) | both |
-| `read_account_config` | Reads an account's settings file | Accounts → **Edit settings** | none: the file can hold keys and tokens (ADR-0050) | both |
-| `account_settings_paste` | Copies settings from another account | Accounts → **Paste from...**; the offer to copy settings around a **Sign in** in an environment | none: the file holds hooks and permission rules (ADR-0050) | both |
+| `move_account_selectors` | Moves them to the account's new name | the question **Rename…** asks | none: part of renaming, see `rename_account` | both, from This PC |
+| `rename_account` | Renames an account | Accounts → More → **Rename…** | none: agent blocks and skills go by the name (ADR-0050) | both |
+| `read_account_config` | Reads an account's settings file | Accounts → Settings → **Edit…** | none: the file can hold keys and tokens (ADR-0050) | both |
+| `account_settings_paste` | Copies settings from another account | Accounts → **Copy from another account**; the offer to copy settings around a **Sign in** in an environment | none: the file holds hooks and permission rules (ADR-0050) | both |
 | `check_account_config` | Checks a settings file's syntax | Edit settings → **Check** | none: the file holds hooks and permission rules (ADR-0050) | both |
 | `format_account_config` | Formats a settings file | Edit settings → **Format** | none: the file holds hooks and permission rules (ADR-0050) | both |
-| `account_hooks` | Lists an account's hooks | Library → **Hooks**; Accounts → **Hooks** leads there | none: a hook's command can hold a secret (ADR-0050) | both |
+| `account_hooks` | Lists an account's hooks | Library → **Hooks**; Accounts → **Hooks** | none: a hook's command can hold a secret (ADR-0050) | both |
 | `account_hook_effects` | Says what a change to a hook would do to the others | none: automatic before a hook change (window crate `library/hooks.rs`) | none: a preview of the window's own change (window crate `library/hooks.rs`) | both |
 | `change_account_hook` | Adds, edits or removes a hook | Library → **New** → **Hook…**; a hook's page → **Edit…**, **Remove…**, **Add to another account…** | none: only the person approves a hook (ADR-0049, ADR-0050) | both |
-| `delete_account_checked` | Deletes an account folder | Accounts → **Delete...** → **Delete** | none: it destroys a sign-in for good (ADR-0050) | both |
+| `delete_account_checked` | Deletes an account folder | Accounts → More → **Delete…** → **Delete** | none: it destroys a sign-in for good (ADR-0050) | both |
 | `account_limits` | Reads a Claude Code account's limits | Accounts → **Refresh**; the status bar's usage | `luna_account_get` (the figures the window last reported; nothing asks again) | both |
 | `codex_limits` | Reads a Codex account's limits | Accounts → **Refresh**; the status bar's usage | `luna_account_get` (the figures the window last reported; nothing asks again) | both |
-| `settings_sync_state` | Reads how shared settings stand | Accounts → a CLI's **shared settings** (automatic) | `luna_settings_get` | both |
-| `set_settings_parent` | Chooses the account the others copy settings from | **Copy settings from a parent account** | none: it carries one account's hooks and permission rules to the others (ADR-0050) | both |
-| `set_settings_sync_on_start` | Sets whether they are copied at every start | **Copy on every start** | none: it carries one account's hooks and permission rules to the others (ADR-0050) | both |
+| `settings_sync_state` | Reads how shared settings stand | Accounts → **Shared settings**, and each account's page (automatic) | `luna_settings_get` | both |
+| `set_settings_parent` | Chooses the account the others copy settings from | Accounts → **Shared settings** → the account the others copy | none: it carries one account's hooks and permission rules to the others (ADR-0050) | both |
+| `set_settings_sync_on_start` | Sets whether they are copied at every start | Accounts → Shared settings → **Copy at every start** | none: it carries one account's hooks and permission rules to the others (ADR-0050) | both |
 | `claude_defaults` | Reads what a Claude Code start would use | none: automatic in **New chat** (window crate `dialogs/`) | `luna_account_get` (a helper's defaults) | both |
 | `claude_default_model` | Asks Claude Code which model it runs where no settings file names one | none: automatic in **New chat** (window crate `dialogs/`) | `luna_account_get` (a helper's defaults, which say nothing where the CLI picks) | both |
 | `claude_models` | Reads Claude Code's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
@@ -174,16 +171,18 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `codex_models` | Reads Codex's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
 | `chat_folder_check` | Says why a folder would not do before **Start chat** | none: automatic in New chat (window crate `dialogs/new_chat.rs`) | none: the dialog's own check (`pty/folder.rs`) | both |
 | `claude_folder_trusted` | Reads whether an account trusts a folder | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
+| `claude_trusted_folders` | Lists the folders a Claude Code account trusts, and what the CLI does in each without its mark | Accounts → a Claude Code account → **Trusted folders** | gap | both |
 | `list_accounts` | Lists the accounts | **Accounts** and every account picker (automatic) | `luna_account_list` (only accounts agents may use) | both |
 | `folder_children` | Lists an environment's folders | New chat → **Browse…** in an environment; Trusted folders → **Add folder...** for an environment | none: the folder browser's own read (window crate `dialogs/`) | environments |
 | `project_folder_create` | Makes a project folder in an environment | the folder browser's **New folder** → **Create folder** | none: it has no MCP entry (threat model B2) | environments |
 | `read_guest_text_file` | Reads an environment's file for the viewer | **Ctrl**+click (**Cmd** on macOS) on a file path in an environment chat; the viewer's **Reload** | none: the window's own viewer, and a session there reads its files itself | environments |
 | `guest_text_file_modified` | Says whether the viewed file changed | none: automatic while the viewer is open (window crate `viewer.rs`) | none: the window's own viewer | environments |
 | `saved_title` | Reads the title of a chat that is not running | none: automatic (window crate `workspace.rs`) | none: it titles the window's own rows; `luna_session_list` gives names | both |
-| `sync_settings_now` | Copies shared settings now | **Sync now** | none: it carries one account's hooks and permission rules to the others (ADR-0050) | both |
+| `sync_settings_now` | Copies shared settings now | Accounts → Shared settings → **Copy now** | none: it carries one account's hooks and permission rules to the others (ADR-0050) | both |
 | `save_account_config` | Saves an account's settings file | Edit settings → **Save** or **Overwrite** | none: the file holds hooks and permission rules (ADR-0050) | both |
 | `codex_folder_trusted` | Reads whether Codex trusts a project | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
-| `claude_trust_folder` | Marks a folder trusted for a Claude Code account | New chat → **Trust it on** the account; gap: nothing lists or takes back what an account trusts | none: a trusted project's hooks run (ADR-0050) | both |
+| `claude_trust_folder` | Marks a folder trusted for a Claude Code account | New chat → **Trust it on** the account | none: a trusted project's hooks run (ADR-0050) | both |
+| `claude_untrust_folder` | Takes back a Claude Code account's trust in a folder | Accounts → Trusted folders → **Remove** | gap | both |
 
 ## Window-only commands
 
@@ -253,20 +252,20 @@ whatever it held (`environments/seed.rs` `Shared`).
 
 | Field | What it is | In the window | MCP tool | Where |
 | --- | --- | --- | --- | --- |
-| `accountsRoot` | The folder holding the account folders | Accounts → **Accounts folder** → **Change...** or **Default** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | This PC |
+| `accountsRoot` | The folder holding the account folders | Accounts → **Accounts folder** → **Choose another…**, **Use Luna's own** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | This PC |
 | `keepAwake` | Keep the PC awake while sessions work | Power → **Keep the PC awake while sessions work**; Settings → This PC → **Stay awake while sessions work** | `luna_settings_get`, `luna_setting_set` (ADR-0050) | This PC |
 | `quietWindowS` | How long all must be quiet before an armed action | Power → **Once quiet for** (saved on arming) | `luna_power_set` (`quietSec`, saved on arming) | This PC |
 | `powerAction` | The last action armed | **Power** → the action (saved on arming) | `luna_power_set` (`action`) | This PC |
-| `agentBlockedAccounts` | Accounts agents may not spawn on | Accounts → **Agents may spawn sessions on this account**; **Clear block** | `luna_settings_get`, `luna_setting_set` (what takes away; giving more is the person's until Luna can ask them, ADR-0050) | both, from This PC |
+| `agentBlockedAccounts` | Accounts agents may not spawn on | Accounts → **Helpers and leads may use it**; **Let them use the name** | `luna_settings_get`, `luna_setting_set` (what takes away; giving more is the person's until Luna can ask them, ADR-0050) | both, from This PC |
 | `providerAccountHealth[].at` | When a CLI's refusal or answer on an account was seen | none: Luna records it from the CLI (`account_blocks.rs` `observe`) | none: Luna's own record (`account_blocks.rs` `observe`) | both, each its own |
-| `providerAccountHealth[].blocked` | Why the provider refuses the account, if it does | none: Luna records it, shown as **Blocked** on the account (`account_blocks.rs` `observe`) | `luna_account_list`, `luna_account_get` (read, as `blocked`) | both, each its own |
+| `providerAccountHealth[].blocked` | Why the provider refuses the account, if it does | none: Luna records it, said on the account's page (`account_blocks.rs` `observe`) | `luna_account_list`, `luna_account_get` (read, as `blocked`) | both, each its own |
 | `providerAccountHealth[].root` | The accounts folder it was seen under | none: Luna's own, to drop records of accounts that are gone (`account_blocks.rs` `prune`) | none: Luna's own record (`account_blocks.rs` `RecordedHealth`) | both, each its own |
 | `maxHelpers` | Helpers a chat may have | Settings → Helpers → **Helpers at work in one chat** | `luna_settings_get`, `luna_setting_set` (what takes away; giving more is the person's until Luna can ask them, ADR-0050) | both, from This PC |
 | `delegateAutoCompactTokens` | The helpers' auto-compaction | Settings → Helpers → **Shorten long conversations** | `luna_settings_get`, `luna_setting_set` (ADR-0050) | both, from This PC |
 | `agentSettings` | Whether chats may read and change Luna's settings | Settings → Helpers → **Let chats read and change Luna's settings** | `luna_settings_get` (reads it; a chat does not let itself in, ADR-0050) | This PC |
-| `settingsParents.claude` | The Claude Code account whose `settings.json` the others copy | Accounts → **Claude Code · shared settings** → **Copy settings from a parent account** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
-| `settingsParents.codex` | The Codex account whose `config.toml` the others copy | Accounts → **Codex · shared settings** → **Copy settings from a parent account** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
-| `settingsSyncOnStart` | Copy them at every start | Accounts → **Copy on every start** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
+| `settingsParents.claude` | The Claude Code account whose `settings.json` the others copy | Accounts → **Shared settings, Claude Code** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
+| `settingsParents.codex` | The Codex account whose `config.toml` the others copy | Accounts → **Shared settings, Codex** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
+| `settingsSyncOnStart` | Copy them at every start | Accounts → Shared settings → **Copy at every start** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `codexTrustedRoots` | Folders whose projects Codex starts trusted | Settings → **Trusted folders** → Codex on This PC or an environment → **Add a folder…**, **Remove** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `trustCodexHooks` | Trust those projects' hooks, and on This PC the Library's, at each start | Trusted folders → **Run the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `copyOnSelect` | Whether a selection is copied as it is made | Settings → New chats → **Copy text as you select it** | `luna_settings_get`, `luna_setting_set` (ADR-0050) | both, from This PC |
@@ -292,7 +291,7 @@ a start.
 
 | What | CLI | Where it is | In the window | MCP tool |
 | --- | --- | --- | --- | --- |
-| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust it on** the account; gap: nothing lists or takes back what an account trusts | none: a trusted project's hooks run (ADR-0050) |
+| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust it on** the account; Accounts → **Trusted folders** | none: a trusted project's hooks run (ADR-0050) |
 | Trusted folders | Codex | `codexTrustedRoots` and the chat's own grant, passed at each start; the account's `config.toml` is read, never written ([accounts](accounts.md#trust)) | Settings → **Trusted folders**; New chat → **Trust it for this chat** | `luna_settings_get` (reads the list; changing it is the person's, ADR-0050) |
 | Project hook trust | Claude Code | the CLI's own: it loads a trusted project's hooks ([compatibility notes](../cli-compatibility.md), 2.1.346) | none: there is no setting apart from the folder's trust | none: there is nothing to set apart from the folder's trust |
 | Project hook trust | Codex | `trustCodexHooks`, passed at each start | Trusted folders → **Run the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) |
@@ -300,8 +299,8 @@ a start.
 | Account hooks | Codex | `config.toml` and `hooks.json` | Library → **Hooks** | none: only the person approves a hook (ADR-0049, ADR-0050) |
 | The Library's hooks | Claude Code | an entry in `settings.json`, whose script Luna keeps | Library → **Hooks**, a shared hook's page | none: no session sees or changes them (ADR-0049) |
 | The Library's hooks | Codex | an entry in `config.toml` or `hooks.json`, whose script Luna keeps; its trust is passed at each start, by `trustCodexHooks` | Library → **Hooks**, a shared hook's page | none: no session sees or changes them (ADR-0049) |
-| Account settings | Claude Code | `settings.json` | Accounts → **Edit settings**, **Paste from...**, **Sync now** | none: the file holds hooks and permission rules (ADR-0050) |
-| Account settings | Codex | `config.toml` (login, trusted projects and hook trust stay each account's) | Accounts → **Edit settings**, **Paste from...**, **Sync now** | none: the file holds hooks and permission rules (ADR-0050) |
+| Account settings | Claude Code | `settings.json` | Accounts → **Edit…**, **Copy from another account**, **Copy now** | none: the file holds hooks and permission rules (ADR-0050) |
+| Account settings | Codex | `config.toml` (login, trusted projects and hook trust stay each account's) | Accounts → **Edit…**, **Copy from another account**, **Copy now** | none: the file holds hooks and permission rules (ADR-0050) |
 | Theme | Claude Code, on Windows | `themes/luna.json`, written before a chat starts and as Luna's theme changes, where the account's theme is `auto` or `custom:luna` | the title bar's **Theme:** button; any other pick of `/theme` in a chat goes before it | none: it follows the window's own theme, which the core does not choose (ADR-0050) |
 | Copy on select | Claude Code | `.claude.json`, written before a chat starts | Settings → New chats → **Copy text as you select it** | `luna_settings_get`, `luna_setting_set` (ADR-0050) |
 | Copy on select | Codex | a `-c` override at each start, the file untouched | Settings → New chats → **Copy text as you select it** | `luna_settings_get`, `luna_setting_set` (ADR-0050) |

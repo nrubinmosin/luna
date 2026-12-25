@@ -552,6 +552,21 @@ pub struct SettingsParents {
     pub codex: Option<String>,
 }
 
+impl SettingsParents {
+    /// The account `name` was renamed to `to`, or deleted: none is copied
+    /// then. A new account of the name would otherwise be copied over the
+    /// others with nobody having chosen it.
+    pub(crate) fn follow(&mut self, provider: crate::provider::Provider, name: &str, to: Option<&str>) {
+        let parent = match provider {
+            crate::provider::Provider::Claude => &mut self.claude,
+            crate::provider::Provider::Codex => &mut self.codex,
+        };
+        if parent.as_deref() == Some(name) {
+            *parent = to.map(str::to_owned);
+        }
+    }
+}
+
 /// The window says of each setting what Luna starts with, from the same
 /// `starts`.
 impl Default for Settings {
@@ -989,6 +1004,19 @@ pub(crate) fn set_accounts_root_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On either side of the link: in an environment as on This PC.
+    #[test]
+    fn the_account_the_others_copy_follows_a_rename_and_goes_with_a_deletion() {
+        use crate::provider::Provider;
+        let mut parents = SettingsParents { claude: Some("work".into()), codex: Some("work".into()) };
+        parents.follow(Provider::Claude, "home", None);
+        parents.follow(Provider::Claude, "work", Some("office"));
+        assert_eq!((parents.claude.as_deref(), parents.codex.as_deref()), (Some("office"), Some("work")));
+        parents.follow(Provider::Codex, "work", None);
+        parents.follow(Provider::Claude, "work", None);
+        assert_eq!((parents.claude.as_deref(), parents.codex.as_deref()), (Some("office"), None));
+    }
 
     #[test]
     fn an_update_starts_from_the_file_not_from_memory() {

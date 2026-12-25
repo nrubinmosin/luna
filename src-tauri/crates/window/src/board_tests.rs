@@ -2559,8 +2559,22 @@ fn a_pane_waits_for_the_core_and_for_an_account_it_knows(cx: &mut TestAppContext
         c.account = "nobody".into();
         cx.notify();
     });
-    let why = w.models.workspace.read_with(w.cx, |w, _| w.spec_of("c-parser").unwrap_err());
+    let why = w.models.workspace.read_with(w.cx, |w, cx| w.spec_of("c-parser", cx).unwrap_err());
     assert!(why.contains("not one Luna knows"), "{why}");
+}
+
+/// While Luna's settings do not read, no list of accounts comes: the pane
+/// says that, not that it waits for the list.
+#[gpui::test]
+fn a_pane_whose_accounts_cannot_come_says_why(cx: &mut TestAppContext) {
+    let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+        host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+        host.fail(cmd::LIST_ACCOUNTS, Some("Luna cannot read its settings."));
+    });
+    assert!(w.host.calls_of(cmd::ENSURE_CLAUDE_SESSION).is_empty());
+    let why = w.models.workspace.read_with(w.cx, |w, cx| w.spec_of("c-parser", cx).unwrap_err());
+    let said = w.cx.update(|_, cx| crate::banner::settings_said(w.models.core.read(cx)));
+    assert_eq!(Some(why), said);
 }
 
 #[gpui::test]

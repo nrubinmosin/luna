@@ -300,8 +300,7 @@ fn surfaces(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
             "Starting helpers and the rest.",
             switch("k-s2-t", p, true, true, none()),
         ))
-        .child(posed(Pose::Hover, || next_setting_row("k-s3", p, false, "Under the pointer", "Its description steps clearer.", div())))
-        .child(row(p, "A row", Some("Its text is the plain dim one.".into()), Button::new("k-s4", "Check").render(p)));
+        .child(posed(Pose::Hover, || next_setting_row("k-s3", p, false, "Under the pointer", "Its description steps clearer.", div())));
     let tooltip = tip::tip(p, vec!["A tooltip".into(), "a line per entry".into()])(window, cx);
     let body = div()
         .flex()

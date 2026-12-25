@@ -1,6 +1,7 @@
 use super::*;
 use crate::settings_paste::{self as policy, DisplayValue, Key, Platform, Preview, Row, Written};
 use crate::{Targets, host::CommandSource, identity::Target};
+use gpui::Render;
 use std::collections::BTreeSet;
 
 const COMMAND: &str = cmd::ACCOUNT_SETTINGS_PASTE;
@@ -78,7 +79,7 @@ impl Paste {
             .iter()
             .map(|(name, models)| Group {
                 name: name.clone(),
-                scope: targets::connected(models, cx).then(|| Attachment::capture(&models.host)),
+                scope: connected(models, cx).then(|| Attachment::capture(&models.host)),
                 accounts: None,
             })
             .collect();
@@ -159,7 +160,7 @@ impl Paste {
                     match result {
                         Ok(Written::Saved { will_overwrite_on_sync, durability_error, .. }) => {
                             v.review = None;
-                            let mut note = String::from("Settings pasted.");
+                            let mut note = String::from("Settings copied.");
                             if will_overwrite_on_sync {
                                 note.push_str(" Parent sync can replace these settings.");
                             }
@@ -173,9 +174,9 @@ impl Paste {
                         }
                         Ok(Written::CommentLoss { key }) => {
                             v.error = Some(if approved.contains(&key) {
-                                format!("Pasting {} would remove a TOML comment. Edit it by hand.", policy::key_label(&key))
+                                format!("Copying {} would remove a TOML comment. Edit it by hand.", policy::key_label(&key))
                             } else {
-                                "The destination refused the settings paste.".into()
+                                "The account did not take the settings.".into()
                             });
                         }
                         Err(error) => v.error = Some(error),
@@ -304,7 +305,7 @@ impl Paste {
                         ));
                     }
                 }
-                (Some(_), None) => rows = rows.child(ui::note(p, "Reading accounts...")),
+                (Some(_), None) => rows = rows.child(ui::note(p, "Reading the accounts…")),
                 _ => rows = rows.child(ui::button(&format!("paste-unavailable-{i}"), p, "Unavailable", false, Rc::new(|_, _| {}))),
             }
             result = result.child(rows);
@@ -431,7 +432,7 @@ fn current_values(
         return Err("The target settings changed. Go back and open a fresh preview.".into());
     }
     if current.truncated || current.rows.iter().any(|row| row.unavailable.is_some() || !keys.contains(&row.key)) {
-        return Err("The target's current settings could not be reviewed. Open Paste from again.".into());
+        return Err("The target's current settings could not be reviewed. Choose the account again.".into());
     }
     Ok(current
         .rows
@@ -550,12 +551,12 @@ fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: 
                     "The target settings changed. Go back and open a fresh preview."
                 }
                 "The selected settings cannot be copied. Open Paste from again." => {
-                    "The selected settings cannot be copied. Open Paste from again."
+                    "The selected settings cannot be copied. Choose the account again."
                 }
                 "A selected key would replace a target setting of a different shape." => {
                     "A selected key would replace a target setting of a different shape."
                 }
-                "The source settings changed. Open Paste from again." => "The source settings changed. Open Paste from again.",
+                "The source settings changed. Open Paste from again." => "The source settings changed. Choose the account again.",
                 "The settings are too large to copy at once." | "The settings file is larger than 4 MiB" => {
                     "The settings are too large to copy at once."
                 }
@@ -574,18 +575,26 @@ fn quiet<T: serde::de::DeserializeOwned + 'static>(scope: &Attachment, command: 
                 "A selected key is not portable. Absolute path from the source machine." => {
                     "A selected setting contains an absolute path from the source machine."
                 }
-                _ => "Could not complete the settings paste. Check the account and core connection.",
+                _ => "Luna could not copy the settings. Check the account and core connection.",
             }
             .to_owned()
         })?;
-        serde_json::from_value(reply).map_err(|_| "Could not read the settings paste response. Refresh the environment if needed.".into())
+        serde_json::from_value(reply)
+            .map_err(|_| "Luna could not read the answer about the settings. Refresh the environment if needed.".into())
     })
 }
 
 impl Render for Paste {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
-        let title = format!("Paste settings into {} · {}", policy::visible(&self.target), policy::visible(&self.account.name));
+        let step = match &self.review {
+            None => "1 of 3",
+            Some(review) if review.confirmation.is_none() => "2 of 3",
+            Some(_) => "3 of 3",
+        };
+        let step = if self.saved.is_some() { String::new() } else { format!(" · {step}") };
+        let place = if cx.global::<Targets>().0.len() > 1 { format!(" on {}", policy::visible(&self.target)) } else { String::new() };
+        let title = format!("Copy settings into {}{place}{step}", policy::visible(&self.account.full()));
         let (header, area) = if let Some(review) = &self.review {
             (
                 format!("From {} · {}", policy::visible(&review.source.group), policy::visible(&review.source.account.name)),
@@ -594,7 +603,7 @@ impl Render for Paste {
         } else if let Some(saved) = &self.saved {
             (saved.clone(), div())
         } else {
-            ("Choose a source account".into(), self.groups(&p, cx))
+            ("Copy from which account?".into(), self.groups(&p, cx))
         };
         let scroll = match &self.review {
             Some(review) if review.confirmation.is_some() => "paste-confirmation-scroll",
@@ -619,11 +628,11 @@ impl Render for Paste {
                     if review.confirmation.is_some() { "paste-confirm-apply" } else { "paste-apply" },
                     &p,
                     if self.saving {
-                        "Working..."
+                        "Copying…"
                     } else if review.confirmation.is_some() {
-                        "Paste reviewed settings"
+                        "Copy"
                     } else {
-                        "Review checked settings"
+                        "Look them over"
                     },
                     !self.saving && review.rows.iter().any(|r| r.checked && r.available),
                     apply,
@@ -657,17 +666,16 @@ pub(super) fn after_login(scope: &Attachment, account: &Account, id: &str) -> An
     quiet(scope, COMMAND, json!({"action":"afterLogin","account":{"provider":account.provider,"name":account.name,"accountId":id}}))
 }
 
-impl AccountsPanel {
-    pub(super) fn open_paste(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
+impl Place {
+    pub(in crate::accounts) fn open_paste(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
         if self.paste.is_some() || self.editor.is_some() || self.login.is_some() || self.mutating_account || self.changing_root {
             return;
         }
         let Some(scope) = self.current() else { return };
-        let close = self.act(cx, Self::close_paste);
+        let close = self.act(Self::close_paste);
         let models = self.models.clone();
         let popup = cx.new(|cx| Paste::new(models, account, scope, close, cx));
         self.paste_offer = None;
-        self.menu = None;
         self.focus.focus(window, cx);
         self.paste = Some(popup);
         cx.notify();
@@ -676,38 +684,11 @@ impl AccountsPanel {
     pub(super) fn close_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.paste.as_ref().is_some_and(|popup| !popup.read(cx).saving()) {
             self.paste = None;
+            // Hooks come along with the settings.
+            self.hooks.clear();
             self.focus.focus(window, cx);
             cx.notify();
         }
-    }
-
-    pub(super) fn paste_offer_row(&self, account: &Account, p: &Palette, cx: &Context<Self>) -> Div {
-        let start = account.clone();
-        ui::row(
-            p,
-            format!("{} · Copy settings from another account?", account.name),
-            None,
-            div()
-                .flex()
-                .gap(u(8.))
-                .child(ui::button(
-                    "paste-offer-open",
-                    p,
-                    "Paste from...",
-                    true,
-                    self.act_on_display(cx, move |v, window, cx| v.open_paste(start.clone(), window, cx)),
-                ))
-                .child(ui::button(
-                    "paste-offer-dismiss",
-                    p,
-                    "Dismiss",
-                    true,
-                    self.act(cx, |v, _, cx| {
-                        v.paste_offer = None;
-                        cx.notify();
-                    }),
-                )),
-        )
     }
 
     #[cfg(any(test, luna_test, feature = "shots"))]

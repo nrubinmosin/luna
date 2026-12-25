@@ -53,6 +53,26 @@ fn row_faced(p: &Palette, selected: bool, focused: Option<Focused>) -> Div {
     d.child(face).when(selected, |d| d.font_weight(FontWeight::BOLD))
 }
 
+/// What a row of two lines holds: a name, `beside` it a mark or a meter, and
+/// under it how it stands.
+pub fn two_lines(
+    p: &Palette,
+    selected: bool,
+    name: impl Into<SharedString>,
+    beside: Option<impl IntoElement>,
+    line: impl Into<SharedString>,
+) -> Div {
+    let name = div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(name.into());
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(div().flex().items_center().gap(u(6.)).child(name).children(beside))
+        .child(div().truncate().font_weight(FontWeight::NORMAL).when(!selected, |d| d.text_color(p.text_dim)).child(line.into()))
+}
+
 /// A page's row in a panel's side list: its name alone, bold, a step
 /// quieter than the chosen one's.
 pub fn label_row(p: &Palette, selected: bool, label: impl IntoElement) -> Div {

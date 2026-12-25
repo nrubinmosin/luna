@@ -223,7 +223,7 @@ to This PC and lets it reach other environments.
 - Each skill and instructions file goes into the accounts you pick: every
   account, every account of one CLI, or accounts by name. A name applies to every
   target with that provider and account name. When you rename an account,
-  choose **Move rules** to transfer those choices or **Keep old name**
+  choose **Give them to the new name** or **Leave them with the old one**
   to leave them in place.
 - Luna keeps the choice as short as it can. With everything ticked it is saved
   as every account, those you add later too; clear one box and that account
@@ -762,8 +762,8 @@ you have.
 
 **Everything → Hooks** also lists the hooks your accounts have themselves, on
 This PC and in each environment that answers. What Luna wrote for a shared hook
-is on that hook's page instead. **Hooks** on an account's card in Accounts
-opens Library there: on the first hook the account has, or on a page of its own
+is on that hook's page instead. **Open in Library** on an account's page in
+Accounts leads there: to the first hook the account has, or to a page of its own
 where it has none. **New → Hook…** from there is for that account. Luna gives a
 hook the name of the script it runs.
 
@@ -796,13 +796,13 @@ asks first. Each writes that one hook and leaves the rest of the file as it
 is: the order of keys, comments, line endings and anything Luna does not know.
 A comment goes only with the hook that it is in. Where a change to
 `config.toml` cannot keep another one, Luna makes no change and points you to
-**Edit settings** in Accounts.
+**Edit…** on the account's page in Accounts.
 
 - A matcher belongs to a group of hooks. Changing it for one hook of several
   moves that hook to a group of its own. Changing the event also moves the
   hook, to the end of that event's list.
 - Other types of hook, and commands of more than one line, are listed with
-  their fields and can be removed. Change them in **Edit settings**, or for
+  their fields and can be removed. Change them with **Edit…** there, or for
   `hooks.json` in another editor.
 - A Codex hook on Windows runs its `commandWindows` where it has one. On
   Windows the page and the form then have that field, and

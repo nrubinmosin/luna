@@ -24,11 +24,11 @@ use super::choice::{
     self, ClaudeDefaults, ClaudeModel, ClaudeSettings, CodexDefaults, CodexModel, CodexSettings, DEFAULT, ModelEntry, NOT_KNOWN, Setting,
     Settings,
 };
-use super::create::{self, FolderCheck, Make, key};
+use super::create::{self, FolderCheck, FolderTrust, Make, key};
 use super::{DialogLayer, cmd};
 use crate::SessionPaths;
 use crate::desktop::{Pick, PickKind};
-use crate::dto::{CodexFolderTrust, ProjectTrust};
+use crate::dto::ProjectTrust;
 use crate::host::Attachment;
 use crate::kit::OnClick;
 use crate::models::Models;
@@ -138,7 +138,7 @@ pub struct NewChat {
     keys: Keys,
     /// The trust lookup belongs to one folder and account. A tick also
     /// names the Codex project the dialog showed at that moment.
-    trust: Option<(String, CodexFolderTrust)>,
+    trust: Option<(String, FolderTrust)>,
     /// The lookup failed: `trust` lets the chat start, and is not known.
     trust_unread: bool,
     ticked: Option<(String, Option<ProjectTrust>, Attachment)>,
@@ -327,7 +327,7 @@ impl NewChat {
             return;
         }
         let (folder, Some(account)) = (self.folder.clone(), self.account.clone()) else {
-            self.trust = Some((self.key(), CodexFolderTrust { trusted: true, project: None }));
+            self.trust = Some((self.key(), FolderTrust::Open));
             self.check = Some((self.key(), Check { refusal: None, worktree_ok: false }));
             cx.notify();
             return;
@@ -363,7 +363,7 @@ impl NewChat {
             cx.spawn(async move |this, cx| {
                 let trusted = create::folder_trust(&host, account.provider, &account.path, &folder).await;
                 let unread = trusted.is_err();
-                let trusted = trusted.unwrap_or(CodexFolderTrust { trusted: true, project: None });
+                let trusted = trusted.unwrap_or(FolderTrust::Open);
                 let _ = this.update(cx, |v, cx| {
                     if host.ensure_current().is_ok() && v.key() == key {
                         let before = v.preview_trust().cloned();
@@ -380,7 +380,7 @@ impl NewChat {
             })
             .detach();
         } else {
-            self.trust = Some((key.clone(), CodexFolderTrust { trusted: true, project: None }));
+            self.trust = Some((key.clone(), FolderTrust::Open));
         }
         // What the chat would meet in the folder, said before Create; and
         // whether a worktree is possible there.
@@ -723,16 +723,16 @@ impl NewChat {
 
     // -------------------------------------------------------------- state
 
-    fn folder_trust(&self) -> Option<&CodexFolderTrust> {
+    fn folder_trust(&self) -> Option<&FolderTrust> {
         self.trust.as_ref().filter(|(k, _)| *k == self.key()).map(|(_, t)| t)
     }
 
     fn trusted(&self) -> Option<bool> {
-        self.folder_trust().map(|t| t.trusted)
+        self.folder_trust().map(FolderTrust::trusted)
     }
 
     fn trust_project(&self) -> Option<&ProjectTrust> {
-        self.folder_trust()?.project.as_ref()
+        self.folder_trust()?.project()
     }
 
     fn trust_it(&self) -> bool {

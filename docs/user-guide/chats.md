@@ -201,8 +201,10 @@ repository: chats, helpers and leads run there on both CLIs, the Git worktree
 box is not offered, and a chat started without the dialog (Ctrl+Shift+N)
 in a folder whose kept start asks for a worktree starts in the folder itself.
 
-Under the folders the page says whether the account trusts the one chosen. Where
-it does not, a box there gives that trust, and only when you tick it:
+Under the folders the page says whether the account trusts the one chosen, and
+through which other folder where Claude Code goes by that one's trust. Where it
+does not, or Luna cannot tell, a box there gives that trust, and only when you
+tick it:
 
 - **Trust it on** the account saves Claude Code's `hasTrustDialogAccepted`
   decision in the account's `.claude.json`. Leave it unchecked to decide in

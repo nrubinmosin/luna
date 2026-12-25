@@ -2,6 +2,8 @@
 //! the host what the page's does, by the same command and arguments, and
 //! shows what the host answers.
 
+#[cfg(debug_assertions)]
+mod accounts_page;
 mod accounts_targets;
 #[cfg(debug_assertions)]
 mod environment_refusals;
@@ -15,7 +17,7 @@ mod library_shared;
 mod settings;
 
 use super::{Open, Panel, cmd, demo};
-use crate::accounts::AccountsPanel;
+use crate::accounts::{AccountsPanel, Place as AccountsPlace};
 use crate::demo::FakeHost;
 use crate::dto::{CoreState, LinkState, ThemePref};
 use crate::environments::EnvironmentsPanel;
@@ -140,7 +142,13 @@ impl Fixture<'_> {
         }
     }
 
-    fn accounts(&mut self) -> Entity<AccountsPanel> {
+    /// Accounts of the place the panel is on.
+    fn accounts(&mut self) -> Entity<AccountsPlace> {
+        let panel = self.accounts_panel();
+        panel.read_with(self.cx, |v, cx| v.place(cx).unwrap().clone())
+    }
+
+    fn accounts_panel(&mut self) -> Entity<AccountsPanel> {
         match self.show(Panel::Accounts) {
             Open::Accounts(v) => v,
             _ => unreachable!(),
@@ -1294,17 +1302,11 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
     assert_eq!(f.calls(cmd::ACCOUNT_LIMITS).last(), Some(&json!({ "accountPath": work.path, "force": true })));
 
     // Add.
-    a.update(f.cx, |v, cx| {
-        v.add_provider = Provider::Codex;
-        cx.notify();
-    });
-    let field = a.read_with(f.cx, |v, _| v.add_field());
-    field.update_in(f.cx, |s, window, cx| s.set_value(" spare ", window, cx));
-    a.update_in(f.cx, |v, window, cx| v.create(window, cx));
-    f.cx.run_until_parked();
+    add_account(&mut f, "codex", " spare ");
     assert_eq!(f.calls(cmd::CREATE_ACCOUNT), vec![json!({ "provider": "codex", "name": "spare" })]);
     assert!(f.calls(cmd::LIST_ACCOUNTS).len() >= listed + 2, "the list read again, by this window and the chat list's");
-    assert!(field.read_with(f.cx, |v, _| v.value().is_empty()));
+    let panel = f.accounts_panel();
+    assert!(panel.read_with(f.cx, |v, _| v.add_field().is_none()), "its form is over");
 
     // Rename and delete; delete asks first.
     a.update(f.cx, |v, cx| v.rename(&work, "office", &crate::accounts::Identity { path: work.path.clone(), id: "f00d:01".into() }, cx));
@@ -1340,8 +1342,9 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
     f.cx.run_until_parked();
     assert_eq!(a.read_with(f.cx, |v, _| v.error.clone()).as_deref(), Some("the account is in use"));
 
-    // The settings' parent, sync now and at every start.
-    assert_eq!(f.calls(cmd::SETTINGS_SYNC_STATE).len(), 1);
+    // The settings' parent, sync now and at every start. The parent is read
+    // again after the rename and the deletion.
+    assert_eq!(f.calls(cmd::SETTINGS_SYNC_STATE).len(), 3);
     a.update(f.cx, |v, cx| {
         v.set_parent(Provider::Claude, Some("home".into()), cx);
         v.set_parent(Provider::Codex, None, cx);
@@ -1355,7 +1358,7 @@ fn accounts_list_with_their_limits_and_add_rename_delete_and_sync(cx: &mut TestA
     );
     assert_eq!(f.calls(cmd::SET_SETTINGS_SYNC_ON_START), vec![json!({ "on": true })]);
     assert_eq!(f.calls(cmd::SYNC_SETTINGS_NOW), vec![json!({ "provider": "claude" })]);
-    assert_eq!(a.read_with(f.cx, |v, _| v.sync_note.get(&Provider::Claude).cloned()).as_deref(), Some("Copied to 1 account"));
+    assert_eq!(a.read_with(f.cx, |v, _| v.sync_note.get(&Provider::Claude).cloned()).as_deref(), Some("Copied to 1 account."));
 }
 
 #[gpui::test]
@@ -1692,9 +1695,10 @@ fn accounts_editor_refuses_an_identity_from_a_different_folder(cx: &mut TestAppC
     let mut f = open(cx);
     let panel = f.accounts();
     // The test host's identity belongs to work, not the selected home.
+    let asked = f.calls(cmd::EDIT_ACCOUNT_IDENTITY).len();
     panel.update_in(f.cx, |v, w, cx| v.edit_nth(1, w, cx));
     f.cx.run_until_parked();
-    assert_eq!(f.calls(cmd::EDIT_ACCOUNT_IDENTITY), vec![json!({ "provider": "claude", "name": "home" })]);
+    assert_eq!(f.calls(cmd::EDIT_ACCOUNT_IDENTITY)[asked..], [json!({ "provider": "claude", "name": "home" })]);
     assert!(f.calls(cmd::READ_ACCOUNT_CONFIG).is_empty());
     assert!(f.calls(cmd::ACCOUNT_CONFIG_DRAFT).is_empty());
 }
@@ -1869,18 +1873,21 @@ fn accounts_root_lookup_failure_leaves_change_available(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn accounts_root_default_failure_is_shown_in_the_folder_card(cx: &mut TestAppContext) {
+fn a_refused_accounts_folder_is_no_failed_list(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| {
         host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
         host.fail(cmd::SET_ACCOUNTS_ROOT, Some("Documents directory not found"));
     });
     let panel = f.accounts();
+    let accounts = f.accounts_panel();
     let listed = f.calls(cmd::LIST_ACCOUNTS).len();
     panel.update(f.cx, |v, cx| v.set_root(String::new(), cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT), [json!({ "path": "" })]);
     assert_eq!(f.calls(cmd::LIST_ACCOUNTS).len(), listed);
-    assert!(panel.read_with(f.cx, |p, cx| p.root_state(cx) == (true, Some("Documents directory not found"))));
+    assert!(panel.read_with(f.cx, |p, cx| p.root_state(cx) == (true, None)));
+    let said = accounts.read_with(f.cx, |v, _| v.lates_said().join("\n"));
+    assert_eq!(said, "The accounts folder stays the one it was: Documents directory not found");
 }
 
 /// A click on the drawn control, as a person's.
@@ -1919,24 +1926,26 @@ fn an_accounts_agent_switch_shows_the_core_list_and_sets_it(cx: &mut TestAppCont
     // Switching work off asks for that account alone, and shows the list the
     // core answers.
     f.host.answer(cmd::SET_AGENT_ACCOUNT, json!(["claude/home", "claude/work"]));
-    press(&mut f, "accounts-agents-0");
+    press(&mut f, "accounts-helpers");
     assert_eq!(f.calls(cmd::SET_AGENT_ACCOUNT), vec![json!({ "provider": "claude", "name": "work", "allowed": false })]);
     assert_eq!((may(&mut f, 0), may(&mut f, 1)), (false, false));
     // And home on again.
     f.host.answer(cmd::SET_AGENT_ACCOUNT, json!(["claude/work"]));
-    press(&mut f, "accounts-agents-1");
+    press(&mut f, "accounts-row-0-1");
+    press(&mut f, "accounts-helpers");
     assert_eq!(f.calls(cmd::SET_AGENT_ACCOUNT).last(), Some(&json!({ "provider": "claude", "name": "home", "allowed": true })));
     assert_eq!((may(&mut f, 0), may(&mut f, 1)), (false, true));
 
     // Refresh reads the list again: a change made elsewhere shows.
     f.host.answer(cmd::AGENT_BLOCKED_ACCOUNTS, json!([]));
-    press(&mut f, "accounts-refresh-0");
+    press(&mut f, "accounts-row-0-0");
+    press(&mut f, "accounts-refresh");
     assert_eq!(f.calls(cmd::AGENT_BLOCKED_ACCOUNTS).len(), lookups + 1);
     assert!(may(&mut f, 0));
 
     // A refusal from the core is said, and the switch stays as it was.
     f.host.fail(cmd::SET_AGENT_ACCOUNT, Some("settings.json cannot be written"));
-    press(&mut f, "accounts-agents-0");
+    press(&mut f, "accounts-helpers");
     assert_eq!(a.read_with(f.cx, |v, _| v.error.clone()).as_deref(), Some("settings.json cannot be written"));
     assert!(may(&mut f, 0));
 }
@@ -1951,7 +1960,7 @@ fn an_accounts_agent_switch_is_refused_while_an_update_installs(cx: &mut TestApp
     let workspace = f.view.read_with(f.cx, |v, _| v.models().workspace.clone());
     workspace.update(f.cx, |w, cx| w.freeze(cx));
     f.cx.run_until_parked();
-    press(&mut f, "accounts-agents-0");
+    press(&mut f, "accounts-helpers");
     assert!(f.calls(cmd::SET_AGENT_ACCOUNT).is_empty(), "nothing asked of the core");
     assert_eq!(a.read_with(f.cx, |v, _| v.error.clone()).as_deref(), Some(crate::workspace::FROZEN));
     let work = account_of(&mut f, &a, 0);
@@ -1959,7 +1968,7 @@ fn an_accounts_agent_switch_is_refused_while_an_update_installs(cx: &mut TestApp
 
     workspace.update(f.cx, |w, cx| w.thaw(cx));
     f.cx.run_until_parked();
-    press(&mut f, "accounts-agents-0");
+    press(&mut f, "accounts-helpers");
     assert_eq!(f.calls(cmd::SET_AGENT_ACCOUNT), vec![json!({ "provider": "claude", "name": "work", "allowed": false })]);
     assert_eq!(a.read_with(f.cx, |v, _| v.error.clone()), None);
 }
@@ -2028,10 +2037,6 @@ mod title_bar {
             click(&mut f, id);
             assert_eq!(shown(&mut f), Some(panel));
             assert!(f.cx.debug_bounds("title-library").is_none(), "the list closes once one is picked");
-            if panel == Panel::Accounts {
-                assert!(f.cx.debug_bounds("accounts-library").is_none());
-                assert!(f.cx.debug_bounds("accounts-settings").is_none());
-            }
         }
         assert!(f.cx.debug_bounds("status-settings").is_none());
         let bar = f.cx.debug_bounds("title-menu").unwrap();
@@ -2312,8 +2317,15 @@ fn the_new_chat_defaults_settings_write_are_the_workspaces(cx: &mut TestAppConte
     assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS).last().map(|v| v["prefs"]["newChat"]["worktree"].clone()), Some(json!(true)));
 }
 
-fn account_of(f: &mut Fixture<'_>, a: &Entity<AccountsPanel>, i: usize) -> crate::accounts::Account {
+fn account_of(f: &mut Fixture<'_>, a: &Entity<AccountsPlace>, i: usize) -> crate::accounts::Account {
     a.read_with(f.cx, |v, _| v.accounts.clone().unwrap()[i].clone())
+}
+
+/// The form of a new account filled in and sent.
+fn add_account(f: &mut Fixture<'_>, cli: &str, name: &str) {
+    let line = format!("{cli} {name}");
+    f.cx.update(|window, cx| assert!(super::drive("add-account", &line, window, cx)));
+    f.cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -2408,17 +2420,7 @@ fn signing_in_runs_the_clis_login_in_a_terminal_and_closes_with_it(cx: &mut Test
 fn a_new_account_opens_its_sign_in_on_its_own_folder(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let a = f.accounts();
-    let add = |f: &mut Fixture<'_>, provider: Provider, name: &str| {
-        a.update(f.cx, |v, cx| {
-            v.add_provider = provider;
-            cx.notify();
-        });
-        let field = a.read_with(f.cx, |v, _| v.add_field());
-        field.update_in(f.cx, |s, window, cx| s.set_value(name, window, cx));
-        a.update_in(f.cx, |v, window, cx| v.create(window, cx));
-        f.cx.run_until_parked();
-    };
-    add(&mut f, Provider::Claude, "new");
+    add_account(&mut f, "claude", "new");
     assert!(a.read_with(f.cx, |v, _| v.login().is_some()));
     let new = "C:\\Users\\me\\luna-accounts\\anthropic\\new";
     let started = f.calls(crate::cmd::ENSURE_CLAUDE_SESSION);
@@ -2432,7 +2434,7 @@ fn a_new_account_opens_its_sign_in_on_its_own_folder(cx: &mut TestAppContext) {
     // Codex: `codex login`, in its new folder.
     let spare = "C:\\Users\\me\\luna-accounts\\openai\\spare";
     f.host.answer(cmd::CREATE_ACCOUNT, json!({ "provider": "codex", "name": "spare", "path": spare, "id": "f00d:03" }));
-    add(&mut f, Provider::Codex, "spare");
+    add_account(&mut f, "codex", "spare");
     let started = f.calls(crate::cmd::ENSURE_CODEX_SESSION);
     assert_eq!(started.len(), 1);
     assert_eq!((started[0]["id"].as_str(), started[0]["login"].as_bool()), (Some("login:codex:spare"), Some(true)));
@@ -2442,14 +2444,16 @@ fn a_new_account_opens_its_sign_in_on_its_own_folder(cx: &mut TestAppContext) {
 
     // An answer that names no folder identity: nothing to bind a login to.
     f.host.answer(cmd::CREATE_ACCOUNT, json!({ "provider": "codex", "name": "bare", "path": "C:\\x\\openai\\bare" }));
-    add(&mut f, Provider::Codex, "bare");
+    add_account(&mut f, "codex", "bare");
     assert!(a.read_with(f.cx, |v, _| v.login().is_none()));
     assert_eq!(f.calls(crate::cmd::ENSURE_CODEX_SESSION).len(), 1);
 
-    // One the core refused opens nothing.
+    // One the core refused opens nothing, and the form says why.
     f.host.fail(cmd::CREATE_ACCOUNT, Some("Account \"x\" already exists"));
-    add(&mut f, Provider::Claude, "x");
-    assert!(a.read_with(f.cx, |v, _| v.login().is_none() && v.error.is_some()));
+    add_account(&mut f, "claude", "x");
+    assert!(a.read_with(f.cx, |v, _| v.login().is_none()));
+    let panel = f.accounts_panel();
+    assert_eq!(panel.read_with(f.cx, |v, _| v.add_problem().map(str::to_owned)).as_deref(), Some("Account \"x\" already exists"));
     assert_eq!(f.calls(crate::cmd::ENSURE_CLAUDE_SESSION).len(), 1);
 }
 
@@ -2699,7 +2703,7 @@ fn the_delete_question_names_the_chats_set_to_the_account(cx: &mut TestAppContex
     a.update(f.cx, |v, cx| v.ask_delete(2, cx));
     f.cx.run_until_parked();
     let said = a.read_with(f.cx, |v, cx| v.asking_text(cx)).expect("the question is up");
-    assert!(!said.contains("Chats are still set"), "{said}");
+    assert!(!said.contains("These chats run on it"), "{said}");
 }
 
 #[gpui::test]

@@ -6,9 +6,10 @@
 use super::super::choice::{
     self, CLAUDE_MODES, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_REVIEWERS, CODEX_SANDBOXES, FULL_ACCESS, READ_ONLY, Values,
 };
+use super::super::create::FolderTrust;
 use super::say::{self, Facts, Level, Model, Modes, Sandbox};
 use super::{Account, FolderRow, NewChat, Stage};
-use crate::dto::CodexOwnSandbox;
+use crate::dto::{ClaudeTrust, CodexOwnSandbox};
 use crate::kit::{self as ui, Button, Dropdown, Gel, Line, MenuItem, Segment, Segmented, Tipped, Tone};
 use crate::panels::{self, Panel};
 use crate::scale::u;
@@ -275,7 +276,12 @@ impl NewChat {
                 }),
             ];
             let folder = short(&paths.full_display(&super::split(paths, &self.folder).0), 40);
-            let text = format!("{name} does not trust {folder} yet. A worktree needs that first: {cli} cannot ask in one it makes.");
+            let how = if self.folder_trust().is_some_and(FolderTrust::unknown) {
+                format!("Luna cannot tell whether {name} trusts {folder}.")
+            } else {
+                format!("{name} does not trust {folder} yet.")
+            };
+            let text = format!("{how} A worktree needs that first: {cli} cannot ask in one it makes.");
             out.push(self.alert(p, Tone::Attention, "newchat-needs-trust", text, ways));
         }
         if let Some(file) = self.unread_file() {
@@ -451,6 +457,12 @@ impl NewChat {
             return line.child(ui::note(p, "Luna could not tell whether this folder is trusted.").truncate());
         }
         if trusted {
+            if let Some(FolderTrust::Claude(ClaudeTrust::Through(above))) = self.folder_trust() {
+                let above = &paths.native(above);
+                let note = ui::note(p, format!("{name} trusts this folder through {}.", paths.display(above)));
+                let note = note.flex_1().min_w_0().truncate().selector(|| "newchat-trust-through".into());
+                return line.child(note.id("newchat-trust-through").tip(tips, p, vec![paths.full_display(above).into_owned().into()]));
+            }
             let who = if codex { "Codex".to_owned() } else { name };
             return line.child(ui::note(p, format!("{who} trusts this folder.")).truncate());
         }
@@ -480,7 +492,11 @@ impl NewChat {
                     .id("newchat-trust-project")
                     .tip(tips, p, vec![paths.full_display(&project.key).into_owned().into()]),
             ),
-            None => line.children((!compact).then(|| ui::note(p, "otherwise it asks in the chat").truncate())),
+            None => {
+                let unknown = self.folder_trust().is_some_and(FolderTrust::unknown);
+                let otherwise = if unknown { "it may be trusted already" } else { "otherwise it asks in the chat" };
+                line.children((!compact).then(|| ui::note(p, otherwise).truncate()))
+            }
         }
     }
 

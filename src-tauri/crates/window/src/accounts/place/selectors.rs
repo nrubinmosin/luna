@@ -1,7 +1,6 @@
 //! Renaming the local folder and moving shared rules are separate choices.
 use super::*;
 use crate::{Targets, accounts::AccountRename, dto::LinkState, identity::Target};
-use gpui::StatefulInteractiveElement;
 
 pub(super) struct Question {
     request: AccountRename,
@@ -10,7 +9,7 @@ pub(super) struct Question {
     can_move: bool,
 }
 
-fn desktop(cx: &gpui::App) -> Result<Attachment, String> {
+fn desktop(cx: &App) -> Result<Attachment, String> {
     let m = crate::target_models(&Target::ThisPc, cx)
         .filter(|m| m.core.read(cx).link().state == LinkState::Up)
         .ok_or("Wait for This PC to reconnect to check shared settings.")?;
@@ -104,44 +103,39 @@ async fn matches_on(request: &AccountRename, cx: &mut gpui::AsyncApp) -> Matches
     found
 }
 
-fn describe(
-    request: &AccountRename,
-    provider: Provider,
-    matches: Matches,
-    rules: &crate::accounts::SelectorReview,
-    cx: &gpui::App,
-) -> String {
+fn describe(request: &AccountRename, provider: Provider, matches: Matches, found: &crate::accounts::SelectorReview, cx: &App) -> String {
     let here = crate::target_name(request.scope.target(), cx).unwrap_or("Unavailable");
-    let list = |items: &[String]| if items.is_empty() { "none".into() } else { items.join(", ") };
-    let targets = |items: &[String]| if items.is_empty() { "no checked target".into() } else { items.join(", ") };
-    let mut text = format!(
-        "Rename {}/{} to {} on {here}? Only this folder moves.\n\n{} on {}. Rules: {}.\n{} on {}. Rules: {}.",
-        provider.key(),
-        request.from,
-        request.to,
-        request.from,
-        targets(&matches.old),
-        list(&rules.from),
-        request.to,
-        targets(&matches.new),
-        list(&rules.to)
-    );
+    let (old, new) = (format!("{}/{}", provider.key(), request.from), format!("{}/{}", provider.key(), request.to));
+    // The core's word for an account agents may not use.
+    let rules = |items: &[String]| {
+        items.iter().map(|rule| if rule == "agent block" { "kept from helpers" } else { rule.as_str() }).collect::<Vec<_>>().join(", ")
+    };
+    let places = |name: &str, places: &[String]| match places {
+        [] => format!("No place Luna could check has a {name}."),
+        places => format!("{name} is on {}.", places.join(", ")),
+    };
+    let mut text = format!("The account's folder on {here} is renamed. Luna also keeps some things by the name alone, for every place.\n");
+    text.push_str(&format!("\n{}", places(&old, &matches.old)));
+    if !found.from.is_empty() {
+        text.push_str(&format!(" By that name: {}.", rules(&found.from)));
+    }
+    text.push_str(&format!("\n{}", places(&new, &matches.new)));
+    if !found.to.is_empty() {
+        text.push_str(&format!(" By that name: {}. The renamed account gets them.", rules(&found.to)));
+    }
     if !matches.unknown.is_empty() {
         text.push_str(&format!("\nCould not check: {}.", matches.unknown.join(", ")));
     }
-    if !rules.to.is_empty() {
-        text.push_str("\nThe new name's rules will apply to this account.");
-    }
-    if !rules.from.is_empty() {
-        text.push_str(
-            "\n\nChoose Move rules to apply the old rules to the new name on every target. \
-             If you choose Keep old name, this account loses any agent block and Library choices tied to the old name.",
-        );
+    if !found.from.is_empty() {
+        text.push_str(&format!(
+            "\n\nGive them to the new name, in every place that has an account of that name, or leave them with {old}: \
+             the renamed account then no longer gets them."
+        ));
     }
     text
 }
 
-impl AccountsPanel {
+impl Place {
     pub(super) fn rename_on(&mut self, scope: Attachment, a: &Account, to: &str, id: &Identity, cx: &mut Context<Self>) {
         if self.changing_root || self.mutating_account || self.choice.is_some() || !self.still_displayed_on(&scope) {
             return;
@@ -167,10 +161,11 @@ impl AccountsPanel {
                     return;
                 }
                 v.mutating_account = false;
+                let of = Some(Sel::Account(v.target(), provider, request.from.clone()));
                 match result {
                     Ok(Some(rules)) => {
                         if !desktop(cx).is_ok_and(|s| s.same(&request.native)) {
-                            v.error = Some(Attachment::CHANGED.into());
+                            v.tell(of, Err(Attachment::CHANGED.into()), cx);
                             cx.notify();
                             return;
                         }
@@ -179,7 +174,7 @@ impl AccountsPanel {
                         v.choice = Some(Rc::new(Question { request, revision: rules.revision, text, can_move }));
                     }
                     Ok(None) => v.submit(request, None, cx),
-                    Err(why) => v.error = Some(why),
+                    Err(why) => v.tell(of, Err(why), cx),
                 }
                 cx.notify();
             });
@@ -189,13 +184,16 @@ impl AccountsPanel {
     }
 
     fn submit(&mut self, request: AccountRename, choice: Option<(String, bool)>, cx: &mut Context<Self>) {
+        let provider = Provider::ALL.into_iter().find(|p| request.provider == (*p).into());
+        let of = provider.map(|provider| Sel::Account(self.target(), provider, request.from.clone()));
         if !self.still_displayed_on(&request.scope) || !desktop(cx).is_ok_and(|s| s.same(&request.native)) {
-            self.error = Some(Attachment::CHANGED.into());
+            self.tell(of, Err(Attachment::CHANGED.into()), cx);
             cx.notify();
             return;
         }
+        let moved = provider.map(|provider| Moved::Renamed { provider, from: request.from.clone(), to: request.to.clone() });
         let answer = self.models.workspace.update(cx, |w, cx| w.rename_account_on_attachment(request, choice, cx));
-        self.mutation(answer, cx);
+        self.mutation(answer, of, moved, cx);
     }
 
     fn answer_selectors(&mut self, q: &Rc<Question>, action: Option<bool>, cx: &mut Context<Self>) {
@@ -209,35 +207,24 @@ impl AccountsPanel {
         cx.notify();
     }
 
-    pub(super) fn selector_question(&self, q: &Rc<Question>, p: &Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn selector_question(&self, q: &Rc<Question>, p: &Palette) -> Div {
         let action = |answer| {
             let question = q.clone();
-            self.act(cx, move |v, _, cx| v.answer_selectors(&question, answer, cx))
+            self.act(move |v, _, cx| v.answer_selectors(&question, answer, cx))
         };
+        let button = |button: Button, answer| button.on_click_rc(action(answer)).render(p).focusable().tab_stop(true);
+        let go = if q.can_move { "Give them to the new name" } else { "Rename" };
         let buttons = div()
             .flex()
-            .flex_none()
+            .flex_wrap()
             .justify_end()
             .gap(u(6.))
-            .child(ui::button("selectors-cancel", p, "Cancel", true, action(None)))
-            .children(q.can_move.then(|| ui::button("selectors-keep", p, "Keep old name", true, action(Some(false)))))
-            .child(ui::primary("selectors-move", p, if q.can_move { "Move rules" } else { "Rename" }, true, action(Some(q.can_move))));
-        let body = div()
-            .flex()
-            .flex_col()
-            .p(u(10.))
-            .gap(u(10.))
-            .min_h_0()
-            .child(div().id("selectors-text").overflow_y_scroll().min_h_0().child(q.text.clone()))
-            .child(buttons);
-        div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().bg(ui::scrim(p)).occlude().child(ui::frame(
-            p,
-            "selectors",
-            "Shared account rules",
-            u(510.),
-            action(None),
-            body,
-        ))
+            .child(button(Button::new("selectors-cancel", "Cancel"), None))
+            .children(q.can_move.then(|| button(Button::new("selectors-keep", "Leave them with the old one"), Some(false))))
+            .child(button(Button::new("selectors-move", go).gel(), Some(q.can_move)));
+        let title = format!("Rename to {}", q.request.to);
+        let body = div().flex().flex_col().min_h_0().child(div().id("selectors-text").overflow_y_scroll().min_h_0().child(q.text.clone()));
+        ui::sheet(p, "selectors", title, u(510.), action(None), body, buttons)
     }
 
     #[cfg(test)]

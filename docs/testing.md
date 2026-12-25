@@ -197,7 +197,7 @@ Linux artifact. The script refuses mismatched fingerprints.
 The run uses a unique background test window, signed test fixtures on a
 local loopback registry and disposable fake accounts on both targets. The
 signed-image builds share a run-owned four-CPU Buildx builder. The driver
-renames and restores a guest account, then applies **Paste from** each way
+renames and restores a guest account, then applies **Copy from another account** each way
 using different settings and checks the files on both targets.
 The test chooses the stopped environment in New chat, checks that it
 stays stopped until **Start**, picks

@@ -861,7 +861,7 @@ impl Render for ConfigEditor {
                 body: body.into(),
                 yes: yes.into(),
                 danger: false,
-                on_yes: self.act(cx, Self::confirm),
+                on_yes: Some(self.act(cx, Self::confirm)),
                 on_no: self.act(cx, |v, _, cx| {
                     v.question = None;
                     cx.notify();

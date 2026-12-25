@@ -1089,7 +1089,7 @@ fn a_folder_the_start_would_refuse_keeps_create_shut(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn trust_is_asked_and_written_only_when_ticked(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let v = d.new_chat();
     assert!(d.drawn("newchat-trust"));
     assert!(v.read_with(d.cx, |v, _| v.can_create()));
@@ -1104,10 +1104,42 @@ fn trust_is_asked_and_written_only_when_ticked(cx: &mut TestAppContext) {
     assert_eq!(d.name(), None);
 }
 
+/// The page says what the core found of Claude Code's own rule: a folder
+/// trusted through another needs no tick, and where Luna cannot tell it does
+/// not say that Claude Code would ask.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn new_chat_says_what_a_folder_is_trusted_through(cx: &mut TestAppContext) {
+    // (answer, "through" is said, the box is there, a worktree can be made)
+    let cases = [
+        (json!("own"), false, false, true),
+        (json!({ "through": "C:/work" }), true, false, true),
+        (json!("asks"), false, true, false),
+        (json!("unknown"), false, true, false),
+        // A core from before the rule was known: no mark of its own.
+        (json!(false), false, true, false),
+        (json!(true), false, false, true),
+    ];
+    let mut d = open(cx);
+    for (answer, through, asked, worktree) in cases {
+        d.host.answer(cmd::CLAUDE_FOLDER_TRUSTED, answer.clone());
+        let v = d.new_chat();
+        assert_eq!(d.drawn("newchat-trust-through"), through, "{answer}");
+        assert_eq!(d.drawn("newchat-trust"), asked, "{answer}");
+        assert!(v.read_with(d.cx, |v, _| v.can_create()), "{answer}");
+        if !v.read_with(d.cx, |v, _| v.worktree) {
+            d.click("newchat-worktree");
+        }
+        assert_eq!(v.read_with(d.cx, |v, _| v.can_create()), worktree, "{answer}");
+        d.click("newchat-worktree");
+        d.escape();
+    }
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_ticked_trust_is_written_before_the_chat_exists(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     d.new_chat();
     d.click("newchat-trust");
     // Ticked, the worktree is fine.
@@ -1127,7 +1159,7 @@ fn a_ticked_trust_is_written_before_the_chat_exists(cx: &mut TestAppContext) {
 fn create_does_not_write_trust_to_a_replacement_relay(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
         host.reconnect(1);
-        host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
+        host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks"));
     });
     let before = chat_ids(&d.state());
     d.new_chat();
@@ -1135,7 +1167,7 @@ fn create_does_not_write_trust_to_a_replacement_relay(cx: &mut TestAppContext) {
     d.host.defer(cmd::CLAUDE_FOLDER_TRUSTED);
     d.drive("newchat", "create");
     d.host.reconnect(2);
-    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))), "Create is waiting on its own check");
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!("asks"))), "Create is waiting on its own check");
     d.settle();
     assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
     assert_eq!(chat_ids(&d.state()), before);
@@ -2304,7 +2336,7 @@ fn quick_fallback_keeps_the_catalog_that_checked_trust(cx: &mut TestAppContext) 
     d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
     d.settle();
     assert_eq!(d.state().focus_target(), Some(guest.binding().target));
-    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!(false))));
+    assert!(d.host.resolve(cmd::CLAUDE_FOLDER_TRUSTED, Ok(json!("asks"))));
     d.settle();
     let Some(Dialog::NewChat(dialog)) = d.dialog() else { panic!("no fallback") };
     assert!(dialog.read_with(d.cx, |v, cx| !v.accounts(cx).is_empty()));
@@ -2404,7 +2436,7 @@ fn saved_guest_focus_without_models_blocks_both_new_chat_commands(cx: &mut TestA
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn the_quick_chat_leaves_trust_to_the_dialog(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let before = chat_ids(&d.state());
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -2741,9 +2773,9 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |h| h.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |h| h.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let (guest, models) = chat_target(&mut d, false);
-    guest.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
+    guest.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks"));
     let first = d.new_chat();
     d.drive("newchat", "trust");
     d.drive("newchat", "model claude-haiku-4-5");
@@ -3281,7 +3313,7 @@ fn add_account_leads_to_accounts_and_back(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn a_worktree_that_needs_trust_is_settled_from_its_line(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)));
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!("asks")));
     let v = d.new_chat();
     for (way, worktree) in [("newchat-no-worktree", false), ("newchat-trust-it", true)] {
         if !v.read_with(d.cx, |v, _| v.worktree) {
