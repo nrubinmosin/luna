@@ -298,6 +298,15 @@ pub fn notes_dir() -> std::path::PathBuf {
     crate::paths::data_dir().join("agents")
 }
 
+/// `notes_dir`, made where it is not there yet.
+pub fn make_notes_dir() -> std::io::Result<std::path::PathBuf> {
+    make_notes_at(notes_dir())
+}
+
+fn make_notes_at(dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
+    crate::secret::own_dir(&dir).map(|()| dir)
+}
+
 #[cfg(test)]
 thread_local! {
     static NO_NOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -321,7 +330,7 @@ pub(super) fn spill(text: &str) -> String {
     }
     let dir = notes_dir();
     let path = dir.join(format!("{}.md", crate::background::mint_id()));
-    if std::fs::create_dir_all(&dir).and_then(|()| crate::secret::write_private(&path, text.as_bytes())).is_err() {
+    if make_notes_dir().and_then(|_| crate::secret::write_private(&path, text.as_bytes())).is_err() {
         return text.to_string();
     }
     format!(
@@ -1488,5 +1497,13 @@ mod tests {
         for id in ["cr-kid", "cr-chat", "cr-asks", "cr-full"] {
             forget(id);
         }
+    }
+
+    #[test]
+    fn the_notes_folder_is_private_from_the_moment_it_is_made() {
+        let data = crate::secret::open_dir_for_test("agents");
+        let dir = make_notes_at(data.join("agents")).unwrap();
+        assert!(crate::secret::is_private_for_test(&dir));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

@@ -28,11 +28,17 @@ uses a nonzero ID in the existing one-way request. The core includes that
 ID and bounded timing alongside subsequent output. The pane finishes the
 sample when a frame paints the parsed output, before presentation. The
 `window_queue_ms` stage is the time between input and dispatch to the host
-for This PC and guests. The PTY output is a byte stream. One silent key
-followed by unrelated output may read as a slow CLI. If a call starts and
+for This PC and guests. On Windows it starts when the key went down for a key
+the pane sends itself (Enter, the arrows, a chord). Text comes as a character
+message, stamped as Windows makes it of its key press, so what the press waited
+for a hung window is not in it; elsewhere no such wait is. The PTY output is a
+byte stream. One silent key followed by unrelated output may read as a slow CLI.
+If a call starts and
 returns within two milliseconds, a read racing its return can use its read
 timestamp for the newest-key timing only. Focus loss and hiding cancel the
-sample. Samples expire at 60 seconds. A blocked write that returns has its
+sample, and so does a frame of the pane while it has not the keyboard or its
+window is not the active one (`keys::frame`): with a dialog over the pane nobody
+waits for that paint, and the next one would time the dialog. Samples expire at 60 seconds. A blocked write that returns has its
 own duration record.
 
 While typing continues without a paint, the window also keeps the first

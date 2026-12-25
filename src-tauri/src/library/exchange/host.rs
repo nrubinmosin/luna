@@ -497,7 +497,7 @@ impl Queue {
                     Some(root) => root,
                     None => {
                         // Create the first Library only on the accepted write.
-                        std::fs::create_dir(&dirs.root)?;
+                        dirs.make_root()?;
                         dirs.open_root()?
                     }
                 };

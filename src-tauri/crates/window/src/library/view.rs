@@ -2016,6 +2016,35 @@ impl LibraryPanel {
         self.ask.is_some()
     }
 
+    /// What the page of the hook that is up says of it: its sentence, a line for
+    /// each account that has it, and what the last change came to. Empty with
+    /// no hook's page up.
+    pub(crate) fn hook_told(&self, cx: &App) -> Vec<String> {
+        match &self.selected {
+            Some(Sel::Hook(key)) => {
+                let hooks = self.hooks.read(cx);
+                let Some(hook) = hooks.entries().into_iter().find(|h| h.key == *key) else { return Vec::new() };
+                let copies = hook.copies.iter().map(|c| format!("{}: {:?}", c.owner.named(), c.standing));
+                std::iter::once(hook.sentence().text).chain(copies).chain(hooks.error.clone()).collect()
+            }
+            Some(Sel::Shared(name)) => {
+                let shared = self.shared.read(cx);
+                let Some(hook) = shared.hook(name) else { return Vec::new() };
+                let line = |at: String, told: super::shared::Told| format!("{at}: {}", [vec![told.word], told.notes].concat().join(" "));
+                let here = hook.accounts.iter().map(|on| line(on.account.clone(), hook.told(on)));
+                let away = shared.away(hook).map(|(on, place, told)| line(format!("{} in {}", on.account, place.name), told));
+                std::iter::once(shared.sentence(hook).text)
+                    .chain(hook.trouble())
+                    .chain(here)
+                    .chain(away)
+                    .chain(shared.said.iter().map(|(at, said)| format!("{at}: {said}")))
+                    .chain(shared.error.iter().map(|(_, why)| why.clone()))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The page, or the dialog over it, at its end.
     pub(crate) fn drive_page_end(&mut self, cx: &mut Context<Self>) -> bool {
         self.page_scroll.scroll_to_bottom();

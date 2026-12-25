@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const SLOW_US: u64 = 500_000;
 pub const SAMPLE_US: u64 = 60_000_000;
@@ -164,12 +165,46 @@ pub struct InputTime(u64);
 
 /// Scope the timestamp to a platform input message or a terminal key handler.
 /// Nested handlers keep the earlier timestamp.
-pub fn input_time(age_us: u64) -> InputTime {
+pub fn input_time() -> InputTime {
     let previous = INPUT_AT.get();
     if previous == 0 && TRACKER.clock.get().is_some() {
+        // One that waited longer than a sample lasts is no part of one.
+        let age_us = u64::try_from(message_age().as_micros()).ok().filter(|age| *age <= SAMPLE_US).unwrap_or(0);
         INPUT_AT.set(now_us().saturating_sub(age_us));
     }
     InputTime(previous)
+}
+
+/// How long ago the message now handled was made, as Windows tells it; nothing
+/// on another platform. Asked of the message itself, as GPUI's loop hands a
+/// key press to the window before any window procedure has it. For a key press
+/// that is when the key went down. A character's is only when Windows made it
+/// of its key press, as that was handled.
+pub(crate) fn message_age() -> Duration {
+    #[cfg(test)]
+    return MESSAGE_AGE.get();
+    // SAFETY: both functions read timestamps without pointers.
+    #[cfg(all(windows, not(test)))]
+    return unsafe {
+        use windows::Win32::{System::SystemInformation::GetTickCount64, UI::WindowsAndMessaging::GetMessageTime};
+        ticks_between(GetMessageTime() as u32, GetTickCount64() as u32)
+    };
+    #[cfg(not(any(windows, test)))]
+    Duration::ZERO
+}
+
+/// The message clock is the low 32 bits of the system's tick count, in
+/// milliseconds: it wraps around after 49 days. A message can be stamped a
+/// moment ahead of the count.
+#[cfg(any(windows, test))]
+fn ticks_between(at: u32, now: u32) -> Duration {
+    Duration::from_millis(u64::try_from(now.wrapping_sub(at) as i32).unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `message_age` says to a test, in this thread.
+    pub(crate) static MESSAGE_AGE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 impl Drop for InputTime {
@@ -215,8 +250,12 @@ pub(crate) fn parsed(route: u64, trace: u64) {
     TRACKER.parsed(route, trace);
 }
 
-pub(crate) fn snapshot(route: u64) -> u64 {
-    TRACKER.snapshot(route)
+/// The key a frame of the pane's text answers. `seen`: the pane has the keyboard
+/// in the window in front. Where it has not (a dialog lies over it, another
+/// window is in front), nobody waits for the paint, and the next one the pane
+/// gets says when that was over, not how long a key took: the key is let go.
+pub(crate) fn frame(route: u64, seen: bool) -> u64 {
+    TRACKER.frame(route, seen)
 }
 
 pub(crate) fn paint(trace: u64) {
@@ -386,6 +425,14 @@ impl Tracker {
         {
             return pending.trace;
         }
+        0
+    }
+
+    fn frame(&self, route: u64, seen: bool) -> u64 {
+        if seen {
+            return self.snapshot(route);
+        }
+        self.detach(route, "left-pane");
         0
     }
 
@@ -593,6 +640,14 @@ fn abandon(sample: &Sample, now: u64, ended_by: &'static str) -> Option<Latency>
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_messages_age_holds_across_the_clocks_wrap() {
+        for (at, now, ms) in [(1_000, 1_580, 580), (u32::MAX - 99, 400, 500), (1_000, 91_000, 90_000), (1_016, 1_000, 0), (15, u32::MAX, 0)]
+        {
+            assert_eq!(ticks_between(at, now), Duration::from_millis(ms), "{at} {now}");
+        }
+    }
+
     fn echo(id: u64, received: u64, to_write: u64, to_read: u64, at: u64) -> Arrival {
         let newest = CoreOutput {
             id,
@@ -687,6 +742,36 @@ mod tests {
                 assert_eq!(lines[0].abandoned, None);
                 TIME.fetch_add(10_000_000, Relaxed);
             }
+        }
+    }
+
+    /// A frame of a pane nobody types in lets its key go, so the paint once the
+    /// dialog over it has closed is not taken for the key's; the same wait in
+    /// a pane that is seen is a slow key.
+    #[test]
+    fn a_key_is_timed_only_in_a_pane_that_is_seen() {
+        static TIME: AtomicU64 = AtomicU64::new(1_000_000);
+        static REPORTS: Mutex<Vec<Latency>> = Mutex::new(Vec::new());
+        for (seen, other, records) in [(true, false, 1), (false, false, 0), (true, true, 1)] {
+            let keys = Tracker::new();
+            keys.enable(|| TIME.load(Relaxed), |line| REPORTS.lock().unwrap().push(line));
+            let start = TIME.load(Relaxed);
+            let key = keys.begin(7, false);
+            let at = start + 100_000;
+            TIME.store(at, Relaxed);
+            let trace = keys.arrived(7, echo(key, start + 1_000, 1_000, 40_000, at));
+            keys.parsed(7, trace);
+            assert_eq!(keys.frame(7, seen), if seen { trace } else { 0 });
+            if other {
+                // Another pane's frames are not this key's.
+                assert_eq!(keys.frame(8, false), 0);
+            }
+            TIME.store(start + 9_000_000, Relaxed);
+            keys.paint(keys.frame(7, true));
+            let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
+            assert_eq!(lines.iter().filter(|line| line.kind == "key-to-paint").count(), records, "seen {seen}, other {other}");
+            assert!(records == 0 || lines[0].total_us == 9_000_000);
+            TIME.fetch_add(10_000_000, Relaxed);
         }
     }
 

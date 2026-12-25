@@ -2467,7 +2467,26 @@ it closes, the keyboard goes back to the terminal it belongs in.
   opens only once the dialog has been up for `ARM` (500 ms) and the end of the
   request has been in view (`View::end`, noted as it is laid out); until then
   it says there is more below. It answers yes and stays up until the core has
-  taken it. **Deny**, Esc and closing answer no; Enter does nothing.
+  taken it. **Deny**, Esc and closing answer no.
+  **Its keyboard** (`dialogs/keys.rs` `Keys`): the layer hands the dialog each
+  key before any control has it. `kit::scroll_key` scrolls the request, and an
+  end reached that way opens Allow as the wheel's does. Tab and Shift+Tab go
+  round Deny, Allow and the close box, Allow left out while it is closed; they
+  come to Deny first from either side. A request can come up under the hands of
+  someone who types for a chat, so its keyboard is asleep as it comes up and
+  wakes only once no key has gone down for 500 ms (`QUIET`). Asleep, every key
+  but Esc does nothing and starts that time again. Awake, Allow takes a press
+  only when no key at all, Tab and the scroll keys included, went down in the
+  500 ms before it. A press is one key that goes down afresh and up again on the
+  same button of the same dialog. A key that is none of the dialog's takes the
+  focus off the buttons and puts the keyboard to sleep, as do the repeat of a
+  key that did not go down while it was awake and a window that was left. One
+  that a binding takes is one of those: `Keys::heard` has each key from an
+  interceptor, before the bindings. The times are the presses' own where the
+  platform tells them, which is on Windows (`diagnostics::keys::message_age`),
+  so a window that hung is no pause there. The mouse takes the focus off the buttons without the sleep, and
+  the focus goes back to the dialog, so that no ring stays on a button no key
+  presses. The driver's `keys` sends no key up, so it presses nothing here.
   Requests wait in `DialogLayer::approvals`. One comes up over the helpers
   popover and the crash notice (`Dialog::gives_way`), also as one of them opens
   while it waits, and `DialogLayer::under` keeps that as it was until the

@@ -1531,3 +1531,12 @@ fn hooks_are_left_where_an_account_has_an_entry_or_nothing_says() {
     std::fs::write(store.root.join("index.json"), "{").unwrap();
     assert!(entries_left(&store), "nor does one that cannot be read");
 }
+
+#[test]
+fn a_hook_saved_first_makes_the_library_private() {
+    let dirs = open_data("hooks");
+    write_folder(&dirs, "guard", &form(), None).unwrap();
+    assert!(crate::secret::is_private_for_test(&dirs.root));
+    assert_eq!(read_folder(&dirs, "guard").unwrap(), Some(form()));
+    std::fs::remove_dir_all(&dirs.data).unwrap();
+}

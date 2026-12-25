@@ -11,9 +11,9 @@ use crate::root::LunaWindow;
 use crate::state::WindowState;
 use crate::status::cmd::ORPHAN_SESSIONS;
 use crate::term::paste::Provider;
-#[cfg(debug_assertions)]
-use gpui::Modifiers;
 use gpui::{Entity, TestAppContext, VisualTestContext};
+#[cfg(debug_assertions)]
+use gpui::{Modifiers, MouseButton};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -108,6 +108,54 @@ impl D<'_> {
         self.cx.simulate_keystrokes(key);
         self.cx.simulate_event(gpui::KeyUpEvent { keystroke });
         self.settle();
+    }
+
+    #[cfg(debug_assertions)]
+    fn key_down(&mut self, key: &'static str, is_held: bool) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        self.cx.simulate_event(gpui::KeyDownEvent { keystroke, is_held, prefer_character_input: false });
+        self.settle();
+    }
+
+    #[cfg(debug_assertions)]
+    fn key_up(&mut self, key: &'static str) {
+        self.cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).unwrap() });
+        self.settle();
+    }
+
+    #[cfg(debug_assertions)]
+    fn request(&mut self) -> Entity<super::approval::View> {
+        match self.dialog() {
+            Some(Dialog::HelperApproval(v)) => v,
+            _ => panic!("no request is up"),
+        }
+    }
+
+    /// The button of a helper's request that the keyboard is on.
+    #[cfg(debug_assertions)]
+    fn on_button(&mut self) -> Option<super::keys::Stop> {
+        let v = self.request();
+        self.cx.update(|window, cx| v.read(cx).on(window))
+    }
+
+    /// So long goes by.
+    #[cfg(debug_assertions)]
+    fn wait(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        self.settle();
+    }
+
+    /// The request is up and nothing was answered.
+    #[cfg(debug_assertions)]
+    fn unanswered(&mut self, why: &str) {
+        assert_eq!(self.name(), Some("helper-approval"), "{why}");
+        assert!(self.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "{why}");
+    }
+
+    #[cfg(debug_assertions)]
+    fn ringed(&mut self) -> bool {
+        let v = self.request();
+        self.cx.update(|window, cx| v.read(cx).ringed(window))
     }
 
     /// A helper's request has been up long enough to take a yes.
@@ -4765,6 +4813,401 @@ fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) 
     view.update(d.cx, |_, cx| cx.notify());
     d.settle();
     assert!(!d.drawn("approval-more"));
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+}
+
+/// Every kind of request is answered without the mouse: Tab goes round its
+/// buttons and never out of the dialog, Enter and Space press the one it is on.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let mut settings = super::approval::settings_sample();
+    settings["question"]["changes"].as_array_mut().unwrap().truncate(1);
+    for (ask, key) in [(super::approval::sample(false), "enter"), (super::approval::sample(true), "space"), (settings, "enter")] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, ask);
+        d.settle();
+        assert_eq!(d.on_button(), None, "it starts on no button");
+        d.arm_approval();
+        assert_eq!(d.on_button(), None, "nor does it go to Allow as that opens");
+        for stop in [Stop::Deny, Stop::Allow, Stop::Close, Stop::Deny, Stop::Allow] {
+            d.press("tab");
+            assert_eq!(d.on_button(), Some(stop));
+        }
+        d.press("shift-tab");
+        assert_eq!(d.on_button(), Some(Stop::Deny));
+        d.press("tab");
+        d.wait(500);
+        d.press(key);
+        assert_eq!(d.name(), None);
+    }
+    let answers = d.calls(cmd::HELPER_APPROVAL_ANSWER);
+    assert_eq!(answers.len(), 3);
+    assert!(answers.iter().all(|a| a["allow"] == json!(true)), "{answers:?}");
+    // Deny and the close box, both a no.
+    for (tabs, key) in [(1, "space"), (3, "enter")] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+        d.settle();
+        d.arm_approval();
+        for _ in 0..tabs {
+            d.press("tab");
+        }
+        d.press(key);
+        assert_eq!(d.name(), None);
+        assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).last().unwrap()["allow"], json!(false));
+    }
+}
+
+/// The keys scroll a long request, and its end seen that way opens Allow; until
+/// then Tab passes that by.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_long_request_is_read_and_allowed_from_the_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let long = |id: &str| {
+        let mut long = super::approval::sample(false);
+        long["id"] = json!(id.repeat(32));
+        long["question"]["details"][0]["value"] = json!("echo one\n".repeat(100));
+        long
+    };
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long("a"));
+    d.settle();
+    d.arm_approval();
+    d.press("tab");
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Close), "Allow is closed");
+    let view = d.request();
+    let at = |d: &mut D<'_>| view.read_with(d.cx, |v, _| -v.scroll().offset().y);
+    d.press("down");
+    let line = at(&mut d);
+    assert!(line > gpui::px(0.));
+    d.press("pagedown");
+    let page = at(&mut d);
+    assert!(page > line * 2.);
+    d.press("up");
+    assert!(at(&mut d) < page);
+    d.press("home");
+    assert_eq!(at(&mut d), gpui::px(0.));
+    assert!(d.drawn("approval-more"));
+    let pages = (0..100).take_while(|_| {
+        d.press("pagedown");
+        d.drawn("approval-more")
+    });
+    assert!((1..99).contains(&pages.count()), "page by page to its end");
+    assert_eq!(d.on_button(), Some(Stop::Close), "scrolling leaves the keyboard where it was");
+    d.press("shift-tab");
+    assert_eq!(d.on_button(), Some(Stop::Allow));
+    d.wait(500);
+    d.press("enter");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "a".repeat(32), "allow": true })]);
+
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long("b"));
+    d.settle();
+    d.arm_approval();
+    d.press("end");
+    assert!(!d.drawn("approval-more"));
+    assert_eq!(d.on_button(), None);
+}
+
+/// The request `id`, short enough to be read at once.
+#[cfg(debug_assertions)]
+fn short(id: &str) -> Value {
+    let mut ask = super::approval::sample(false);
+    ask["id"] = json!(id.repeat(32));
+    ask
+}
+
+/// The request `id`, longer than the dialog.
+#[cfg(debug_assertions)]
+fn long(id: &str) -> Value {
+    let mut ask = short(id);
+    ask["question"]["details"][0]["value"] = json!("echo one\n".repeat(100));
+    ask
+}
+
+/// A chat's mode switched and its draft sent as a request comes up: none of
+/// those keys is the dialog's, however fast they come.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_chats_mode_switched_and_its_draft_sent_allow_nothing(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let sequences: [&[(u64, &'static str)]; 5] = [
+        &[(300, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter")],
+        &[(300, "tab"), (250, "tab"), (80, "enter")],
+        // Woken by a pause, and on Allow: the draft goes all the same.
+        &[(600, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter")],
+        &[(600, "tab"), (150, "tab"), (80, "enter"), (80, "enter")],
+        &[(499, "tab"), (499, "tab"), (499, "tab"), (499, "space")],
+    ];
+    for (i, keys) in sequences.into_iter().enumerate() {
+        let id = ["a", "b", "c", "d", "e"][i];
+        d.mailbox.event(crate::event::HELPER_APPROVAL, short(id));
+        d.settle();
+        for (after, key) in keys {
+            d.wait(*after);
+            d.press(key);
+            d.unanswered(&format!("{keys:?}"));
+        }
+        if keys[0].0 < 500 {
+            assert_eq!(d.on_button(), None, "asleep all along: {keys:?}");
+        }
+        d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": id.repeat(32) }));
+        d.settle();
+        assert_eq!(d.name(), None);
+    }
+}
+
+/// A list is not read by keys typed for a chat, nor by one held since before.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn keys_typed_for_a_chat_read_no_list(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let unread = |d: &mut D<'_>, why: &str| {
+        let view = d.request();
+        assert_eq!(view.read_with(d.cx, |v, _| v.scroll().offset().y), gpui::px(0.), "{why}");
+        d.wait(500);
+        assert!(d.drawn("approval-more"), "{why}");
+        for stop in [Stop::Deny, Stop::Close] {
+            d.press("tab");
+            assert_eq!(d.on_button(), Some(stop), "Tab passes the closed Allow: {why}");
+        }
+        d.unanswered(why);
+    };
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long("a"));
+    d.settle();
+    for (after, key) in [(100, "end"), (100, "home"), (450, "end"), (450, "home")] {
+        d.wait(after);
+        d.press(key);
+    }
+    unread(&mut d, "End, then Home");
+    // Held since before: its repeats, the first of them late as well.
+    for (before, id, key, first) in
+        [("a", "b", "down", 0), ("b", "c", "pagedown", 30), ("c", "d", "down", 990), ("d", "e", "pagedown", 990)]
+    {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": before.repeat(32) }));
+        d.mailbox.event(crate::event::HELPER_APPROVAL, long(id));
+        d.settle();
+        d.wait(first);
+        for _ in 0..60 {
+            d.key_down(key, true);
+            d.wait(30);
+        }
+        d.key_up(key);
+        unread(&mut d, key);
+    }
+    // One pressed while the dialog is awake scrolls for as long as it is held.
+    d.wait(500);
+    d.key_down("down", false);
+    for _ in 0..200 {
+        d.key_down("down", true);
+    }
+    d.key_up("down");
+    assert!(!d.drawn("approval-more"));
+}
+
+/// The keyboard sleeps till nobody has typed for half a second, and again after
+/// a key that is none of the dialog's.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_key_meant_for_something_else_allows_nothing(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let to_allow = |d: &mut D<'_>| {
+        d.wait(500);
+        d.press("tab");
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(Stop::Allow));
+    };
+    d.cx.update(|window, _| window.activate_window());
+    d.settle();
+    d.mailbox.event(event, short("a"));
+    d.settle();
+    // A key each 400 ms: it never wakes.
+    for key in ["shift-tab", "f", "tab", "i", "tab", "x", "space", "tab", "enter", "end"] {
+        d.wait(400);
+        d.press(key);
+        d.unanswered("typed for a chat");
+        assert!(!d.ringed(), "{key}");
+    }
+    // Awake, on Allow: straight after a Tab, a scroll key or itself, no yes.
+    to_allow(&mut d);
+    d.press("enter");
+    d.unanswered("straight after Tab");
+    d.wait(499);
+    d.press("enter");
+    d.unanswered("straight after Enter");
+    d.wait(500);
+    d.press("down");
+    d.wait(300);
+    d.press("enter");
+    d.unanswered("straight after a scroll key");
+    assert_eq!(d.on_button(), Some(Stop::Allow), "the keyboard is still there");
+    // Text and the window's own chords take it away.
+    let zoom: &'static str = Box::leak(crate::keys::primary_chord("=").into_boxed_str());
+    for key in ["x", "ctrl-enter", "shift-end", "shift-f6", zoom] {
+        d.press(key);
+        assert!(!d.ringed(), "{key}");
+        d.wait(499);
+        d.press("tab");
+        assert_eq!(d.on_button(), None, "asleep after {key}");
+        to_allow(&mut d);
+    }
+    // Held down, since before or on the button.
+    d.wait(500);
+    d.key_down("enter", true);
+    d.key_up("enter");
+    d.unanswered("a key down since before");
+    assert_eq!(d.on_button(), None, "and it puts the keyboard to sleep");
+    to_allow(&mut d);
+    d.wait(500);
+    d.key_down("enter", false);
+    d.wait(600);
+    d.key_down("enter", true);
+    d.key_up("enter");
+    d.unanswered("a key held on Allow");
+    // A platform that tells no repeat from a press.
+    d.wait(300);
+    d.key_down("enter", false);
+    d.wait(600);
+    d.key_down("enter", false);
+    d.key_up("enter");
+    d.unanswered("a key held on Allow, pressed too early");
+    // Let go of where it did not go down.
+    d.press("shift-tab");
+    d.wait(500);
+    d.key_down("enter", false);
+    d.press("tab");
+    d.key_up("enter");
+    d.unanswered("a key that went down on Deny");
+    d.wait(500);
+    d.key_down("enter", false);
+    d.key_up("space");
+    d.unanswered("another key let go of");
+    d.key_up("enter");
+    d.unanswered("a key whose press was over");
+    // Down on one request, let go of on the next, which sleeps again.
+    d.wait(500);
+    d.key_down("enter", false);
+    d.mailbox.event(event, json!({ "id": "a".repeat(32) }));
+    d.mailbox.event(event, short("b"));
+    d.settle();
+    d.key_up("enter");
+    for key in ["tab", "tab", "enter", "end"] {
+        d.wait(400);
+        d.press(key);
+        d.unanswered("a key meant for the request before");
+        assert_eq!(d.on_button(), None);
+    }
+    // And the person's own way still allows.
+    to_allow(&mut d);
+    d.wait(500);
+    d.press("enter");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "b".repeat(32), "allow": true })]);
+}
+
+/// A window that hung is no pause: the keys typed meanwhile come after it, each
+/// with the time it went down.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_key_that_waited_for_a_hung_window_came_when_it_was_pressed(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    use crate::diagnostics::keys::MESSAGE_AGE;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let late = |d: &mut D<'_>, key: &'static str, ms: u64| {
+        d.wait(ms);
+        MESSAGE_AGE.set(std::time::Duration::from_millis(ms - 80));
+        d.press(key);
+        MESSAGE_AGE.set(std::time::Duration::ZERO);
+    };
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("a"));
+    d.settle();
+    late(&mut d, "tab", 580);
+    assert_eq!(d.on_button(), None, "typed 80 ms after the request came up");
+    d.wait(500);
+    d.press("tab");
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Allow));
+    late(&mut d, "enter", 580);
+    d.unanswered("typed 80 ms after Tab");
+    // That one went down 500 ms ago.
+    d.press("enter");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "a".repeat(32), "allow": true })]);
+}
+
+/// The half second starts when the dialog is first drawn, not when it is made.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_drawn_late_sleeps_from_then(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open(cx);
+    let layer = d.view.read_with(d.cx, |v, _| v.dialogs.clone());
+    let made = layer.update(d.cx, |l, cx| {
+        l.approvals.push_back(super::approval::example("", crate::host::Attachment::capture(&l.models.host)));
+        l.next_approval(cx).expect("a request")
+    });
+    d.wait(900);
+    d.cx.update(|window, cx| layer.update(cx, |l, cx| l.show(made, window, cx)));
+    d.settle();
+    d.wait(400);
+    d.press("tab");
+    assert_eq!(d.on_button(), None, "400 ms after it was seen");
+    d.wait(400);
+    d.cx.update(|window, _| window.refresh());
+    d.wait(100);
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Deny), "drawing it again starts nothing anew");
+}
+
+/// Where the mouse was used or the window left, no ring stays on a button that
+/// no key presses.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn the_ring_goes_with_the_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.cx.update(|window, _| window.activate_window());
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("a"));
+    d.settle();
+    let to_allow = |d: &mut D<'_>| {
+        d.wait(500);
+        d.press("tab");
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(Stop::Allow));
+        assert!(d.ringed());
+        d.wait(500);
+    };
+    let words = d.cx.debug_bounds("helper-approval").unwrap().origin + gpui::point(gpui::px(60.), gpui::px(60.));
+    // A click on the text, and one begun on the button and let go of outside.
+    for from in [words, d.cx.debug_bounds("approval-allow").unwrap().center()] {
+        to_allow(&mut d);
+        d.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_move(words, Some(MouseButton::Left), Modifiers::none());
+        d.cx.simulate_mouse_up(words, MouseButton::Left, Modifiers::none());
+        d.settle();
+        assert!(!d.ringed());
+        d.press("space");
+        d.unanswered("after a click");
+        assert!(!d.ringed());
+    }
+    to_allow(&mut d);
+    d.key_down("enter", false);
+    d.cx.deactivate_window();
+    d.settle();
+    assert!(!d.ringed());
+    d.key_up("enter");
+    d.cx.update(|window, _| window.activate_window());
+    d.settle();
+    assert!(!d.ringed());
+    d.wait(400);
+    d.press("tab");
+    assert_eq!(d.on_button(), None, "asleep again as it comes back");
+    d.unanswered("let go of once the window was left");
+    // The mouse still answers.
     d.click("approval-allow");
     assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
 }

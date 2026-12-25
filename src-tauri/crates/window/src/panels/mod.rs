@@ -966,6 +966,8 @@ pub(crate) fn describe(cx: &App) -> String {
 /// [chat|lead|helper] [<cli>/<account>] [at=<environment>|pc] [in=<folder>]`
 /// (Check a session), `library-hook <action> [text]` (view/hooks.rs),
 /// `shared-hook <action> [text]` (view/shared.rs),
+/// `library-says` (what the page of the hook that is up says of it, and on
+/// each account, into Luna's log),
 /// `library-page-end`, `library-confirm-layout`, `library-edit <n>` (Review's nth), `compare <system text>`,
 /// `page <key>`, `settings-ask restart|accounts-root|claude|codex [environment]` (a
 /// question of Settings put up), `setting sound on|off`, `setting copy-on-select
@@ -1082,6 +1084,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("shared-hook", Some(Open::Library(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.update(cx, |v, cx| v.drive_shared(action, text, window, cx))
+        }
+        ("library-says", Some(Open::Library(v))) => {
+            let said = v.read(cx).hook_told(cx);
+            log::warn!("drive: library-says {said:?}");
+            !said.is_empty()
         }
         ("library-confirm-layout", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_layout_question(cx)),
         ("library-page-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_page_end(cx)),

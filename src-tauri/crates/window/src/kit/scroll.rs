@@ -39,6 +39,29 @@ pub fn scroll(id: impl Into<ElementId>, p: &Palette, area: Div) -> Scroll {
     }
 }
 
+/// Whether `key` is one `scroll_key` moves by.
+pub fn is_scroll_key(key: &str) -> bool {
+    matches!(key, "down" | "up" | "pagedown" | "pageup" | "home" | "end")
+}
+
+/// Moves the area scrolled by `handle` as `key` does in one: the arrows by a
+/// step, Page Up and Page Down by most of its height, Home and End to its
+/// ends. False for any other key.
+pub fn scroll_key(handle: &ScrollHandle, key: &str) -> bool {
+    let (page, all, at) = (handle.bounds().size.height, handle.max_offset().y, -handle.offset().y);
+    let to = match key {
+        "down" => at + px(40.),
+        "up" => at - px(40.),
+        "pagedown" => at + page * 0.9,
+        "pageup" => at - page * 0.9,
+        "home" => px(0.),
+        "end" => all,
+        _ => return false,
+    };
+    handle.set_offset(point(handle.offset().x, -to.min(all).max(px(0.))));
+    true
+}
+
 #[derive(IntoElement)]
 pub struct Scroll {
     id: ElementId,

@@ -266,3 +266,10 @@ pub(super) fn held(provider: Provider, account_path: &str) -> Option<(Dirs, Libr
         Some((Dirs { root: dirs.root.clone(), data: dirs.data.clone(), is_default: false }, lib.clone(), a.clone()))
     })
 }
+
+/// The Library where it is by default, in a data folder others can write to,
+/// with nothing made yet: what makes it is to make it private.
+pub(super) fn open_data(tag: &str) -> Dirs {
+    let data = crate::secret::open_dir_for_test(tag);
+    Dirs { root: data.join("library"), data, is_default: true }
+}

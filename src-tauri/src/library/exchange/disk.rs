@@ -153,7 +153,10 @@ impl Vault {
         if super::super::within(&a, &b) || super::super::within(&b, &a) {
             return Err(INVALID.into());
         }
-        let d = folder(&parent, "library-conflicts", true)?.ok_or(INVALID)?;
+        let d = parent.own_child_dir("library-conflicts")?;
+        if !parent.same_device(&d)? {
+            return Err(INVALID.into());
+        }
         if root.as_ref().is_some_and(|r| d.same_directory(r)) {
             return Err(INVALID.into());
         }
@@ -855,7 +858,7 @@ pub(super) fn source_inventory(dirs: &Dirs) -> Result<(Dir, Manifest, BTreeMap<S
     let root = match recovered_root(dirs)? {
         Some(root) => root,
         None => {
-            std::fs::create_dir(&dirs.root)?;
+            dirs.make_root()?;
             dirs.open_root()?
         }
     };

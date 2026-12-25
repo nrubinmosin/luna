@@ -2609,3 +2609,13 @@ fn an_accepted_rename_keeps_the_place_by_either_accept() {
         assert_eq!(places.instructions, BTreeMap::from([("docker".to_owned(), RunsOn::Environments)]));
     }
 }
+
+#[test]
+fn an_exchange_makes_the_library_and_the_conflicts_folder_private() {
+    let dirs = crate::library::testkit::open_data("exchange");
+    source(&dirs).unwrap();
+    for made in [&dirs.root, &dirs.data.join("library-conflicts")] {
+        assert!(crate::secret::is_private_for_test(made), "{}", made.display());
+    }
+    fs::remove_dir_all(&dirs.data).unwrap();
+}

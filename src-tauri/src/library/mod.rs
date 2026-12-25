@@ -310,6 +310,15 @@ impl Dirs {
         let root = source.map(PathBuf::from).unwrap_or_else(|| crate::core_volume::root().unwrap_or(&data).join("library"));
         Dirs { root, data, is_default: source.is_none() }
     }
+    /// Makes the library's folder, which must not be there: Luna's own in its
+    /// data folder private as it is made; one the person chose is theirs.
+    fn make_root(&self) -> std::io::Result<()> {
+        if self.is_default {
+            crate::secret::make_own_dir(&self.root)
+        } else {
+            std::fs::create_dir(&self.root)
+        }
+    }
     fn instructions(&self) -> PathBuf {
         self.root.join(INSTRUCTIONS_DIR)
     }

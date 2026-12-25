@@ -159,7 +159,7 @@ mod osc_copy {
         p.output(OFFER);
         assert_eq!(p.clipboard_text().as_deref(), Some("selection"));
         assert_eq!(
-            p.view.read_with(p.cx, |view, _| view.copy_hint.as_ref().map(|(text, _)| text.clone())).as_deref(),
+            p.view.read_with(p.cx, |view, _| view.copy_said().map(str::to_owned)).as_deref(),
             Some("Copied 9 characters, 1 line · selection")
         );
         p.output(OFFER);
@@ -1080,7 +1080,7 @@ fn shift_drag_over_a_cli_screen_copies_rows_and_says_so(cx: &mut TestAppContext)
         p.cx.simulate_mouse_up(to, MouseButton::Left, shift);
         p.cx.simulate_keystrokes("ctrl-c");
         p.cx.run_until_parked();
-        let said = p.view.read_with(p.cx, |view, _| view.copy_hint.as_ref().map(|(text, _)| text.clone()));
+        let said = p.view.read_with(p.cx, |view, _| view.copy_said().map(str::to_owned));
         (p.clipboard_text().unwrap(), said)
     };
     let with_key = "Copied 2 rows as drawn. In Claude Code and Codex, drag without Shift, then Ctrl+C, to copy a wrapped line whole.";

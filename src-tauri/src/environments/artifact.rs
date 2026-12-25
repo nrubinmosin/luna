@@ -123,7 +123,7 @@ pub(crate) fn linux_core(version: &str, target: &str) -> Result<VerifiedCore, Er
     }
     #[cfg(not(luna_test))]
     {
-        let directory = held.child_dir(CACHE, true).map_err(|e| e.to_string())?.ok_or("cannot make the Linux core cache")?;
+        let directory = held.own_child_dir(CACHE).map_err(|e| e.to_string())?;
         obtain(&directory, &release, crate::desktop::updater::pubkey(), download)?;
         Ok(VerifiedCore { release, directory })
     }

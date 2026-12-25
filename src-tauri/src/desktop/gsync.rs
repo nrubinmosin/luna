@@ -396,7 +396,7 @@ impl FileStore {
         let more = || until.is_none_or(|until| Instant::now() < until);
         let pause = || std::thread::sleep(Duration::from_millis(100));
         loop {
-            let file = match std::fs::File::options().create(true).truncate(false).write(true).open(&path) {
+            let file = match crate::secret::open_private(&path) {
                 Ok(file) => file,
                 // A `release` has it open to delete it, for a moment.
                 Err(e) if released_now(&e) && more() => {
@@ -3137,6 +3137,19 @@ mod tests {
         #[cfg(not(windows))]
         let own = true;
         own
+    }
+
+    #[test]
+    fn the_lock_is_private_from_the_moment_it_is_made() {
+        let data = crate::secret::open_dir_for_test("gsync");
+        let store = FileStore::in_data(&data);
+        drop(store.lock(None).unwrap());
+        assert!(crate::secret::is_private_for_test(&data.join(LOCK)));
+        // One an earlier Luna made is taken as it is.
+        std::fs::remove_file(data.join(LOCK)).unwrap();
+        std::fs::write(data.join(LOCK), "").unwrap();
+        drop(store.lock(None).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

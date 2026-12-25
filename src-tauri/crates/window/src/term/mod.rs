@@ -1292,8 +1292,8 @@ impl TermPane {
         // change under the same text.
         let shows = !drawn.owed && self.link_cell_now(window).is_none() && drawn.shows(&self.parser.term.lock(), self.palette(cx), focused);
         drawn.owed = !shows;
-        if shows && focused {
-            crate::diagnostics::keys::paint(crate::diagnostics::keys::snapshot(self.parser.route()));
+        if shows {
+            crate::diagnostics::keys::paint(crate::diagnostics::keys::frame(self.parser.route(), focused && window.is_window_active()));
         }
         shows
     }
@@ -1419,7 +1419,7 @@ impl TermPane {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let _input = crate::diagnostics::keys::input_time(0);
+        let _input = crate::diagnostics::keys::input_time();
         if self.take_key(ev, Some(window), cx) {
             cx.stop_propagation();
         }
@@ -2081,6 +2081,12 @@ impl TermPane {
         }
     }
 
+    /// What the pane's strip says of a copy just made, for the driver.
+    #[cfg(any(test, luna_test))]
+    pub(crate) fn copy_said(&self) -> Option<&str> {
+        self.copy_hint.as_ref().map(|(said, _)| said.as_str())
+    }
+
     /// What the pane says over its grid while it waits: never a failure.
     pub(crate) fn waiting(&self, cx: &App) -> Option<&'static str> {
         let core = self.models.core.read(cx);
@@ -2458,7 +2464,7 @@ impl EntityInputHandler for TermPane {
     }
 
     fn replace_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        let _input = crate::diagnostics::keys::input_time(0);
+        let _input = crate::diagnostics::keys::input_time();
         let changed = self.marked.take().is_some();
         if !text.is_empty() {
             self.send_input(text, true, cx);

@@ -102,7 +102,7 @@ fn write_record(dir: &Path, job: &Record) {
     // Made private as it is made (`secret::create_private`), so the one a
     // write that died left is cleared first.
     let _ = std::fs::remove_file(&tmp);
-    let written = std::fs::create_dir_all(dir)
+    let written = crate::secret::own_dir(dir)
         .and_then(|()| serde_json::to_vec(job).map_err(std::io::Error::other))
         .and_then(|bytes| crate::secret::create_private(&tmp).and_then(|mut f| f.write_all(&bytes)))
         .and_then(|()| std::fs::rename(&tmp, &path));
@@ -738,6 +738,17 @@ mod tests {
         assert!(!all_gone_within(&mut turn, &left, 300));
         assert!(left.iter().all(|pid| os::read(*pid).is_some()), "let go of, its keeper's going ends nothing");
         clean_up(&mut turn, &left);
+    }
+
+    #[test]
+    fn the_records_folder_is_private_from_the_moment_it_is_made() {
+        let data = crate::secret::open_dir_for_test("ties");
+        let (mut turn, left) = a_turn("private-records");
+        let dir = data.join("tied-jobs");
+        write_record(&dir, &record_of(&turn, "private-records"));
+        assert!(crate::secret::is_private_for_test(&dir));
+        clean_up(&mut turn, &left);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

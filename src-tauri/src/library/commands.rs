@@ -705,7 +705,7 @@ fn save_held(
             if !dirs.is_default || bytes.is_some() {
                 return Err(missing_folder(&dirs.root));
             }
-            match std::fs::create_dir(&dirs.root) {
+            match dirs.make_root() {
                 Ok(()) => Dir::open_itself(&dirs.root).map_err(at)?,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return elsewhere(),
                 Err(e) => return Err(at(e)),
@@ -1172,7 +1172,7 @@ pub fn library_open(skill: Option<String>) -> Result<(), String> {
 
 fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, String> {
     if skill.is_none() && dirs.is_default && Ledger::read(dirs)?.0.is_none() && open_source(dirs, true)?.is_none() {
-        std::fs::create_dir(&dirs.root).map_err(|e| format!("{}: {e}", dirs.root.display()))?;
+        dirs.make_root().map_err(|e| format!("{}: {e}", dirs.root.display()))?;
     }
     let dir = match skill {
         Some(s) => {
@@ -1188,6 +1188,23 @@ fn directory_to_open(dirs: &Dirs, skill: Option<String>) -> Result<PathBuf, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_library_folder_is_private_from_the_moment_it_is_made() {
+        let dirs = open_data("library");
+        let opened = directory_to_open(&dirs, None).unwrap();
+        assert!(crate::secret::is_private_for_test(&opened));
+        std::fs::remove_dir_all(&opened).unwrap();
+        let entry = Entry::Instructions("one".into());
+        save_held(&dirs, &entry, "x", &dirs.root.to_string_lossy(), "", None, true).unwrap().unwrap();
+        assert!(crate::secret::is_private_for_test(&dirs.root));
+        assert_eq!(std::fs::read(dirs.instructions_file("one")).unwrap(), b"x");
+        // A folder the person chose keeps the access they gave it.
+        let theirs = Dirs { root: dirs.data.join("theirs"), is_default: false, ..dirs.clone() };
+        theirs.make_root().unwrap();
+        assert!(!crate::secret::is_private_for_test(&theirs.root));
+        std::fs::remove_dir_all(&dirs.data).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

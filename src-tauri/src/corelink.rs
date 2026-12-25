@@ -1408,6 +1408,7 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
     let dir = ipc::core_dir().join(ipc::copy_key());
     let copy = dir.join(format!("{stem}-core.exe"));
     if !copy.exists() {
+        ipc::prepare_core_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let tmp = copy.with_extension("exe.tmp");
         std::fs::copy(&exe, &tmp).map_err(|e| format!("copy to {}: {e}", tmp.display()))?;

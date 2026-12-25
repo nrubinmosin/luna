@@ -23,6 +23,7 @@ pub mod demo;
 pub(crate) mod environment;
 pub mod held;
 pub(crate) mod helpers;
+mod keys;
 mod new_chat;
 pub mod rows;
 
@@ -110,21 +111,23 @@ actions!(luna_dialog, [Close, Confirm]);
 
 /// The key context every dialog's frame sets.
 pub(crate) const CONTEXT: &str = "LunaDialog";
-/// The layer's while New chat is up: that one and its own.
-const NEW_CHAT_KEYS: &str = "LunaDialog LunaNewChat";
-const NEW_CHAT_CONTEXT: &str = "LunaNewChat";
+/// The layer's while New chat or a helper's request is up: that one and
+/// theirs.
+const ROUND_KEYS: &str = "LunaDialog LunaRound";
+const ROUND_CONTEXT: &str = "LunaRound";
 
 /// Esc closes the dialog up; Enter does what its main button does. With a
-/// drop-down list open in it, either closes the list alone. In the new-chat
-/// dialog Enter is the control's that the keyboard is on (new_chat/keys.rs).
+/// drop-down list open in it, either closes the list alone. Enter is the
+/// control's that the keyboard is on in the new-chat dialog (new_chat/keys.rs)
+/// and in a helper's request, which has no main button (keys.rs).
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Close, Some(CONTEXT)),
         KeyBinding::new("enter", Confirm, Some(CONTEXT)),
         // The component root's own Tab would walk out into the window below;
-        // New chat goes round its own controls (new_chat/keys.rs).
-        KeyBinding::new("tab", gpui::NoAction, Some(NEW_CHAT_CONTEXT)),
-        KeyBinding::new("shift-tab", gpui::NoAction, Some(NEW_CHAT_CONTEXT)),
+        // these go round their own controls (new_chat/keys.rs, keys.rs).
+        KeyBinding::new("tab", gpui::NoAction, Some(ROUND_CONTEXT)),
+        KeyBinding::new("shift-tab", gpui::NoAction, Some(ROUND_CONTEXT)),
     ]);
 }
 
@@ -241,6 +244,25 @@ impl DialogLayer {
         cx.on_focus_lost(window, |l, window, cx| {
             if l.open.is_some() {
                 l.focus.focus(window, cx);
+            }
+        })
+        .detach();
+        // The end of a key pressed here may go to another window, and that of
+        // one pressed there come here.
+        cx.observe_window_activation(window, |l, window, cx| {
+            if let Some(Dialog::HelperApproval(v)) = &l.open {
+                v.update(cx, |v, cx| v.window_left(&l.focus, window, cx));
+            }
+        })
+        .detach();
+        // A key that a binding takes is no less typed for something else.
+        let (this, own) = (cx.weak_entity(), window.window_handle());
+        cx.intercept_keystrokes(move |e, window, cx| {
+            let Some(l) = this.upgrade().filter(|_| window.window_handle() == own) else { return };
+            let l = l.read(cx);
+            if let Some(Dialog::HelperApproval(v)) = &l.open {
+                let (v, home) = (v.clone(), l.focus.clone());
+                v.update(cx, |v, cx| v.key_heard(&home, &e.keystroke, window, cx));
             }
         })
         .detach();
@@ -569,6 +591,8 @@ impl DialogLayer {
                 v.update(cx, |v, cx| v.confirm(&home, window, cx));
             }
             Some(Dialog::Delete(v)) if v.update(cx, |v, cx| v.confirm(cx)) => self.close(window, cx),
+            // For the button the keyboard is on.
+            Some(Dialog::HelperApproval(_)) => cx.propagate(),
             _ => {}
         }
     }
@@ -740,7 +764,7 @@ impl Render for DialogLayer {
         let layer = div()
             .id("dialogs")
             .selector(|| "dialogs".into())
-            .key_context(if matches!(open, Dialog::NewChat(_)) { NEW_CHAT_KEYS } else { CONTEXT })
+            .key_context(if matches!(open, Dialog::NewChat(_) | Dialog::HelperApproval(_)) { ROUND_KEYS } else { CONTEXT })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Close, window, cx| this.ask_close(window, cx)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
@@ -760,6 +784,18 @@ impl Render for DialogLayer {
                     .tab_group()
                     .capture_key_down(move |e, window, cx| keys.update(cx, |v, cx| v.key_down(&home, e, window, cx)))
                     .capture_any_mouse_down(move |_, _, cx| mouse.update(cx, |v, _| v.mouse_used()))
+            }
+            Dialog::HelperApproval(v) => {
+                let (down, up, mouse) = (v.clone(), v.clone(), v.clone());
+                let (home, back) = (self.focus.clone(), self.focus.clone());
+                layer
+                    .capture_key_down(move |e, window, cx| down.update(cx, |v, cx| v.key_down(&home, e, window, cx)))
+                    .capture_key_up(cx.listener(move |l, e, window, cx| match up.update(cx, |v, cx| v.key_up(e, window, cx)) {
+                        Some(keys::Stop::Allow) => up.update(cx, |v, cx| v.allow(window, cx)),
+                        Some(keys::Stop::Deny | keys::Stop::Close) => l.close(window, cx),
+                        None => {}
+                    }))
+                    .capture_any_mouse_down(move |_, window, cx| mouse.update(cx, |v, cx| v.mouse_used(&back, window, cx)))
             }
             _ => layer,
         };

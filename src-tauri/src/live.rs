@@ -468,6 +468,44 @@ fn codex_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
     a_lead_gets_its_helpers_answer_in_a_folder_without_git(Provider::Codex);
 }
 
+/// The letters and digits of `text` alone, in one case.
+fn bare(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
+}
+
+/// The words on a CLI's screen, which is ready once they have stood for a few
+/// seconds. Not its other characters: in December Claude Code has snow fall
+/// over an empty chat for a minute and a half (2.1.358, seen).
+#[derive(Default)]
+struct Words(Option<(String, Instant)>);
+
+impl Words {
+    fn settled(&mut self, screen: &str) -> bool {
+        let now = bare(screen);
+        match &self.0 {
+            Some((words, since)) if *words == now => !now.is_empty() && since.elapsed() > Duration::from_secs(4),
+            _ => {
+                self.0 = Some((now, Instant::now()));
+                false
+            }
+        }
+    }
+}
+
+#[test]
+fn a_screen_is_settled_once_its_words_are() {
+    let mut words = Words::default();
+    let age = |words: &mut Words| words.0.as_mut().unwrap().1 -= Duration::from_secs(5);
+    assert!(!words.settled(""));
+    age(&mut words);
+    assert!(!words.settled(" * "), "nothing on it yet");
+    assert!(!words.settled("\u{2801}  Claude Code *\n> "));
+    assert!(!words.settled("Claude Code\n> "), "not for long");
+    age(&mut words);
+    assert!(words.settled("  Claude \u{2804} Code\n>   \u{273b}"), "snow is no word");
+    assert!(!words.settled("Claude Code\n1 notice\n>"));
+}
+
 /// A fresh chat has just one turn. Either CLI can mark its final answer in
 /// the transcript before the hub hears Stop, or flush the text after Stop.
 #[derive(Default)]
@@ -538,14 +576,13 @@ impl ChatTurn {
                 None => Ok(false),
             };
         }
-        let plain = |text: &str| {
-            let quotes = ['`', '"', '\'', '“', '”', '‘', '’'];
-            let word = text.trim_matches(quotes);
-            word.strip_suffix('.').unwrap_or(word).trim_matches(quotes) == expected
-        };
+        // How the model writes the answer is its own: in quotes or bold, with a
+        // space between the halves, in a sentence. The halves as the prompt has
+        // them, with words between, are still not the answer.
+        let has = |text: &str| bare(text).contains(&bare(expected));
         match reply {
-            Some(text) if !plain(text) => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
-            Some(_) if screen.contains(expected) => Ok(true),
+            Some(text) if !has(text) => Err(format!("wrong answer: got {text:?}, expected {expected:?}")),
+            Some(_) if has(screen) => Ok(true),
             Some(_) if expired => Err(format!("the reply {expected:?} never appeared on screen")),
             None if expired && !self.submitted => Err("the prompt was not submitted".into()),
             None if expired => Err("the prompt was submitted but there was no reply".into()),
@@ -593,10 +630,17 @@ fn chat_waits_past_commentary_and_accepts_a_formatted_answer() {
     let mut answer = messages[0].clone();
     answer.final_answer = true;
     messages.push(answer);
-    for text in ["3739AC35.", "`3739AC35`", "\"3739AC35\"", "'3739AC35'."] {
+    let screen = "> Reply only with 3739 followed immediately by AC35, no spaces, no tools.";
+    for text in ["3739AC35.", "`3739AC35`", "\"3739AC35\"", "'3739AC35'.", "3739 AC35", "**3739**AC35", "The answer: 3739ac35"] {
         messages[1].text = text.into();
         turn.read(&messages);
-        assert_eq!(turn.check("3739AC35", "3739AC35", false), Ok(true));
+        assert_eq!(turn.check("3739AC35", screen, false), Ok(false), "the prompt's echo is not the answer");
+        assert_eq!(turn.check("3739AC35", &format!("{screen}\n\n● {text}"), false), Ok(true), "{text}");
+    }
+    for text in ["3739 followed immediately by AC35", "AC353739", "3739AC3", "I can't do that."] {
+        messages[1].text = text.into();
+        turn.read(&messages);
+        assert!(turn.check("3739AC35", screen, false).unwrap_err().contains("wrong answer"), "{text}");
     }
 }
 
@@ -683,22 +727,17 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
     let pty = crate::pty::manager();
     let deadline = Instant::now() + time_box();
     let screen = || pty.screen(&id).unwrap_or_default();
-    // Ready once the screen has stopped changing for a few seconds.
-    let mut last = (String::new(), Instant::now());
-    loop {
+    let mut words = Words::default();
+    while !words.settled(&screen()) {
         assert!(pty.alive(&id), "the CLI exited in a folder with no git; its screen: {}", screen());
         assert!(Instant::now() < deadline, "the chat never settled; its screen: {}", screen());
-        let now = screen();
-        if now != last.0 {
-            last = (now, Instant::now());
-        } else if !now.trim().is_empty() && last.1.elapsed() > Duration::from_secs(4) {
-            break;
-        }
         std::thread::sleep(Duration::from_millis(250));
     }
     assert!(!screen().to_lowercase().contains("not a git repo"), "the CLI complains of no repository: {}", screen());
 
-    let expected = nonce().replace("LUNA-LIVE-", "");
+    // Letters that are no hex digits: a model asked for `2835` and `FFFD` wrote
+    // the character U+FFFD.
+    let expected: String = nonce().replace("LUNA-LIVE-", "").bytes().map(|b| char::from(b'G' + b % 20)).collect();
     let (first, second) = expected.split_at(4);
     let typed = format!("Reply only with {first} followed immediately by {second}, no spaces, no tools.");
     pty.write(&id, typed.as_bytes()).expect("typing into the chat");
@@ -1256,17 +1295,8 @@ fn claude_a_chats_hooks_say_its_states() {
             std::thread::sleep(Duration::from_millis(250));
         }
     };
-    // Ready once the screen has stopped changing for a few seconds.
-    let last = std::cell::RefCell::new((String::new(), Instant::now()));
-    wait("settled screen", &|| {
-        let now = screen();
-        let mut last = last.borrow_mut();
-        if now != last.0 {
-            *last = (now, Instant::now());
-            return false;
-        }
-        !now.trim().is_empty() && last.1.elapsed() > Duration::from_secs(4)
-    });
+    let words = std::cell::RefCell::new(Words::default());
+    wait("settled screen", &|| words.borrow_mut().settled(&screen()));
 
     let word = nonce().replace("LUNA-LIVE-", "").to_lowercase();
     let typed =

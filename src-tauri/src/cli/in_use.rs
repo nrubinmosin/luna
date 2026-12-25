@@ -42,7 +42,7 @@ impl InUse {
 /// through one would be outside Luna's tree.
 fn lock_path(root: &Path, dir: &str) -> Option<PathBuf> {
     let locks = root.join(DIR);
-    let _ = fs::create_dir_all(&locks);
+    let _ = super::make_in(root, DIR);
     let meta = fs::symlink_metadata(&locks).ok()?;
     (meta.is_dir() && !super::is_link(&meta)).then(|| locks.join(dir))
 }

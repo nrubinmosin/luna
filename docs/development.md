@@ -361,7 +361,10 @@ file of lines the window acts on (`keys ctrl-c enter`, `text words`,
 `focus 2`, `row 3`, `put 2 3`, `swap 1 2`, `unseat 1`, `toboard`, `dump`,
 `close`, one a line, read every 200 ms once its newline is written; `dump`
 writes the board's state into Luna's log, and `status`, `terms`, `panels` and
-`dialogs` the status bar's, the terminals', the panel's and the dialog's; the
+`dialogs` the status bar's, the terminals' (with what a copy just made says in
+the pane's strip), the panel's and the dialog's; with a hook's page up in
+Library, `library-says` writes what that page says of the hook and of each
+account; the
 status bar, orphan line, notices, dialogs and panels take commands of their
 own, all listed in `src-tauri/crates/window/src/drive.rs`) and `LUNA_TEST_CLIPBOARD` a JSON file standing in for the
 clipboard (`{"text": ...}`, `{"files": [...]}` or `{"image": true}`; an image

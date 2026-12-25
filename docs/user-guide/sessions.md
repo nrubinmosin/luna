@@ -43,6 +43,8 @@ update can replace the exe), not in the window.
 - If the core stops, its sessions end: a banner says so, and **Restart the
   core** brings the chats back from their transcripts. It is never restarted
   behind your back.
+- What you have typed into a chat but not sent is lost when the core restarts:
+  that text lives in the CLI, which ends with it. Send it or copy it first.
 
 - While Luna's settings cannot be read, no session starts, and a banner says
   why ([settings](settings.md#when-the-settings-cannot-be-read)).

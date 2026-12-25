@@ -777,7 +777,7 @@ pub async fn ensure_claude_session(
         let library_hooks = library_hooks.unwrap_or_default();
         // A login session is no chat: no tools, so no notes either.
         let tools = tools.unwrap_or(false) && !login;
-        let notes = tools.then(crate::agents::notes_dir).filter(|notes| std::fs::create_dir_all(notes).is_ok());
+        let notes = tools.then(crate::agents::make_notes_dir).and_then(Result::ok);
         // The guest environment layer and the library's instructions for its
         // folder or for chats. A chat has no role default or constraints.
         let role = (!login).then(|| crate::library::role_texts(crate::library::Role::Chat));

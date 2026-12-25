@@ -10,9 +10,13 @@
 //! whole, with breaks and hidden characters spelled out, and a name a session
 //! can choose on one line, cut, on a ground of its own. Allow says how far a yes
 //! reaches, and waits until the dialog has been up for `ARM` and the request
-//! read to its end. Over a dialog with something begun in it, a banner tells of
+//! read to its end; the keyboard presses it by the same rules and a few more
+//! (keys.rs). Over a dialog with something begun in it, a banner tells of
 //! the request until the person takes it up (`waiting_banner`).
-use super::{Dialog, DialogLayer, Layer, cmd};
+use super::{
+    Dialog, DialogLayer, Layer, cmd,
+    keys::{Keys, Stop},
+};
 use crate::{
     host::Attachment,
     kit::{self as ui, OnClick, Tone, text::show},
@@ -23,7 +27,8 @@ use crate::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Div, IntoElement, ParentElement, Pixels, Render, ScrollHandle, Styled, WeakEntity, Window, canvas, div, px,
+    App, AppContext, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ParentElement,
+    Pixels, Render, ScrollHandle, Styled, WeakEntity, Window, canvas, div, px,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -262,6 +267,7 @@ pub(crate) struct View {
     read: bool,
     sent: bool,
     error: Option<String>,
+    keys: Keys,
 }
 
 impl View {
@@ -274,8 +280,59 @@ impl View {
             });
         })
         .detach();
-        let (scroll, end) = (ScrollHandle::new(), Rc::default());
-        Self { models, layer, ask, scroll, end, after, armed: false, read: false, sent: false, error: None }
+        let (scroll, end, keys) = (ScrollHandle::new(), Rc::default(), Keys::new(cx));
+        Self { models, layer, ask, scroll, end, after, armed: false, read: false, sent: false, error: None, keys }
+    }
+
+    /// Whether Allow takes a click.
+    fn open(&self) -> bool {
+        !self.sent && self.armed && self.read
+    }
+
+    /// A key anywhere in the dialog. `home` is the layer's own focus, which
+    /// holds the keyboard while no button does.
+    pub(super) fn key_down(&mut self, home: &FocusHandle, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open();
+        if self.keys.down(e, home, &self.scroll, open, window, cx) {
+            cx.stop_propagation();
+        }
+        cx.notify();
+    }
+
+    /// The button a key was let go of on, for the layer to press.
+    pub(super) fn key_up(&mut self, e: &KeyUpEvent, window: &Window, cx: &mut Context<Self>) -> Option<Stop> {
+        let pressed = self.keys.up(e, window)?;
+        cx.stop_propagation();
+        Some(pressed)
+    }
+
+    /// Any key gone down in the window, one that a binding takes too.
+    pub(super) fn key_heard(&mut self, home: &FocusHandle, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.heard(key, crate::diagnostics::keys::message_age(), home, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn mouse_used(&mut self, home: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.let_go(home, window, cx);
+        // Else the button under the pointer takes the focus, and shows the ring
+        // at the next key.
+        window.prevent_default();
+    }
+
+    pub(super) fn window_left(&mut self, home: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.window_left(home, window, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn on(&self, window: &Window) -> Option<Stop> {
+        self.keys.on(window)
+    }
+
+    /// Whether the focus, and so the ring, is on a button.
+    #[cfg(test)]
+    pub(super) fn ringed(&self, window: &Window) -> bool {
+        [&self.keys.deny, &self.keys.allow, &self.keys.close].iter().any(|stop| stop.is_focused(window))
     }
 
     #[cfg(test)]
@@ -576,6 +633,7 @@ fn change(p: &Palette, c: &Wanted) -> Div {
 impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.read |= self.at_end();
+        self.keys.drawn(cx);
         let p = self.models.shell.read(cx).palette();
         let layer = self.layer.clone();
         let deny: OnClick = Rc::new(move |window, cx| {
@@ -682,17 +740,21 @@ impl Render for View {
             (None, true) => div().child("Allowing..."),
             (None, false) => bold(format!("Denied in {} without an answer. Closing this dialog denies it.", clock(self.ask.left()))),
         };
-        let open = !self.sent && self.armed && self.read;
+        let open = self.open();
         let buttons = div()
             .flex()
             .flex_none()
             .justify_end()
             .gap(u(8.))
             .p(u(10.))
-            .child(ui::button("approval-deny", &p, if self.error.is_some() { "Close" } else { "Deny" }, true, deny.clone()))
-            .child(ui::primary("approval-allow", &p, q.reach.button(), open, allow));
+            .child(
+                ui::button("approval-deny", &p, if self.error.is_some() { "Close" } else { "Deny" }, true, deny.clone())
+                    .track_focus(&self.keys.deny),
+            )
+            // The keyboard is on it only while it takes a click.
+            .child(ui::primary("approval-allow", &p, q.reach.button(), open, allow).when(open, |b| b.track_focus(&self.keys.allow)));
         let scroll = ui::scroll("approval-scroll", &p, div().flex_1().min_h_0().child(body)).tracked(&self.scroll);
-        ui::frame(
+        ui::frame_with_close_focus(
             &p,
             "helper-approval",
             title,
@@ -715,6 +777,7 @@ impl Render for View {
                         .child("There is more of the request below. Scroll to its end to be able to allow it.")
                 }))
                 .child(buttons),
+            &self.keys.close,
         )
     }
 }

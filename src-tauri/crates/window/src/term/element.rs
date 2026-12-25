@@ -391,13 +391,14 @@ impl gpui::Element for TermElement {
         let cols = ((bounds.size.width / m.cell_w).floor() as usize).max(2);
         let rows = ((bounds.size.height / m.line_h).floor() as usize).max(1);
         let focused = self.focus.is_focused(window);
+        let seen = focused && window.is_window_active();
         let mut geom = Geom { origin: bounds.origin, cell_w: m.cell_w, line_h: m.line_h, cols, rows, cursor: None, scale };
         let pane = self.view.read(cx);
         let links = super::links::modifier(window.modifiers());
         let cell = links.then(|| geom.link_cell(window.mouse_position())).flatten();
         #[cfg(feature = "shots")]
         let copying = frames::part(frames::Part::Copy);
-        let (snap_, link, trace) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell));
+        let (snap_, link, trace) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell, seen));
         #[cfg(feature = "shots")]
         drop(copying);
         #[cfg(feature = "shots")]
@@ -623,7 +624,7 @@ impl TermElement {
         m: Metrics,
         focused: bool,
         now: Instant,
-        (pane, cell): (&TermPane, Option<(usize, usize)>),
+        (pane, cell, seen): (&TermPane, Option<(usize, usize)>, bool),
     ) -> (Snap, Option<super::links::Link>, u64) {
         #[cfg(feature = "shots")]
         let asked = Instant::now();
@@ -650,7 +651,7 @@ impl TermElement {
         }
 
         let snapshot = Snap::read(&term, self.palette, focused);
-        let trace = if focused { crate::diagnostics::keys::snapshot(pane.parser.route()) } else { 0 };
+        let trace = crate::diagnostics::keys::frame(pane.parser.route(), seen);
         let candidate = cell.and_then(|(col, row)| pane.file_in_grid(&term, col, row));
         drop(term);
         #[cfg(feature = "shots")]

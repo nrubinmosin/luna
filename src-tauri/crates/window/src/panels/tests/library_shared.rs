@@ -448,3 +448,21 @@ fn an_environments_window_asks_for_no_shared_hook(cx: &mut TestAppContext) {
     assert_eq!(up(&mut f).0, None);
     assert_eq!(f.calls(cmd::LIBRARY_HOOKS), Vec::<Value>::new());
 }
+
+/// The driver reads what the page says: the hook's sentence and each account.
+#[gpui::test]
+fn the_driver_reads_what_a_hooks_page_says(cx: &mut TestAppContext) {
+    let told = |f: &mut Fixture<'_>| f.library().read_with(f.cx, |v, cx| v.hook_told(cx));
+    let mut f = shared(cx, "library-shared");
+    assert!(told(&mut f).is_empty(), "no hook's page is up");
+    act(&mut f, "find", "guard-main");
+    let runs = told(&mut f);
+    assert!(runs[0].starts_with("Runs on ") && runs.contains(&"claude/work: Runs".into()), "{runs:?}");
+    let mut f = shared(cx, "library-shared-broken");
+    act(&mut f, "find", "guard-main");
+    let stopped = told(&mut f);
+    assert!(
+        stopped[0].starts_with("Runs nowhere: ") && stopped.iter().any(|line| line.starts_with("codex/main: Does not run")),
+        "{stopped:?}"
+    );
+}

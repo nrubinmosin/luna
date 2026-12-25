@@ -58,11 +58,86 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::fs::create_dir_all(dir)?;
+        own_dir(dir)?;
         acl::claim(dir)
     }
     #[cfg(not(any(unix, windows)))]
     std::fs::create_dir_all(dir)
+}
+
+/// Makes `dir`, a folder of Luna's own in its data folder, where there is
+/// none, private from the moment it is there (`make_own_dir`). The data folder
+/// may be open to others, where only what is in it as the core starts is made
+/// private (paths.rs `scope`): a folder made later would take its access, and
+/// so would all that is put in it. What is there already stays as it is, a
+/// link to somewhere else included: what an earlier Luna left is the start's to
+/// look at.
+pub fn own_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match make_own_dir(dir) {
+        // Made by another of Luna's in between.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
+/// A new folder at `dir`, made for its owner alone: 0700 on Unix, on Windows
+/// the DACL of `private_sddl`, which what is put in it takes over. Fails where
+/// something is there already.
+pub fn make_own_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(windows)]
+    return acl::create_dir(dir);
+    #[cfg(not(any(unix, windows)))]
+    std::fs::create_dir(dir)
+}
+
+/// A folder for a test that others can write to, as a data folder that is not
+/// Luna's alone: what is made in it plainly is open to them.
+#[cfg(test)]
+pub(crate) fn open_dir_for_test(name: &str) -> std::path::PathBuf {
+    let dir = crate::paths::data_dir().join(format!("open-{name}-{}", random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("icacls").arg(&dir).args(["/grant", "*S-1-5-11:(OI)(CI)M"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let plain = dir.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    assert!(!is_private_for_test(&plain), "a folder made plainly in {} is open to others", dir.display());
+    std::fs::remove_dir(&plain).unwrap();
+    dir
+}
+
+/// Whether nobody but this user, and on Windows SYSTEM and Administrators, may
+/// open what is at `path`.
+#[cfg(test)]
+pub(crate) fn is_private_for_test(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o077 == 0
+    }
+    #[cfg(windows)]
+    {
+        let user = acl::trustee(&acl::user_sid().unwrap()).unwrap();
+        sddl_allows_only(&acl::dacl_sddl(path).unwrap(), &user)
+    }
 }
 /// The DACL, as SDDL, of a folder that is this user's, SYSTEM's and
 /// Administrators' alone: full control for each, by SID, inherited by what
@@ -556,46 +631,68 @@ pub mod acl {
     /// the folder hands down. A rename in the same volume keeps it.
     pub fn create_new(path: &Path, access: u32) -> io::Result<std::fs::File> {
         use std::os::windows::io::{FromRawHandle, RawHandle};
-        use windows::Win32::Security::SECURITY_ATTRIBUTES;
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
             FILE_SHARE_WRITE,
         };
-        let user = user_sid()?;
-        // A file has nothing to hand down: the folder's ACEs without OICI.
-        let sddl: Vec<u16> = format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)").encode_utf16().chain(Some(0)).collect();
         let name = wide(path.as_os_str());
+        // A file has nothing to hand down: the folder's ACEs without OICI.
+        let made = made_with(&format!("D:P(A;;FA;;;{})(A;;FA;;;SY)(A;;FA;;;BA)", user_sid()?), |attrs| {
+            // The share modes std opens with, so others' reads go on as before.
+            // A link at `path` is a name taken like any other, never followed.
+            // SAFETY: the name and the attributes live through the call.
+            unsafe {
+                CreateFileW(
+                    PCWSTR(name.as_ptr()),
+                    access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    Some(attrs),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            }
+        })?;
+        // SAFETY: a handle just opened, owned by nothing else: the File closes it.
+        Ok(unsafe { std::fs::File::from_raw_handle(made.0 as RawHandle) })
+    }
+
+    /// A new folder at `path`, made with `super::private_sddl` as its DACL, as
+    /// `create_new` makes a file.
+    pub fn create_dir(path: &Path) -> io::Result<()> {
+        use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+        let name = wide(path.as_os_str());
+        // SAFETY: the name and the attributes live through the call.
+        made_with(&super::private_sddl(&user_sid()?), |attrs| unsafe { CreateDirectoryW(PCWSTR(name.as_ptr()), Some(attrs)) })
+    }
+
+    /// `make`, handed the DACL `sddl` to make something with.
+    fn made_with<T>(
+        sddl: &str,
+        make: impl FnOnce(&windows::Win32::Security::SECURITY_ATTRIBUTES) -> windows::core::Result<T>,
+    ) -> io::Result<T> {
+        use windows::Win32::Security::SECURITY_ATTRIBUTES;
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: the descriptor is made from the string and lives through
-        // the call that reads it, then is freed once; the handle CreateFileW
-        // returns is handed to the File, which closes it.
-        unsafe {
+        // SAFETY: the descriptor is made from the string, lives through `make`,
+        // which reads it, and is freed once.
+        let made = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)?;
             let attrs = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: sd.0,
                 bInheritHandle: BOOL(0),
             };
-            // The share modes std opens with, so others' reads go on as before.
-            // A link at `path` is a name taken like any other, never followed.
-            let made = CreateFileW(
-                PCWSTR(name.as_ptr()),
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                Some(&attrs),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
-            );
+            let made = make(&attrs);
             let _ = LocalFree(Some(HLOCAL(sd.0)));
-            // As the Win32 error it wraps, so its kind is told (AlreadyExists,
-            // NotFound) as std's own open tells it; `open_private` goes by it.
-            let made = made.map_err(|e| match e.code().0 as u32 {
-                h if h & 0xFFFF_0000 == 0x8007_0000 => io::Error::from_raw_os_error((h & 0xFFFF) as i32),
-                _ => io::Error::from(e),
-            })?;
-            Ok(std::fs::File::from_raw_handle(made.0 as RawHandle))
-        }
+            made
+        };
+        // As the Win32 error it wraps, so its kind is told (AlreadyExists,
+        // NotFound) as std's own calls tell it; `open_private` goes by it.
+        made.map_err(|e| match e.code().0 as u32 {
+            h if h & 0xFFFF_0000 == 0x8007_0000 => io::Error::from_raw_os_error((h & 0xFFFF) as i32),
+            _ => io::Error::from(e),
+        })
     }
 
     /// What the file open on `file` is, read through the handle so nothing
@@ -1652,6 +1749,35 @@ mod tests {
             assert!(private_dir(&foreign).unwrap_err().to_string().contains("another user"));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// In a data folder others can write to, a folder of Luna's is private from
+    /// the moment it is made, with what is put in it, and one that was there
+    /// before is left as it was.
+    #[test]
+    fn a_folder_of_lunas_is_made_private_and_one_there_is_left_alone() {
+        let data = open_dir_for_test("own");
+        let made = data.join("library");
+        make_own_dir(&made).unwrap();
+        assert!(is_private_for_test(&made), "before anything looks at it again");
+        std::fs::write(made.join("a.md"), "text").unwrap();
+        std::fs::create_dir(made.join("skills")).unwrap();
+        #[cfg(windows)]
+        assert!(is_private_for_test(&made.join("a.md")) && is_private_for_test(&made.join("skills")), "it hands its access down");
+        assert_eq!(make_own_dir(&made).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        own_dir(&made).unwrap();
+        assert_eq!(std::fs::read(made.join("a.md")).unwrap(), b"text");
+
+        let old = data.join("agents");
+        std::fs::create_dir(&old).unwrap();
+        own_dir(&old).unwrap();
+        assert!(!is_private_for_test(&old), "the core's start looks at it, not each write");
+        // What it is in is made as it comes; a file at its name is refused.
+        own_dir(&data.join("deep").join("mcp")).unwrap();
+        assert!(is_private_for_test(&data.join("deep").join("mcp")));
+        std::fs::write(data.join("file"), "").unwrap();
+        assert!(own_dir(&data.join("file")).is_err());
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[cfg(unix)]

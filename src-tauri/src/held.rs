@@ -72,6 +72,16 @@ pub(crate) enum EntryKind {
     Link,
 }
 
+/// Whether a folder that is not there is made, and for whom.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Make {
+    No,
+    /// With the access the folder it is in hands down.
+    Plain,
+    /// For this user alone (`secret::make_own_dir`).
+    Private,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileAccess {
     Read,
@@ -152,7 +162,7 @@ impl Dir {
     pub(crate) fn move_child_dir(&self, from: &str, target: &Dir, to: &str, id: &str) -> io::Result<()> {
         one_name(from)?;
         one_name(to)?;
-        let child = Dir { file: sys::child_dir(&self.file, from, false, true)? };
+        let child = Dir { file: sys::child_dir(&self.file, from, Make::No, true)? };
         sys::plain_dir(&child.file).map_err(|_| not_plain(from))?;
         if !self.same_device(&child)? || child.id()? != id {
             return Err(io::Error::other("the selected account folder has changed"));
@@ -331,10 +341,20 @@ impl Dir {
     /// reparse point there refused), made where `make` and it is not there;
     /// None where it is not there and not made.
     pub fn child_dir(&self, name: &str, make: bool) -> io::Result<Option<Dir>> {
+        self.child(name, if make { Make::Plain } else { Make::No })
+    }
+
+    /// `child_dir`, for a folder of Luna's own in its data folder: one made here
+    /// is private as it is made (`secret::own_dir`).
+    pub fn own_child_dir(&self, name: &str) -> io::Result<Dir> {
+        self.child(name, Make::Private)?.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn child(&self, name: &str, make: Make) -> io::Result<Option<Dir>> {
         one_name(name)?;
         let file = match sys::child_dir(&self.file, name, make, false) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !make => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && make == Make::No => return Ok(None),
             Err(e) => return Err(e),
         };
         sys::plain_dir(&file).map_err(|_| not_plain(name))?;
@@ -525,7 +545,7 @@ impl Dir {
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn remove_empty_child(&self, name: &str, id: &str) -> io::Result<()> {
         one_name(name)?;
-        let opened = sys::child_dir(&self.file, name, false, true)?;
+        let opened = sys::child_dir(&self.file, name, Make::No, true)?;
         sys::plain_dir(&opened)?;
         if sys::id(&opened)? != id || sys::device(&self.file)? != sys::device(&opened)? {
             return Err(not_plain(name));
@@ -546,7 +566,7 @@ impl Dir {
     /// refused before anything goes. Ok(false): nothing was at the name.
     pub fn remove_tree(&self, name: &str, id: Option<&str>) -> io::Result<bool> {
         one_name(name)?;
-        let dir = match sys::child_dir(&self.file, name, false, true) {
+        let dir = match sys::child_dir(&self.file, name, Make::No, true) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
@@ -800,9 +820,14 @@ mod sys {
 
     /// A folder in `parent`, as itself; with `DELETE` where `delete`, to be
     /// removed through the handle.
-    pub fn child_dir(parent: &File, name: &str, make: bool, delete: bool) -> io::Result<File> {
+    pub fn child_dir(parent: &File, name: &str, make: super::Make, delete: bool) -> io::Result<File> {
         let access = DIR_ACCESS | if delete { DELETE.0 | FILE_WRITE_ATTRIBUTES.0 } else { 0 };
-        let disposition = if make { FILE_OPEN_IF } else { FILE_OPEN };
+        let disposition = if make == super::Make::No { FILE_OPEN } else { FILE_OPEN_IF };
+        // One that is there keeps the access it has.
+        let sddl = match make {
+            super::Make::Private => Some(crate::secret::private_sddl(&crate::secret::acl::user_sid()?)),
+            super::Make::No | super::Make::Plain => None,
+        };
         create(
             parent,
             &wide(name),
@@ -810,7 +835,7 @@ mod sys {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             disposition,
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            None,
+            sddl.as_deref(),
         )
     }
 
@@ -1200,11 +1225,16 @@ mod sys {
         last(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) }, ())
     }
 
-    pub fn child_dir(parent: &File, name: &str, make: bool, _delete: bool) -> io::Result<File> {
+    pub fn child_dir(parent: &File, name: &str, make: super::Make, _delete: bool) -> io::Result<File> {
         let name = c(name)?;
-        if make {
+        let mode = match make {
+            super::Make::No => None,
+            super::Make::Plain => Some(0o777),
+            super::Make::Private => Some(0o700),
+        };
+        if let Some(mode) = mode {
             // SAFETY: as above.
-            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::AlreadyExists {
                     return Err(e);
@@ -1677,7 +1707,7 @@ mod sys {
     pub fn device(_: &File) -> io::Result<u64> {
         none()
     }
-    pub fn child_dir(_: &File, _: &str, _: bool, _: bool) -> io::Result<File> {
+    pub fn child_dir(_: &File, _: &str, _: super::Make, _: bool) -> io::Result<File> {
         none()
     }
     pub fn read_child(_: &File, _: &str) -> io::Result<File> {

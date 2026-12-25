@@ -1588,8 +1588,7 @@ fn sha256_of(path: &Path) -> Result<String, String> {
 /// folder only under its exclusive lock, cannot take the new one before the
 /// flip makes the record name it.
 fn promote(root: &Path, staged: &Path, version: &str) -> Result<(String, InUse), String> {
-    let versions = root.join("versions");
-    fs::create_dir_all(&versions).map_err(|e| format!("mkdir {}: {e}", versions.display()))?;
+    let versions = make_in(root, "versions")?;
     for n in 0..1000u32 {
         let name = if n == 0 { version.to_string() } else { format!("{version}~{n}") };
         let target = versions.join(&name);
@@ -1627,8 +1626,15 @@ fn clean_staging(root: &Path) -> Result<PathBuf, String> {
         }
         Err(_) => {}
     }
-    fs::create_dir_all(&staging).map_err(|e| format!("mkdir {}: {e}", staging.display()))?;
-    Ok(staging)
+    make_in(root, "staging")
+}
+
+/// `<root>/<name>`, made where it is not there yet, in a tree that is private
+/// as it is made (`secret::own_dir`): what runs as this user comes from it.
+fn make_in(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = root.join(name);
+    crate::secret::own_dir(root).and_then(|()| fs::create_dir_all(&dir)).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 /// A link or junction, whatever std calls it: a junction is a reparse point
@@ -3158,5 +3164,28 @@ mod tests {
         assert!(got.unwrap_err().contains("connection reset"));
         assert_eq!(kicks.get(), 1);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Whatever of them comes first makes the CLI's folder: the record's lock,
+    /// a download, a version put in place, a session holding one.
+    #[test]
+    fn a_clis_folder_is_private_from_the_moment_it_is_made() {
+        let data = crate::secret::open_dir_for_test("clis");
+        let first: [(&str, fn(&Path)); 4] = [
+            ("claude-cli", |root| drop(state::lock_in(root).unwrap())),
+            ("codex-cli", |root| drop(clean_staging(root).unwrap())),
+            ("codex-cli-held", |root| drop(in_use::hold(root, "1.0.0").unwrap())),
+            ("claude-cli-placed", |root| {
+                let staged = root.with_extension("staged");
+                write_files(&staged, &FILES);
+                drop(promote(root, &staged, "1.0.0").unwrap());
+            }),
+        ];
+        for (name, make) in first {
+            let root = data.join(name);
+            make(&root);
+            assert!(crate::secret::is_private_for_test(&root), "{name}");
+        }
+        fs::remove_dir_all(data).unwrap();
     }
 }

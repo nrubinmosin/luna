@@ -589,7 +589,7 @@ impl Queue {
         let root = match root {
             Some(root) => root,
             None => {
-                std::fs::create_dir(&dirs.root)?;
+                dirs.make_root()?;
                 dirs.open_root()?
             }
         };

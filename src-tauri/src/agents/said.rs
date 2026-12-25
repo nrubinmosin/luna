@@ -462,7 +462,7 @@ pub(crate) fn note_file(id: &str, text: &str) -> Option<std::path::PathBuf> {
         let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Some(path);
     }
-    std::fs::create_dir_all(&dir).and_then(|()| crate::secret::write_private(&path, text.as_bytes())).ok().map(|()| path)
+    super::make_notes_dir().and_then(|_| crate::secret::write_private(&path, text.as_bytes())).ok().map(|()| path)
 }
 
 /// A helper's messages as one answer: the report (`report_of`), ahead of the

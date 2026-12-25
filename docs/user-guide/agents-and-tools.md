@@ -43,7 +43,8 @@ call in a list, those that give more on top: the value now and the one it would
 be, who gets it and who no longer does, and where it holds. **Allow all changes**
 opens once you have scrolled to the end; there is no choice within the list.
 **Deny**, closing the dialog, or no answer within two minutes changes nothing.
-So does a value that moves while you read. If another list comes up right after,
+So does a value that moves while you read. The dialog also works
+[by the keyboard](#unrestricted-helpers). If another list comes up right after,
 the dialog says so, and its **Allow all changes** opens a few seconds later.
 Should changes you allowed not be made after all, a notice above the board tells
 you. If a setting has changed since the
@@ -459,7 +460,22 @@ far your yes goes:
 
 The button becomes available after half a second, and only when you have
 scrolled to the end of a long request. The dialog counts the time down, and
-closing it, or no answer, denies the request. A request too long to show whole
+closing it, or no answer, denies the request.
+
+**By the keyboard:** the arrows, Page Up, Page Down, Home and End scroll the
+request. Tab and Shift+Tab go round the buttons, with a ring on the one the
+keyboard is on, and Enter or Space presses it. Tab goes to **Deny** first, and
+the button to allow is passed over until it is available.
+
+So that nothing you type for a chat answers a request that comes up meanwhile,
+these keys work only once you have pressed no key for half a second. A key the
+dialog has no use for, such as a letter, stops them again for as long, and so
+does coming back to Luna's window. To allow, wait half a second after your last
+key, Tab and the scroll keys included, and then press Enter or Space. A key you
+were already holding down does nothing. Esc denies at any time. The list of
+settings changes above works the same way.
+
+ A request too long to show whole
 is denied without asking you, and so is a Codex file change that asks for a
 whole folder with it.
 

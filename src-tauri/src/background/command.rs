@@ -184,8 +184,7 @@ pub(super) fn build_command(
             // notice names is a file there, to read without asking.
             let mut notes = None;
             if s.tools {
-                let dir = crate::agents::notes_dir();
-                if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(dir) = crate::agents::make_notes_dir() {
                     let dir = dir.to_string_lossy().into_owned();
                     args.extend(["--add-dir".into(), dir.clone()]);
                     applied.push(Item::NotesDir.with(format!("--add-dir {dir}")));

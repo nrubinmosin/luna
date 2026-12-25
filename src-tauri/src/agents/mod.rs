@@ -63,7 +63,7 @@ pub(crate) use ask::DETAIL_MAX;
 pub use ask::{on_hook, resolve_option, state_of, Ask, AskQuestion, AskSource};
 #[cfg(test)]
 pub(crate) use delivery::with_no_notes;
-pub use delivery::{notes_dir, send};
+pub use delivery::{make_notes_dir, notes_dir, send};
 pub use handover::{carried_into, opening_lapsed, started_in, take_over};
 pub use held::held_count;
 /// The worktree a spawn naming no folder would take from where the caller's

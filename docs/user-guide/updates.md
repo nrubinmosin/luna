@@ -19,8 +19,9 @@
   Claude Code then asks, and the old Luna's answer keeps the worktree with
   everything in it. While Claude Code is removing a deleted chat's worktree,
   or a chat just deleted is still quitting, an update is refused before it
-  stops anything, naming the chat: install it once the notice is gone. Background helpers' turns are
-  stopped too, and on Windows what their turns left running (a shell, a
+  stops anything, naming the chat: install it once the notice is gone. Text typed into a chat but
+  not sent is lost with the CLI that held it: send it or copy it first.
+  Background helpers' turns are stopped too, and on Windows what their turns left running (a shell, a
   watcher, a build) is ended, so the updated Luna replaces the old core at
   once; on Linux and macOS Luna ends what it finds of them through its keeper,
   and one it cannot be sure it ended stays unknown. From the moment the stop begins until the updated Luna takes over,

@@ -27,7 +27,9 @@ in `test-build/` ([ADR-0006](0006-isolated-test-flavor.md)).
   installer hook (`src-tauri/windows/hooks.nsh`) prepares the install folder.
 - Folders holding secrets (`core/`, `hooks/`, `mcp/`) are 0700 and token files
   0600 from creation; a secret folder that is a link or another user's is
-  refused.
+  refused. The other folders Luna makes for itself in the data folder are
+  private from creation too (`secret::own_dir`): the folder may be one others
+  can write to, and the next core start may be days away.
 - Only where an OS or dependency leaves no clean way around it does anything go
   elsewhere, with a comment saying why. The CLIs' own account folders are
   theirs, not Luna's.

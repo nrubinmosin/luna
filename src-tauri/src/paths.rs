@@ -111,6 +111,8 @@ const OWN_NAMES: &[&str] = &[
     crate::procs::KEPT_JOBS_DIR,
     "library",
     "library-backups",
+    // What the exchange with environments keeps (library/exchange/disk.rs).
+    "library-conflicts",
     // 0.19's, taken out at the library's first pass (library/files.rs).
     "library-blobs",
     "library-draft.json",
@@ -823,7 +825,16 @@ mod tests {
 
     #[test]
     fn only_lunas_own_names_make_a_folder_lunas() {
-        for own in ["luna.exe", "Uninstall.exe", "webview", "agents.jsonl", "claude-cli", "settings.json.1a2b3c4d.tmp", "luna.log.1"] {
+        for own in [
+            "luna.exe",
+            "Uninstall.exe",
+            "webview",
+            "agents.jsonl",
+            "claude-cli",
+            "library-conflicts",
+            "settings.json.1a2b3c4d.tmp",
+            "luna.log.1",
+        ] {
             assert!(lunas_own(own, "luna.exe"), "{own}");
         }
         for other in ["notes.txt", "other.exe", "webview2", "settings.json.bak", "agents.jsonl.old", "rm-luna-test.exe"] {

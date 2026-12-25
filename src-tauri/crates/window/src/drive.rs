@@ -46,8 +46,8 @@
 //!   `orphans kill-keep`: the second row's, once Show has listed them. A
 //!   script waits for a frame between a press and the next it brings.
 //! - `terms`: each terminal open, its session, where it stands and what its
-//!   strip says (waiting for the core or for its CLI's download), into
-//!   Luna's log.
+//!   strip says (waiting for the core or for its CLI's download, or, for the few
+//!   seconds it is up, what a copy came to), into Luna's log.
 //! - `panels`: what panel is up, and the sign-in window's session, into
 //!   Luna's log.
 //! - `dialogs`: what dialog is up, and the new-chat one's state, into
@@ -56,7 +56,8 @@
 //!   folder <path>`, `newchat create`, `dialog quick`, `dialog delete 2`,
 //!   `deletechat yes`, `dialog helpers`, ...
 //! - the panels' own (panels/mod.rs `drive`): `panel library`, `select skill
-//!   review`, `save`, `setting sound off`, `cli-check claude`, ...
+//!   review`, `save`, `setting sound off`, `cli-check claude`,
+//!   `library-says` (the page of the hook that is up, into Luna's log), ...
 
 use crate::root::LunaWindow;
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, Keystroke, Modifiers, OperatingSystem};
@@ -271,7 +272,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     .iter()
                     .map(|p| {
                         let p = p.read(cx);
-                        format!("{} {:?} {:?} {:?}", p.id(), p.phase(), p.waiting(cx), p.cli_wait(cx))
+                        format!("{} {:?} {:?} {:?} {:?}", p.id(), p.phase(), p.waiting(cx), p.cli_wait(cx), p.copy_said())
                     })
                     .collect();
                 log::warn!("drive: terms {said:?}");

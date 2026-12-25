@@ -180,7 +180,15 @@ argues for the yes; the chat gives it in its conversation.* **Allow all changes*
 opens once the list has been seen to its end, as now. There is no choice within
 it: a no is a no to all, and the chat can ask for fewer. A list that comes up
 soon after one that went while it was being read says so, and its Allow opens
-only after five seconds: a click meant for the first is not one for the second. A list too long to be
+only after five seconds: a click meant for the first is not one for the second.
+Where this ADR says a click, a press of the button by the keyboard is one too:
+it waits for the same end and the same time, and no key typed for something else
+is one, nor brings the list to its end. The dialog's keyboard is asleep as the
+list comes up and wakes once no key has gone down for half a second; until then
+every key but Esc does nothing and starts that time again. A key that is none of
+the dialog's puts it back to sleep, a key held since before does nothing, and
+the yes takes a press only half a second after any other key, Tab and the scroll
+keys included ([threat model](../security/threat-model.md)). A list too long to be
 shown whole is refused unseen, as other requests are. A chat has at most one such
 question open.
 

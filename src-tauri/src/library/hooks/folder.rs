@@ -43,7 +43,9 @@ pub(super) fn read_folder(dirs: &Dirs, name: &str) -> Result<Option<Form>, Strin
 pub(super) fn write_folder(dirs: &Dirs, name: &str, form: &Form, was: Option<&Form>) -> Result<(), String> {
     check_name(name)?;
     let _guard = lock_or("The hook was not saved")?;
-    open_source(dirs, dirs.is_default)?;
+    if open_source(dirs, dirs.is_default)?.is_none() {
+        dirs.make_root().map_err(|e| format!("{}: {e}", dirs.root.display()))?;
+    }
     let there = read_folder(dirs, name);
     if there.as_ref().is_ok_and(|there| there.as_ref() == Some(form)) {
         return Ok(());
