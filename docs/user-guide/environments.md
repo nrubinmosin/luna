@@ -73,10 +73,14 @@ Luna connects to running environments by itself. A stopped one stays stopped
 until you choose **Start** here, in the sidebar, in Accounts, in Library or in
 [New chat](chats.md#creating-a-chat). **Start** starts the container and checks
 the core in it without switching windows. A start takes up to a minute.
+It goes by how the environment is now, also when you stopped it in Docker
+Desktop meanwhile.
 
 **Stop…** closes its terminals, with all that was started in them, and deletes
-nothing. It works only when no chat or helper in the environment is at work:
-finish chats, sign-ins, helpers and pending removals first. If the core in it
+nothing. It works only while no chat is open in the environment, whether of
+Claude Code or Codex. An idle chat counts too, as its CLI may still have work of
+its own: end each with `/exit`. Let sign-ins, helpers and pending removals
+finish. A helper that waits between turns does not count. If the core in it
 exited normally, Luna can check the container and stop it without reopening
 your chats. If the check fails, Luna leaves the container running. The same
 check applies to **Update** and **Remove**.
@@ -103,15 +107,18 @@ When there is something newer for an environment, the list says **update
 ready** and its page has **Update…**. An update replaces the container. It
 keeps the home and projects volumes, with account sign-ins, trusted folders and
 transferred files; tools you installed outside the home folder are gone after
-it. Let its chats, sign-ins, helpers and pending removals finish first: an
-update does not close them for you. A stopped environment is updated without
-starting it.
+it. End its open chats, idle ones too, and let sign-ins, helpers and pending
+removals finish first: an update does not close them for you. A stopped
+environment can be updated as it is, and runs after the update.
 
 There is one **Update**, whatever is newer: the environment's image, or only
 the core in it, as after you updated Luna or went back to an earlier version.
 An environment whose core is of another version cannot be used from this window
-until it is updated; the page says so, and what runs in it goes on. Where Luna
-has found no update for it yet, **Check again** looks for one.
+until it is updated; the page says so, and what runs in it goes on. Chats left
+open in it hold the update, and this window cannot open them to end them: stop
+the environment's container in Docker Desktop, which ends what runs in it, then
+choose **Update…**. It runs after the update, with its chats still in the list.
+Where Luna has found no update for it yet, **Check again** looks for one.
 
 Replacing the container ends the connection on purpose. The page and the
 sidebar say **Updating…** meanwhile, then **Connecting…** for up to a minute
@@ -169,7 +176,7 @@ first button is what helps. The list marks such an environment with **!**.
 | The page says | What to do |
 | --- | --- |
 | it runs, but Luna has no contact with it | Luna keeps trying by itself. **Connect again** tries now, and starts a missing core in a running container. It never updates one. |
-| it runs another version of Luna | **Update…**, once the work in it is finished |
+| it runs another version of Luna | **Update…**. If chats are open in it, stop its container in Docker Desktop first ([why](#updating)). |
 | it did not start | **Try again**; the reason is under the sentence |
 | it cannot be used now, and the line over the panel says that Docker Desktop does not answer | Start Docker Desktop. The environments stay listed, and Luna looks again by itself; **Check now** looks at once. |
 | it starts and stops again and again | Look at its log in Docker Desktop, then **Check again** |

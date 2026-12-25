@@ -29,7 +29,7 @@ function Assert-AcceptanceAccounts {
 # the first provider while the focused board still belongs to This PC.
 function Start-ChatOnStoppedEnvironment {
     Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
-    Drive @("environment stop $name", 'environment-confirm yes')
+    Invoke-EnvironmentWork 'stop'
     Expect-Drive 'environment state' 'status: "Stopped".*\) Up error None' 120
     Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
     Drive @('panel close', 'dialog new-chat')
@@ -146,7 +146,7 @@ function Assert-LibraryPropagation {
         # image version. Seed the mirror from that same signed update offer.
         $createdMirror = Driver @('create-signed', $mirrorName, 'offered')
         Expect-Drive 'links' "$mirrorName Up" 180
-        $mirror = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+        $mirror = (Read-Shared $registry | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if (!$mirror.ready -or $mirror.record.id -cne $createdMirror.id -or $mirror.record.engineId -cne $engine) {
             throw 'Missing second environment receipt'
@@ -176,17 +176,16 @@ function Assert-LibraryPropagation {
         Write-Warning "Library propagation check failed: $_"
         throw
     } finally {
-        $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+        $pending = (Read-Shared $registry | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if ($pending) {
             Drive @('panel close', 'panel environments')
             Expect-Drive 'environment state' "name: `"$mirrorName`"[^}]*status: `"(Running|Stopped)`"[^}]*removable: true" 90
-            Drive @("environment remove $mirrorName")
-            Expect-Drive 'dialogs' 'environment-ask up'
-            Drive @('environment-confirm yes', 'panel close')
-            Until 'second environment removal' {
-                !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName })
-            } 120
+            Invoke-EnvironmentWork 'remove' -Environment $mirrorName
+            Drive @('panel close')
+            if ((Read-Shared $registry | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName }) {
+                throw 'The second environment is still registered after its removal'
+            }
             Assert-Engine
             foreach ($kind in 'volume', 'network', 'container') {
                 $opts = if ($kind -eq 'container') { @('-a') } else { @() }
@@ -666,47 +665,88 @@ function Assert-CorelessReplacement($Updated) {
     }
 }
 
-function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$ClosePanel) {
-    foreach ($action in $Actions) {
-        $success = "drive: environment_$action succeeded"
-        $busy = "environment_${action}: another Docker environment operation is in progress"
-        $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
-        # What the window logs when the operation itself fails.
-        $failure = "environment_${action}: (?!another Docker environment operation is in progress)"
-        $failures = @(Select-String -LiteralPath $log -Pattern $failure).Count
-        $observed = @{ busy = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count }
-        $steps = @("environment $action $name")
-        if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
-        Drive $steps
-        $sent = [Diagnostics.Stopwatch]::StartNew()
+# What the test window logs as Luna's work on an environment ends, whatever
+# words Luna has for it.
+function Get-EndedWork([string]$Action = '(create|start|stop|update|recover|remove|forget)', [string]$End = '(succeeded|failed)') {
+    if (Test-Path -LiteralPath $log) {
+        Select-String -LiteralPath $log -CaseSensitive -Pattern "drive: environment_$Action $End" | Where-Object LineNumber -GT $workSeen.Line
+    }
+}
+
+# What failed does not end well later: nothing is gained by waiting on.
+function Assert-NoFailedWork {
+    # Invoke-EnvironmentWork judges what it asked for itself, also when that
+    # ends during a look of its own at the window.
+    if ($workSeen.Judged) { return }
+    $failed = Get-EndedWork -End 'failed' | Select-Object -First 1
+    if ($failed) {
+        # Said once: the cleanup after it has work of its own to ask for.
+        $workSeen.Line = $failed.LineNumber
+        throw "Luna's work on an environment failed: $($failed.Line)"
+    }
+}
+
+# Has Luna work on an environment and waits until it has: well, or with a
+# failure that $Fails matches. It is asked again while something else has the
+# environment (the monitor looks at it on a beat of its own), and any other
+# failure ends the wait.
+function Invoke-EnvironmentWork([string]$Action, [string]$Fails, [string]$Environment = $name, [switch]$ClosePanel, [int]$Seconds = 120, [int]$AskAgain = 15) {
+    # Only what ended well since the last look is passed over.
+    Assert-NoFailedWork
+    $last = Get-EndedWork | Select-Object -Last 1
+    if ($last) { $workSeen.Line = $last.LineNumber }
+    $sent = [Diagnostics.Stopwatch]::new()
+    $ask = {
+        Drive @("environment $Action $Environment")
+        if ($ClosePanel) {
+            # Behind a closed panel nothing is seen of an action the row
+            # dropped, so its question has to be up first.
+            foreach ($more in 3..0) {
+                try { Expect-Drive 'dialogs' 'environment-ask up' 8; break } catch { if (!$more) { throw } }
+                Drive @("environment $Action $Environment")
+            }
+        }
+        if ($Action -cne 'start') { Drive @('environment-confirm yes') }
         if ($ClosePanel) {
             Drive @('panel close')
             Expect-Drive 'panels' 'no panel up'
         }
-        Until "$action to complete successfully" {
-            if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
-            $failed = @(Select-String -LiteralPath $log -Pattern $failure)
-            if ($failed.Count -gt $failures) { throw "The environment did not ${action}: $($failed[-1].Line)" }
-            $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
-            if ($now -gt $observed.busy -and !$ClosePanel) {
-                # The guest monitor can briefly own the operation lock after
-                # replacement. Let the test window read the latest row again.
-                $observed.busy = $now
-                Drive @('panel close', 'panel environments')
-                Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
-                Drive $steps
-                $sent.Restart()
-            } elseif (!$ClosePanel -and $sent.Elapsed.TotalSeconds -gt 15) {
-                # The row drops an action sent while it is being read again
-                # and logs nothing. It also drops one sent again while the
-                # first still runs. A Start whose workspace could not be saved
-                # shows its error in Environments alone.
+        $sent.Restart()
+    }
+    $workSeen.Judged = $true
+    try {
+        & $ask
+        Until "$Action of $Environment" {
+            $end = Get-EndedWork $Action | Select-Object -First 1
+            if ($end) {
+                $workSeen.Line = $end.LineNumber
+                if ($end.Line -cmatch 'another Docker environment operation is in progress') {
+                    Drive @('panel close', 'panel environments')
+                    Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
+                    & $ask
+                    return $false
+                }
+                $well = $end.Line -cmatch ' succeeded$'
+                if ($Fails ? !$well -and $end.Line -match $Fails : $well) { return $true }
+                throw "Not how the $Action of $Environment was to end: $($end.Line)"
+            }
+            if (!$ClosePanel -and $sent.Elapsed.TotalSeconds -gt $AskAgain) {
+                # The row drops an action sent while it is being read again, and
+                # logs nothing. It also drops one sent again while the first still
+                # runs. A Start whose workspace could not be saved shows its error
+                # in Environments alone.
                 Expect-Drive 'environment state' '\) Up error None'
-                Drive $steps
-                $sent.Restart()
+                # It may have ended during that look.
+                if (!(Get-EndedWork $Action)) { & $ask }
             }
             $false
-        } 120
+        } $Seconds
+    } finally { $workSeen.Judged = $false }
+}
+
+function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$ClosePanel) {
+    foreach ($action in $Actions) {
+        Invoke-EnvironmentWork $action -ClosePanel:$ClosePanel
         $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
         if ($ClosePanel) { Drive @('panel environments') }
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
@@ -940,7 +980,7 @@ function Invoke-AcceptanceChats {
     Until 'native fake on the mixed board' { @(Native-Fakes).Count -eq 1 }
     Expect-Drive 'dump' 'layout 3 .*active pane 3 chats 1 folders 1'
     foreach ($marker in $markers) { Check-Marker $marker -History }
-    Drive @('focus 3', 'text exit', 'keys enter')
+    Send-Exit 3
     Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
     Drive @('unseat 3', "board-target $name")
     Record-Acceptance 'mixedBoardNativeAndGuestPanes'

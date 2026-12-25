@@ -414,6 +414,42 @@ function Clear-Run([string]$Folder, [switch]$Apply, [switch]$Idle) {
     $stays
 }
 
+# A run's folder once nothing of the run is left: gone, or with -KeepLogs down
+# to what tells how it failed, which clean.ps1 takes in time. The rest is copies
+# of the test build and the CLIs, over a gigabyte of them. A link goes, never
+# what it leads to, and a file still held ends no run.
+function Remove-RunFolder([string]$Folder, [switch]$KeepLogs, [int]$Seconds = 10) {
+    if ((Split-Path -Leaf $Folder) -cnotmatch '^provision-[0-9a-f]{32}$') { throw "Not a run's folder: $Folder" }
+    $every = [IO.EnumerationOptions]@{ AttributesToSkip = 0; IgnoreInaccessible = $false }
+    function Remove-Within([IO.DirectoryInfo]$From) {
+        foreach ($entry in @($From.EnumerateFileSystemInfos('*', $every))) {
+            try {
+                $link = [bool]($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)
+                if ($entry -is [IO.DirectoryInfo] -and !$link) {
+                    Remove-Within $entry
+                    if (@($entry.EnumerateFileSystemInfos('*', $every)).Count) { continue }
+                } elseif ($KeepLogs -and !$link -and $entry.Extension -cin '.log', '.json', '.txt') { continue }
+                # Git writes its objects read-only.
+                if (!$link) { $entry.Attributes = 'Normal' }
+                $entry.Delete()
+            } catch { $held.Add("$($entry.FullName): $($_.Exception.InnerException.Message ?? $_)") }
+        }
+    }
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $held = [Collections.Generic.List[string]]::new()
+        $top = Get-Item -LiteralPath $Folder -Force
+        if ($top.LinkType) { throw "A link, not a run's folder: $Folder" }
+        Remove-Within $top
+        if (!$held.Count) {
+            if (!$KeepLogs) { $top.Delete() }
+            return
+        }
+        if ($wait.Elapsed.TotalSeconds -ge $Seconds) { Write-Warning "Not removed: $($held -join '; ')"; return }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 # The same for every run under test-build/ that is over and left a ledger.
 function Invoke-RunSweep([string]$TestBuild, [switch]$Apply) {
     Set-StrictMode -Off # As in Clear-Run.
@@ -423,5 +459,6 @@ function Invoke-RunSweep([string]$TestBuild, [switch]$Apply) {
         try { $ledger = Read-RunLedger $found.FullName } catch { "$($found.Name) left alone: $_"; continue }
         if (!(Test-RunOver $ledger)) { Write-Host "$($found.Name) skipped: pid $($ledger.pid) still runs"; continue }
         Clear-Run $found.FullName -Apply:$Apply
+        if ($Apply -and !(Test-Path -LiteralPath (Get-RunLedgerPath $found.FullName))) { Remove-RunFolder $found.FullName -KeepLogs }
     }
 }

@@ -88,6 +88,31 @@ public static void PassErrors(System.Diagnostics.Process p) { p.ErrorDataReceive
     $p
 }
 
+# What the guests of a failed run logged, which goes with their volumes: the end
+# of Luna's own log there and of what the containers printed. A stopped
+# container gives both too. What cannot be had is said and ends nothing.
+function Save-GuestLogs([int]$Limit = 4MB) {
+    Set-StrictMode -Off # A field that is absent is an empty one here.
+    try { $entries = @((Read-Shared $registry | ConvertFrom-Json -AsHashtable).entries) } catch { return }
+    foreach ($e in $entries) {
+        $guests = @($e.record.containerId, $e.update?.candidate | Where-Object { $_ })
+        foreach ($id in $guests + @($e.sidecar?.process?.id | Where-Object { $_ })) {
+            $kept = Join-Path $stage "guest-$($id.Substring(0, 12))"
+            try {
+                $said = Docker-Checked @('container', 'logs', '--timestamps', '--tail', '400', $id) 20 -AllowFailure
+                [IO.File]::WriteAllText("$kept-container.log", "$($said.Out)`n$($said.Err)")
+                if ($id -cnotin $guests) { continue }
+                Docker-Checked @('container', 'cp', "${id}:/home/agent/.luna/luna.log", "$kept-luna.log") 30 | Out-Null
+                $size = (Get-Item -LiteralPath "$kept-luna.log").Length
+                if ($size -gt $Limit) {
+                    $bytes = [IO.File]::ReadAllBytes("$kept-luna.log")
+                    [IO.File]::WriteAllBytes("$kept-luna.log", $bytes[($size - $Limit)..($size - 1)])
+                }
+            } catch { Write-Warning "The log of container $id was not saved: $_" }
+        }
+    }
+}
+
 function Stop-ProbeGuest {
     if (!(Test-Path -LiteralPath $registry)) { return }
     $entry = Checkpoint
@@ -117,7 +142,7 @@ function Invoke-FixtureCleanup {
             failures = @($cleanup | ForEach-Object { "$_".Substring(0, [Math]::Min("$_".Length, 360)) })
             left = $left
         }
-        Write-Host "Acceptance evidence: $stage/acceptance.json ($($evidence.backend), $($evidence.kernel))"
+        Write-Host "Acceptance: $($evidence.assertions.Count) results on $($evidence.backend), $($evidence.kernel)"
     }
     # The probe's volumes stay on purpose.
     foreach ($line in $left) { if (!$idle -or $line -cnotlike "*left: $SignedInHold*") { $cleanup.Add($line) } }

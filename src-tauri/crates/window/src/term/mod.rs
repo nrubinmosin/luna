@@ -499,6 +499,12 @@ impl TermPane {
         &self.spec.id
     }
 
+    /// Whether what is typed into it now goes to its session.
+    #[cfg(luna_test)]
+    pub(crate) fn takes_input(&self) -> bool {
+        self.io.takes_input()
+    }
+
     pub(crate) fn phase(&self) -> Phase {
         self.phase
     }

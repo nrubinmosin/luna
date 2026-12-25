@@ -66,7 +66,7 @@ pub(crate) fn start_environment(guest: Models, cx: &mut App, wanted: impl FnOnce
             if !cx.update(|cx| wanted(cx) && crate::target_models(&target, cx).is_some_and(|m| m.workspace == guest.workspace)) {
                 return Ok(false);
             }
-            ask::<Environments>(&coordinator, cmd::ENVIRONMENT_START, args).await?;
+            super::store::start(&coordinator, id.as_str(), args).await?;
             Ok(true)
         }
         .await;

@@ -211,7 +211,8 @@ impl Render for Banner {
                 (_, LinkState::Stopped) => (Tone::Waiting, "This environment is stopped. Use Start in the sidebar."),
                 (_, LinkState::Mismatch) => (
                     Tone::Decide,
-                    "This environment runs another version of Luna. Let the work in it finish, then update it in Environments.",
+                    "This environment runs another version of Luna. Update it in Environments. \
+                     If chats are open in it, stop its container in Docker Desktop first.",
                 ),
                 _ => (Tone::Trouble, "Luna has no contact with this environment. See how it is in Environments."),
             };

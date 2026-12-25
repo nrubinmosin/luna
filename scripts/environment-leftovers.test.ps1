@@ -418,6 +418,46 @@ try {
     }
     $programs = @()
 
+    # --- The run's folder: gone, or down to what it logged. ---
+    function New-RunFolder {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        $null = New-Item -ItemType Directory -Path "$stage/core/1", "$stage/claude-cli/bin"
+        foreach ($file in 'luna.log', 'acceptance.json', 'drive.txt', 'core/1/core.log', 'rm-luna-test.exe', 'core/1/luna.exe', 'claude-cli/bin/claude', 'test-hook.secret') {
+            Set-Content -LiteralPath "$stage/$file" -Value 'x'
+        }
+        (Get-Item -LiteralPath "$stage/claude-cli/bin/claude").IsReadOnly = $true
+        $null = New-Item -ItemType Directory -Force -Path "$testBuild/elsewhere"
+        Set-Content -LiteralPath "$testBuild/elsewhere/kept.bin" -Value 'x'
+        $null = New-Item -ItemType ($IsWindows ? 'Junction' : 'SymbolicLink') -Path "$stage/link" -Target "$testBuild/elsewhere"
+    }
+    function Get-Kept { (Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object Name) -join ' ' }
+    New-RunFolder
+    Remove-RunFolder $stage -KeepLogs
+    Assert-That ((Get-Kept) -ceq 'acceptance.json core.log drive.txt luna.log') "what tells how it failed stays: $(Get-Kept)"
+    Assert-That (!(Test-Path -LiteralPath "$stage/claude-cli") -and !(Test-Path -LiteralPath "$stage/link")) 'no empty folder or link stays'
+    Remove-RunFolder $stage
+    Assert-That (!(Test-Path -LiteralPath $stage)) 'a run that passed leaves no folder'
+    New-RunFolder
+    Remove-RunFolder $stage
+    Assert-That (!(Test-Path -LiteralPath $stage) -and (Test-Path -LiteralPath "$testBuild/elsewhere/kept.bin")) 'what a link leads to stays'
+    if ($IsWindows) {
+        New-RunFolder
+        $open = [IO.File]::Open("$stage/rm-luna-test.exe", 'Open', 'Read', 'Read')
+        try { $said = Remove-RunFolder $stage -Seconds 0 3>&1 } finally { $open.Dispose() }
+        Assert-That ("$said" -like '*Not removed: *rm-luna-test.exe*' -and (Get-Kept) -ceq 'rm-luna-test.exe') "a held file is said, and ends nothing: $said"
+    }
+    Must-Refuse { Remove-RunFolder "$testBuild/elsewhere" } "Not a run's folder"
+    Reset-Run
+    Set-Content -LiteralPath "$stage/rm-luna-test.exe" -Value 'x'
+    $null = Sweep
+    Assert-That (Test-Path -LiteralPath "$stage/rm-luna-test.exe") 'a list changes nothing'
+    $null = Sweep -Apply
+    Assert-That ((Get-Kept) -ceq 'registry.json') "a killed run's copies go once nothing else is left: $(Get-Kept)"
+    Reset-Run { param($e) $e.volume_created = $null }
+    Set-Content -LiteralPath "$stage/rm-luna-test.exe" -Value 'x'
+    $null = Sweep -Apply
+    Assert-That (Test-Path -LiteralPath "$stage/rm-luna-test.exe") 'and stay while something is'
+
     # --- -Case, in whatever case it was typed. ---
     Assert-That ((Resolve-RunCase 'endtoend') -ceq 'EndToEnd' -and (Resolve-RunCase 'IMAGE') -ceq 'Image') 'one spelling'
     Must-Refuse { Resolve-RunCase 'Ima' } 'No such case'

@@ -10,6 +10,13 @@ pub(super) const LEGACY: &str = "This environment was made by an older Luna vers
 pub(crate) const DIRECTORY: &str = "docker-environments";
 const REGISTRY: &str = "registry.json";
 const LOCK: &str = "registry.lock";
+/// How long a journal is tried again while a program holds it open
+/// (`persist`), with `registry.lock` held.
+const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a transaction waits for another's: longer than one may be held up
+/// by such a program. No window waits here: each of its requests has a thread
+/// of its own in the core.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
@@ -616,7 +623,7 @@ impl Store {
         let dir = Dir::open_itself(&path).map_err(|e| e.to_string())?;
         // Only short registry transactions wait for another commit.
         // Never wait on a target lock while holding registry.lock.
-        let lock = StoreLock::acquire(&path.join(LOCK), false, 300)?;
+        let lock = StoreLock::acquire(&path.join(LOCK), false, LOCK_WAIT.as_millis() as u64)?;
         let Registry { entries, extra, .. } = Self::load(&dir)?.current()?;
         // Only this registry's interrupted writes, and only while locked.
         dir.sweep_temps(REGISTRY).map_err(|e| e.to_string())?;
@@ -743,7 +750,7 @@ impl Store {
         let result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;
-            self.dir.rename(&self.dir, &file, &name, destination, true)?;
+            persist(|| self.dir.rename(&self.dir, &file, &name, destination, true))?;
             #[cfg(unix)]
             self.dir.sync()?;
             Ok(())
@@ -753,6 +760,38 @@ impl Store {
         }
         result.map_err(|e| e.to_string())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For this test thread: no journal is replaced, as a program that holds
+    /// it open for longer than Luna waits refuses it on Windows.
+    pub(super) static NO_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `replace`, tried for `REPLACE_WAIT` while Windows refuses it: it does so
+/// while anyone has the file open, however shared, and Luna itself reads the
+/// registry without its lock (`snapshot`). A reader holds it for a moment
+/// only, and a receipt that is not written leaves an operation in Docker half
+/// recorded.
+fn persist(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    if NO_REPLACE.get() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let until = std::time::Instant::now() + REPLACE_WAIT;
+    loop {
+        match replace() {
+            Err(e) if held_open(&e) && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+}
+
+/// `ERROR_ACCESS_DENIED`, which a rename onto an open file gets, or
+/// `ERROR_SHARING_VIOLATION`.
+fn held_open(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
 }
 
 /// Long operations keep just one receipt and its maintenance lock. Each
@@ -1225,6 +1264,64 @@ mod tests {
         drop(file);
         drop(store);
         assert_eq!(Store::open(root.path()).err().unwrap(), "wrong Docker environment registry schema or build flavor");
+    }
+
+    /// Any reader keeps Windows from replacing the file, Luna's own among
+    /// them (held.rs `open_file` shares all there is).
+    #[cfg(windows)]
+    #[test]
+    fn a_registry_a_program_holds_open_is_written_once_it_lets_go() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.save().unwrap();
+        let path = root.path().join(DIRECTORY).join(REGISTRY);
+        let before = std::fs::read(&path).unwrap();
+        let hold = || store.dir.open_file(REGISTRY).unwrap().unwrap();
+
+        let reader = hold();
+        let refused = store.replace(REGISTRY, b"next").unwrap_err();
+        assert!(refused.contains("(os error 5)"), "{refused}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a write that failed changes nothing");
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.iter().all(|name| !name.to_string_lossy().ends_with(".tmp")), "{left:?}");
+        drop(reader);
+
+        let reader = hold();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(reader);
+        });
+        store.replace(REGISTRY, b"next").unwrap();
+        letting_go.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    }
+
+    /// The first operation holds the registry's lock while it tries again; the
+    /// second is not refused for that, and neither undoes the other's work.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_operation_outwaits_one_held_up_by_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let [mut a, mut b] = ["a", "b"].map(|name| Target::insert(root, super::super::driver::test_creation_entry(name)).unwrap());
+        let reader = Dir::open_itself(&root.join(DIRECTORY)).unwrap().open_file(REGISTRY).unwrap().unwrap();
+        a.entry.volume_created = Some("first".into());
+        b.entry.volume_created = Some("second".into());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| a.save());
+            let lock = root.join(DIRECTORY).join(LOCK);
+            while StoreLock::take(&lock).is_ok() {
+                std::thread::yield_now();
+            }
+            let second = scope.spawn(|| b.save());
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            assert!(!first.is_finished() && !second.is_finished());
+            drop(reader);
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        let saved: Vec<_> = Store::snapshot(root).unwrap().into_iter().map(|e| e.volume_created.unwrap()).collect();
+        assert_eq!(saved, ["first", "second"]);
     }
 
     #[cfg(unix)]

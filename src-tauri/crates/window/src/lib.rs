@@ -68,7 +68,7 @@ mod tests;
 pub use desktop::{Desktop, Request};
 pub use dialogs::approval::approval_words;
 pub use dto::ThemePref;
-pub use environments::held_by_work;
+pub use environments::{ENVIRONMENT_CHANGED, held_by_work};
 pub use host::{
     Answer, FILE_MAX, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox,
 };

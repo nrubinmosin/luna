@@ -117,7 +117,8 @@ impl View {
     }
 
     pub(super) fn says(&self) -> Vec<String> {
-        let only_idle = |what: &str| format!("Luna {what} it only while no chat or helper in it is at work.");
+        let only_idle =
+            |what: &str| format!("Luna {what} it only while no chat is open in it, even an idle one, and no helper is at work.");
         match &self.question {
             Question::Stop => {
                 vec!["Its terminals close, with all that was started in them. Nothing in it is deleted.".into(), only_idle("stops")]

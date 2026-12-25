@@ -104,13 +104,23 @@ impl EnvironmentWork {
 
 const CREATE: &str = "";
 
+/// The core's refusal of a request made from a row that no longer says how the
+/// environment stands. A Start reads the list again on it (`store.rs`
+/// `operate`); what deletes or closes something asks the person again.
+pub const ENVIRONMENT_CHANGED: &str = "The environment or confirmation changed. Look at it again in Environments.";
+
 /// Whether `why` is the core's refusal to stop, update or remove an
 /// environment as something still runs in it: `BUSY` and `OUTSIDE_WORK` of
 /// its `environments/update.rs`, which has a test that they are these.
 pub fn held_by_work(why: &str) -> bool {
-    ["This environment still has work running.", "A process outside Luna's sessions is still running: "]
-        .iter()
-        .any(|held| why.contains(held))
+    // The second is what earlier builds said, kept in their registry.
+    ["This environment is in use.", "This environment still has work running."].iter().any(|held| why.contains(held))
+        || held_from_outside(why)
+}
+
+/// `OUTSIDE_WORK` alone: no chat, sign-in or helper of Luna's holds it.
+fn held_from_outside(why: &str) -> bool {
+    why.contains("A process outside Luna's sessions is still running: ")
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -510,7 +520,7 @@ impl UpdateProgress {
     fn at(self) -> Option<&'static str> {
         Some(match self {
             Self::Downloading | Self::CheckingImage | Self::PullingImage => "Now: getting its new image.",
-            Self::CheckingActivity => "Now: looking whether something in it is at work.",
+            Self::CheckingActivity => "Now: looking whether a chat is open or a helper is at work in it.",
             Self::Replacing => "Now: replacing its container.",
             Self::CheckingReplacement => "Now: checking the new container.",
             Self::Restoring => "Now: putting it right again.",

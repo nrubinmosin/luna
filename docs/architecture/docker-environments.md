@@ -285,8 +285,9 @@ a flavor mismatch still holds automatic shutdown.
 `store::Target` holds the private per-ID maintenance lock through Docker
 operations. Each checkpoint briefly takes `registry.lock`, reloads all
 rows, checks the last committed receipt and changes only its own row.
-Insertion checks both ID and name. Competing registry commits have a
-300 ms grace period. A busy target fails immediately. Registry snapshots
+Insertion checks both ID and name. A competing registry commit waits up to
+three seconds (`LOCK_WAIT`), longer than another may hold the lock while it
+tries to write (`REPLACE_WAIT`). A busy target fails immediately. Registry snapshots
 need neither lock.
 
 On Windows x64 the driver runs Docker Desktop's CLI from Program Files,
@@ -491,6 +492,11 @@ image, executable hash, control support, name, create receipt and phase.
 Read-only inspection and control admission leave the journal in Planned.
 The host records Stopping immediately before it requests the stop. A
 failed inspection can therefore be retried without an unconfirmed stop.
+A guest that refused the stop puts the journal back to Planned. Where that
+could not be written, Recover finds Stopping: it verifies the original and
+waits as long as a stop takes. An original that still runs then was not
+stopped, as a guest stops only sealed and idle, and nothing was made yet, so
+only the journal is dropped. One that stopped meanwhile is started again.
 
 Luna verifies the image and Linux executable before asking the guest to stop.
 The target lock excludes preparation. A separate per-target relay gate
@@ -612,7 +618,7 @@ locked record. Start refuses an unsupported recorded maintenance version
 or seed version before starting the container. It verifies the executable
 hash and uses `relay-seeded` to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
-as Update, including sealed inspection when the guest core has exited.
+(no live chat session, idle or not, and no active helper) as Update, including sealed inspection when the guest core has exited.
 
 After confirmation, the window model tracks an operation by target. Create
 has its own slot until the registry contains a target. Closing the panel
@@ -628,6 +634,20 @@ the environment's page. The native command records Stop and Remove failures
 independently in the registry metadata, including a refusal before guest
 maintenance. Stop success or a verified stopped receipt clears a Stop
 failure. A new Remove attempt or deletion clears a Remove failure.
+
+Every request carries the fingerprint of the registry entry its row was read
+from, and the core refuses one whose entry has changed
+(`ENVIRONMENT_CHANGED`). On that refusal of a Start, which deletes and closes
+nothing, the window reads the list again and asks once more
+(`environments/store.rs` `start`); every other action is the person's to
+confirm anew.
+
+Windows refuses to replace `registry.json` while anyone has it open, however
+shared: a virus scanner, or Luna itself, whose lists read it without the lock.
+The core tries for two seconds with `registry.lock` held (`store.rs`
+`persist`), and every other transaction waits longer than that. A rollback whose last write still
+fails leaves the original running, its receipt as it was and the journal in
+`RollingBack`: **Finish the update** then only drops the journal.
 
 A refusal because work runs (`BUSY`, `OUTSIDE_WORK`) is not recorded there:
 it changed nothing and holds no longer than that work. The window says it
@@ -676,7 +696,8 @@ muted the same way, since the guest's core takes a moment to answer. While
 a replacement or a Start runs, the native window publishes no guest state
 but `up` for that target (the `Effect` of the busy entry). After it
 succeeds the target shows as starting with no error, except that one
-updated while stopped stays stopped. For 60 seconds, the new link's
+updated while stopped, which runs from then on, reads as stopped until
+its link is up. For 60 seconds, the new link's
 failed attempts (`down`) stay hidden. A core mismatch passes at once, and
 `up` ends the grace. When the grace lapses or the operation fails, the link
 publishes its current state. An unreachable engine remains a pending

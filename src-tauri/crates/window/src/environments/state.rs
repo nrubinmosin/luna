@@ -445,7 +445,7 @@ fn running(seen: &Seen<'_>, link: Option<LinkState>) -> Standing {
                 let hint = if not_updated {
                     "It runs as before. Its accounts and projects stay."
                 } else {
-                    "Its accounts and projects stay. Let the work in it finish first."
+                    "Its accounts and projects stay. End its open chats first."
                 };
                 (" is running, and an update for it is ready.", hint, Some(Act::Update))
             } else if seen.accounts == Some(0) {
@@ -463,7 +463,8 @@ fn running(seen: &Seen<'_>, link: Option<LinkState>) -> Standing {
         Some(LinkState::Mismatch) => {
             let say = ("", " runs another version of Luna, so this window cannot use it.");
             let hint = if update {
-                "Let the work in it finish first. Its accounts and projects stay."
+                // No window of this version can open those chats to end them.
+                "Its accounts and projects stay. If chats are open in it, stop its container in Docker Desktop first."
             } else {
                 "Luna has found no update for it yet. What runs in it goes on."
             };

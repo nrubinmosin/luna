@@ -1,6 +1,7 @@
 #Requires -Version 7.4
 # The live tests of the Docker environments (docs/testing.md). A run removes
-# what it made, and what an earlier run that was killed left.
+# what it made, and what an earlier run that was killed left. One that failed
+# keeps its logs in its test-build/provision-* folder.
 #
 #   ./scripts/environment-tests.ps1 -Case Switch     one case
 #   ./scripts/environment-tests.ps1 -Clean           lists what killed runs left
@@ -200,7 +201,7 @@ function Driver([string[]]$Arguments, [string]$Refused, [string]$Interrupt) {
 }
 
 function Checkpoint {
-    $entry = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json -AsHashtable).entries |
+    $entry = (Read-Shared $registry | ConvertFrom-Json -AsHashtable).entries |
         Where-Object { $_.record.name -ceq $name -and $_.record.volume -ceq $volume }
     if (-not $entry -or $entry.record.id -cnotmatch '^[0-9a-f]{32}$' -or
         $entry.record.engineId -cne $engine -or $entry.record.volume -cne $volume) { throw 'Unexpected environment checkpoint' }
@@ -283,6 +284,7 @@ function Invoke-Switch {
             $met = & $Ready
             Save-RunEnvironments $stage $runLedger
             if ($met) { return }
+            Assert-NoFailedWork
             if ($window.HasExited) { throw "The test window exited while waiting for $What" }
             Start-Sleep -Milliseconds 300
         } while ($wait.Elapsed.TotalSeconds -lt $Seconds)
@@ -297,10 +299,16 @@ function Invoke-Switch {
             try {
                 $reader.Position = $before
                 $tail = [IO.StreamReader]::new($reader)
-                $tail.ReadToEnd() -match $Pattern
+                if ($tail.ReadToEnd() -notmatch $Pattern) { return $false }
+                $driveSaid.Match = $Matches
+                $true
             } finally { $reader.Dispose() }
         } $Seconds
     }
+    # What the last Expect-Drive matched.
+    $driveSaid = @{}
+    # Up to this line of the log, work on an environment that failed is seen to.
+    $workSeen = @{ Line = 0; Judged = $false }
     function Start-Chat([string]$Path, [int]$Account, [string]$Sandbox) {
         Drive @("dialog new-chat $Path")
         # The folder comes once the core is up, and brings its own start for
@@ -315,12 +323,23 @@ function Invoke-Switch {
         Expect-Drive 'dialogs' 'new-chat up.*can create true'
         Drive @('newchat create')
     }
-    # The fake CLI in the list's nth chat, told to exit from the first pane.
-    function End-Fake([int]$Chat) {
-        Drive @("put 1 $Chat", 'focus 1')
+    # Tells the fake CLI in a pane to exit, once what is typed there goes to it:
+    # a chat attaches only as it is shown, and a pane takes nothing while its
+    # environment is being checked. Typed once: a key lost after that is
+    # Luna's to answer for.
+    function Send-Exit([int]$Pane = 1) {
+        Drive @("focus $Pane")
         # Up over the board, a peek has the keys whatever has the focus.
-        Expect-Drive 'dump' 'seats \[Some.* peek None keyboard terminal active pane 1 '
-        Drive @('terms', 'text exit', 'keys enter')
+        Expect-Drive 'dump' "seats \[(?<seats>[^\]]*)\] peek None keyboard terminal active pane $Pane " 60
+        $seat = ($driveSaid.Match.seats -split ', ')[$Pane - 1]
+        if ($seat -cnotmatch '^Some\("([^"]+)"\)$') { throw "Pane $Pane holds no chat: $seat" }
+        Expect-Drive 'terms' ('"' + [regex]::Escape($Matches[1]) + ' Live[^"]* takes input ') 60
+        Drive @('text exit', 'keys enter', 'terms')
+    }
+    # The same for the list's nth chat, from the first pane.
+    function End-Fake([int]$Chat) {
+        Drive @("put 1 $Chat")
+        Send-Exit
     }
     function Native-Fakes {
         @(Get-CimInstance Win32_Process -Filter "Name = 'rm-luna-test-core.exe'" | Where-Object {
@@ -416,22 +435,21 @@ function Invoke-Switch {
         if ($Case -in 'Update', 'EndToEnd') {
             Drive @('panel environments')
             Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
-            Drive @("environment update $name", 'environment-confirm yes')
-            Expect-Drive 'environment state' 'still has work running' 120
+            Invoke-EnvironmentWork 'update' -Fails 'failed, held by sessions: '
             if ((Checkpoint).record.containerId -cne $id -or ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) {
                 throw 'Busy update changed the container or its running sessions'
             }
             if ($Case -ceq 'EndToEnd') { Record-Acceptance 'busyUpdateRefused' }
             Expect-Drive 'links' "This PC Up, $name Up" 60
-            Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
+            Drive @('panel close')
+            End-Fake 1
             Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
-            Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
+            End-Fake 2
             Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
-            if ($Case -ceq 'EndToEnd') {
-                Assert-AcceptanceExit
-                # Keep discovery idle for the coreless maintenance check.
-                Drive @('unseat 1')
-            }
+            if ($Case -ceq 'EndToEnd') { Assert-AcceptanceExit }
+            # A chat left in the pane is resumed by the core that a rolled
+            # back update starts, and is work that holds the next one.
+            Drive @('unseat 1')
             Drive @('board-target this-pc')
             Expect-Drive 'links' 'This PC Up.*board ThisPc'
             Drive @('panel close', 'panel environments')
@@ -449,19 +467,18 @@ function Invoke-Switch {
                     }
                 } 60
             }
-            function Send-IdleUpdate {
+            function Invoke-IdleUpdate([string]$Fails) {
                 Wait-IdleUpdateFixture
                 # The row takes an Update only once its status and offer
                 # have been read again after the last operation, and not
                 # while it says it is connecting or being checked.
                 Drive @('panel close', 'panel environments')
                 Expect-Drive 'environment state' 'offered_digest: Some.*status: "Running".*\) Up error.* said \[.*Some\(Update\)' 90
-                Drive @("environment update $name", 'environment-confirm yes')
+                Invoke-EnvironmentWork 'update' -Fails $Fails -Seconds 240
             }
             foreach ($point in $failurePoints) {
                 [IO.File]::WriteAllText($interrupt, $point)
-                Send-IdleUpdate
-                Expect-Drive 'environment state' "Interrupted at the $point checkpoint" 120
+                Invoke-IdleUpdate "Interrupted at the $point checkpoint"
                 $rolledBack = Checkpoint
                 if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
                     throw "Rollback after $point did not restore the original receipt and volume"
@@ -472,21 +489,8 @@ function Invoke-Switch {
                 }
             }
             [IO.File]::WriteAllText($interrupt, '')
-            $lastRefusal = 0
-            $refusedUpdate = 'environment_update: .*maintenance refused:'
-            if ($Case -ceq 'EndToEnd') {
-                $lastRefusal = (Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1).LineNumber
-            }
-            Send-IdleUpdate
-            Until 'verified replacement' {
-                if ($Case -ceq 'EndToEnd') {
-                    $refusal = Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1
-                    if ($refusal.LineNumber -gt $lastRefusal) {
-                        throw 'Guest maintenance refused the idle update after both providers exited with zero sessions'
-                    }
-                }
-                (Checkpoint).record.imageDigest -ceq $updateDigest
-            } 120
+            Invoke-IdleUpdate
+            Until 'verified replacement' { (Checkpoint).record.imageDigest -ceq $updateDigest }
             $updated = Checkpoint
             $after = $updated.record.containerId
             $replacement = Assert-Container $after $entry.record.id 'container' $updateImageId
@@ -543,7 +547,7 @@ function Invoke-Switch {
             }
             foreach ($fake in @(Guest-Fakes $after)) {
                 $chat = if ($fake -like 'claude:*') { 1 } else { 2 }
-                Drive @("put 1 $chat", 'focus 1', 'text exit', 'keys enter')
+                End-Fake $chat
             }
             Until 'reattached guest to become idle' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
             if ($Case -ceq 'Update') { Drive @('unseat 1') }
@@ -590,7 +594,7 @@ function Invoke-Switch {
                 Until 'visible Codex chat after Refresh' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
                 Drive @('panel close', "board-target $name", 'put 1 2')
                 Expect-Drive 'dump' ('seats \[Some\("' + [regex]::Escape($acceptanceChats[1].id) + '"\)')
-                Drive @('focus 1', 'text exit', 'keys enter')
+                Send-Exit
                 Wait-IdleUpdateFixture
                 Record-Acceptance 'cleanReplacementAttachment'
                 Drive @('board-target this-pc')
@@ -602,7 +606,7 @@ function Invoke-Switch {
                 Until 'visible Codex chat after Start' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
                 Drive @('panel close', "board-target $name")
                 Expect-Drive 'dump' ('seats \[Some\("' + $acceptanceChats[1].id + '"\)')
-                Drive @('focus 1', 'text exit', 'keys enter')
+                Send-Exit
                 Until 'resumed chat to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
                 Record-Acceptance 'visiblePaneResumedAfterStart'
                 Drive @('board-target this-pc', 'panel environments')
@@ -648,7 +652,7 @@ function Invoke-Switch {
                     if ($nativeChats.Count -ne 2) { throw 'Unexpected native chats after Quit' }
                     Drive @('put 1 2')
                     Expect-Drive 'dump' ('seats \[Some\("' + [regex]::Escape($nativeChats[1].id) + '"\)')
-                    Drive @('focus 1', 'text exit', 'keys enter')
+                    Send-Exit
                     Until 'restored native fake to exit' { @(Native-Fakes).Count -eq 0 }
                 }
                 Drive @('panel environments')
@@ -664,17 +668,12 @@ function Invoke-Switch {
                 Record-Acceptance 'markedTerminalDidNotBlockStopWithSettingsClosed'
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
-                Drive @("environment remove $name")
-                Expect-Drive 'dialogs' 'environment-ask up'
-                Drive @('environment-confirm yes', 'panel close')
-                Expect-Drive 'panels' 'no panel up'
-                Until 'removal while the panel is closed' {
-                    (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 0
-                } 120
+                Invoke-EnvironmentWork 'remove' -ClosePanel
+                if ((Read-Shared $registry | ConvertFrom-Json).entries.Count) { throw 'The environment was not removed while the panel was closed' }
                 Drive @('panel environments')
                 Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
                 Assert-Engine
-                if ((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -ne 0 -or
+                if ((Read-Shared $registry | ConvertFrom-Json).entries.Count -ne 0 -or
                     (Test-Path -LiteralPath $workspace) -or
                     (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$after")) -or
                     (Docker-Checked @('volume', 'ls', '-q', '--filter', "name=^$volume$"))) {
@@ -700,9 +699,7 @@ function Invoke-Switch {
             } else {
                 Drive @('panel environments')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
-                Drive @("environment remove $name")
-                Expect-Drive 'dialogs' 'environment-ask up'
-                Drive @('environment-confirm yes')
+                Invoke-EnvironmentWork 'remove'
                 Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
                 Assert-Engine
                 foreach ($kind in 'volume', 'network', 'container') {
@@ -716,7 +713,7 @@ function Invoke-Switch {
             Drive @('quit')
             if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
             $kernel = Docker-Checked @('info', '--format', '{{.KernelVersion}}')
-            Write-Host "Update passed on $kernel using $after (evidence in $stage)"
+            Write-Host "$Case passed on $kernel using $after"
             return
         }
 
@@ -778,7 +775,7 @@ function Invoke-Switch {
         Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
         Drive @('quit')
         if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
-        Write-Host "Switch passed on $id (evidence in $stage)"
+        Write-Host "Switch passed on $id"
     } catch {
         $failed = $true
         Write-Warning "$($Case) failed: $_"
@@ -1023,7 +1020,7 @@ http:
             (Docker-Checked @('container', 'ls', '-aq', '--filter', "name=^/$foreign$"))) {
             throw 'The wrong digest left a provisioned resource'
         }
-        Write-Host "Signed image creation used $reference and refused a wrong digest (evidence in $stage)"
+        Write-Host "Signed image creation used $reference and refused a wrong digest"
         return
     }
 
@@ -1154,13 +1151,15 @@ http:
         throw 'Volume content did not survive the second start'
     }
     Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $checkGuest) | Out-Host
-    Write-Host "Provision passed for $name using $id (evidence in $stage)"
+    Write-Host "Provision passed for $name using $id"
 } catch {
     $runFailed = $true
     if ($Case -ceq 'EndToEnd' -and !$evidence.assertions.Contains('failed')) {
         $failure = $_.Exception.Message
         Record-Acceptance 'failed' $failure.Substring(0, [Math]::Min($failure.Length, 360))
     }
+    # A guest of the probe may name real accounts.
+    if ($Case -cne 'ProviderProbe') { Save-GuestLogs }
     throw
 } finally {
     try {
@@ -1168,7 +1167,11 @@ http:
     } catch { $cleanup.Add("Bind fixture ${bindFolder}: $_") }
     try { Invoke-FixtureCleanup } catch {
         # The run's own error is what the caller has to hear.
-        if (!$runFailed) { throw }
+        if (!$runFailed) { $runFailed = $true; throw }
         Write-Warning $_
+    } finally {
+        # With a ledger there, the next run or -Clean still works from it.
+        if (!(Test-Path -LiteralPath (Get-RunLedgerPath $stage))) { Remove-RunFolder $stage -KeepLogs:$runFailed }
+        if ($runFailed) { Write-Host "What the run logged is in $stage" }
     }
 }

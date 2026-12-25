@@ -249,9 +249,9 @@ an environment terminal. The test closes the panel after confirming Stop
 and Remove and checks Docker state, including removal of the registry
 entry, host chat list, management container and volumes.
 
-The bounded `test-build/provision-*/acceptance.json` records results as they
-are checked, with the daemon identity, Docker kernel/backend and fixture
-resource IDs. A run with the fakes proves Luna and the Docker integration,
+Each result is printed as it is checked, and the last lines name the Docker
+backend and kernel. The run's `acceptance.json` holds the same with the daemon
+identity and fixture resource IDs, and stays with a run that failed. A run with the fakes proves Luna and the Docker integration,
 not real provider permissions or login. Signing uses fixtures only, not the
 production key or a GHCR publication.
 
@@ -262,8 +262,16 @@ window and Windows core (by pid, when they do not end by themselves), its
 Buildx builder, containers, networks, volumes and images. A script that is
 killed cleans up nothing, so each run first writes `run-ledger.json` in its
 `test-build/provision-*` folder, and drops it once nothing is left. The next
-run in the same checkout clears what a dead run's ledger leads to. To do that
-without a run:
+run in the same checkout clears what a dead run's ledger leads to.
+
+The folder itself goes with a run that passed. One that failed or was killed
+keeps its `*.log`, `*.json` and `*.txt` files alone, without the copies of Luna
+and the CLIs: Luna's log, `acceptance.json`, and for a failed run the end of
+each guest's own log and of what its containers printed (`guest-*.log`), saved
+before the volumes go. `ProviderProbe` saves no guest log. `clean.ps1` takes
+such a folder after 14 days ([what is kept where](development.md#what-is-kept-where)).
+
+To clear what dead runs left without a run:
 
 ```powershell
 ./scripts/environment-tests.ps1 -Clean          # lists it

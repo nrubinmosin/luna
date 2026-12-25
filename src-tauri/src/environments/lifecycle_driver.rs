@@ -180,7 +180,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         || request.fingerprint != fingerprint(e)
         || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume)
     {
-        return Err("The environment or confirmation changed. Look at it again in Environments.".into());
+        return Err(luna_window::ENVIRONMENT_CHANGED.into());
     }
     if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
         return Err("Remove the incomplete replacement before removing its source volume.".into());

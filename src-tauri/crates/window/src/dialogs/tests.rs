@@ -3038,6 +3038,30 @@ fn failed_and_canceled_start_never_create_or_reopen_a_chat(cx: &mut TestAppConte
     assert!(d.state().new_chat.last_environment.is_none());
 }
 
+/// It changed between the look and the Start (stopped in Docker, say): it is
+/// asked once more by what the list says now, as its page does, and no more.
+#[gpui::test]
+fn a_start_of_an_environment_that_changed_is_asked_once_more(cx: &mut TestAppContext) {
+    use crate::panels::cmd::{ENVIRONMENT_LIST, ENVIRONMENT_START};
+    let mut d = open(cx);
+    let (guest, _, mut rows) = stopped_target(&mut d);
+    d.new_chat();
+    d.drive("newchat", "target work");
+    d.drive("newchat", "start");
+    rows["revision"] = 8.into();
+    rows["environments"][0]["fingerprint"] = "newer".into();
+    d.host.answer(ENVIRONMENT_LIST, rows);
+    for _ in 0..2 {
+        assert!(d.host.resolve(ENVIRONMENT_START, Err(crate::ENVIRONMENT_CHANGED.into())));
+        d.settle();
+    }
+    let asked = |revision: u64, fingerprint: &str| json!({"id":"b".repeat(32),"expectedRevision":revision,"fingerprint":fingerprint});
+    assert_eq!(d.calls(ENVIRONMENT_START), [asked(7, "fp"), asked(8, "newer")]);
+    assert!(guest.calls_of(ENVIRONMENT_START).is_empty());
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!() };
+    assert!(v.read_with(d.cx, |v, cx| v.target_description(cx).contains("changed")));
+}
+
 /// A stopped environment is only looked at by choosing it: its Start starts
 /// it, and once it runs the page is its folders and accounts.
 #[cfg(debug_assertions)]

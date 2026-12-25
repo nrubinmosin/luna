@@ -788,6 +788,7 @@ impl Store {
         cx.spawn(async move |_, cx| {
             let saved = saved.await.unwrap_or_else(|_| Err("The environment workspace closed.".into()));
             let reply = match saved {
+                Ok(()) if command == cmd::ENVIRONMENT_START => start(&scope, &id, args).await,
                 Ok(()) => ask::<Environments>(&scope, command, args).await,
                 Err(why) if shutdown => {
                     let mut args = args;
@@ -836,14 +837,26 @@ impl Store {
                     }
                 }
             }
-            #[cfg(luna_test)]
-            if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
-                log::warn!("drive: {command} succeeded");
-            }
             cx.update(|cx| finish(&native, &scope, id, name, command, reply, cx));
         })
         .detach();
     }
+}
+
+/// A Start as the list has the environment now, where it changed since its row
+/// was read (stopped in Docker, say). A Start deletes and closes nothing, so
+/// there is nothing to confirm anew; the core checks for itself whether it can
+/// be started. Once only: what changes under this too is for the person.
+pub(super) async fn start(scope: &Attachment, id: &str, mut args: Value) -> Result<Environments, String> {
+    let reply = ask::<Environments>(scope, cmd::ENVIRONMENT_START, args.clone()).await;
+    if !reply.as_ref().is_err_and(|why| why.contains(super::ENVIRONMENT_CHANGED)) {
+        return reply;
+    }
+    let rows = ask::<Environments>(scope, cmd::ENVIRONMENT_LIST, json!({})).await?;
+    let Some(row) = rows.environments.iter().find(|row| row.id == id && !row.fingerprint.is_empty()) else { return reply };
+    args["expectedRevision"] = rows.revision.into();
+    args["fingerprint"] = row.fingerprint.clone().into();
+    ask::<Environments>(scope, cmd::ENVIRONMENT_START, args).await
 }
 
 /// The window's own side of an environment, by its ID.
@@ -898,6 +911,14 @@ fn finish(
         // The command itself was answered, so `ask` logged no failure.
         log::warn!("{command}: {why}");
         reply = Err(why.clone());
+    }
+    // What the environment tests wait for, whatever words Luna has for it.
+    #[cfg(luna_test)]
+    match &reply {
+        Ok(_) => log::warn!("drive: {command} succeeded"),
+        Err(why) if super::held_from_outside(why) => log::warn!("drive: {command} failed, held by a process: {why}"),
+        Err(why) if super::held_by_work(why) => log::warn!("drive: {command} failed, held by sessions: {why}"),
+        Err(why) => log::warn!("drive: {command} failed: {why}"),
     }
     let removed = name.clone();
     let (outcome, rows) = match reply {

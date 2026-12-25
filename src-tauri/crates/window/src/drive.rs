@@ -272,7 +272,8 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     .iter()
                     .map(|p| {
                         let p = p.read(cx);
-                        format!("{} {:?} {:?} {:?} {:?}", p.id(), p.phase(), p.waiting(cx), p.cli_wait(cx), p.copy_said())
+                        let input = if p.takes_input() { "takes input" } else { "takes none" };
+                        format!("{} {:?} {:?} {:?} {input} {:?}", p.id(), p.phase(), p.waiting(cx), p.cli_wait(cx), p.copy_said())
                     })
                     .collect();
                 log::warn!("drive: terms {said:?}");

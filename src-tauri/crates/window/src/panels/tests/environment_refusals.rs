@@ -1,11 +1,12 @@
 //! A Stop refused as work runs in the environment: the page says why, once,
-//! for as long as it holds.
+//! for as long as it holds. And a Start of a row that is out of date.
 
 use super::*;
 use crate::Host;
 
 const BOX: char = 'b';
-const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
+const BUSY: &str = "This environment is in use. An open chat counts, even an idle one: end it with /exit. Let sign-ins, helpers, and removals finish. \
+     If Luna cannot open its chats, stop its container in Docker Desktop instead.";
 
 fn list(status: &str, docker: Option<&str>) -> Value {
     json!({
@@ -118,4 +119,48 @@ fn a_refusal_goes_as_something_else_is_asked_of_it(cx: &mut TestAppContext) {
     f.host.defer(cmd::ENVIRONMENT_STOP);
     stop(&mut f);
     assert!(whys(&mut f).is_empty());
+}
+
+/// `dev-box`, stopped as the page has it, asked to start; the list has moved on.
+fn started_late(cx: &mut TestAppContext) -> Fixture<'_> {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, list("Stopped", None));
+        host.defer(cmd::ENVIRONMENT_START);
+    });
+    f.environments();
+    let mut later = list("Stopped", None);
+    later["revision"] = 2.into();
+    later["environments"][0]["fingerprint"] = "later".into();
+    f.host.answer(cmd::ENVIRONMENT_LIST, later);
+    f.cx.update(|window, cx| assert!(super::super::drive("environment", "start dev-box", window, cx)));
+    f.cx.run_until_parked();
+    assert!(f.host.resolve(cmd::ENVIRONMENT_START, Err(crate::ENVIRONMENT_CHANGED.into())));
+    f.cx.run_until_parked();
+    f
+}
+
+#[gpui::test]
+fn a_start_goes_by_the_environment_as_it_is_now(cx: &mut TestAppContext) {
+    let mut f = started_late(cx);
+    let calls = f.calls(cmd::ENVIRONMENT_START);
+    let asked: Vec<_> = calls.iter().map(|args| (&args["expectedRevision"], &args["fingerprint"])).collect();
+    assert_eq!(asked, [(&json!(1), &json!("f")), (&json!(2), &json!("later"))]);
+    assert!(f.host.resolve(cmd::ENVIRONMENT_START, Ok(list("Running", None))));
+    f.cx.run_until_parked();
+    assert!(whys(&mut f).is_empty());
+}
+
+#[gpui::test]
+fn a_start_is_asked_again_once_and_only_of_what_changed(cx: &mut TestAppContext) {
+    let mut f = started_late(cx);
+    assert!(f.host.resolve(cmd::ENVIRONMENT_START, Err(crate::ENVIRONMENT_CHANGED.into())));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::ENVIRONMENT_START).len(), 2);
+    assert_eq!(whys(&mut f).len(), 1, "it is the person's again");
+
+    f.cx.update(|window, cx| assert!(super::super::drive("environment", "start dev-box", window, cx)));
+    f.cx.run_until_parked();
+    assert!(f.host.resolve(cmd::ENVIRONMENT_START, Err("No room.".into())));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::ENVIRONMENT_START).len(), 3, "another failure is not asked again");
 }

@@ -241,17 +241,22 @@ impl Driver {
         match replace(&engine, &mut store, image, bytes, &progress) {
             Ok(record) => Ok(record),
             Err(error) if store.entry.update.as_ref().is_some_and(|j| j.phase.verified()) => {
-                Err(format!("{error}. Choose Finish the update in Environments."))
+                Err(format!("{} Choose Finish the update in Environments.", sentence(&error)))
             }
             Err(error) => {
                 progress(Progress::Restoring);
                 match reconcile(&engine, &mut store) {
                     Ok(_) => Err(error),
-                    Err(restore) => Err(format!("{error}. Recovery is required: {restore}")),
+                    Err(restore) => Err(format!("{} Recovery is required: {restore}", sentence(&error))),
                 }
             }
         }
     }
+}
+
+/// `why` with one period at its end, whether it brings its own or not.
+fn sentence(why: &str) -> String {
+    format!("{}.", why.trim_end().trim_end_matches('.'))
 }
 
 fn check_new_update(old: &Entry) -> Result<(), String> {
@@ -322,8 +327,10 @@ fn replace(
             },
         ) {
             if control::maintenance_refused(&why) {
+                // Where this cannot be written, `reconcile` drops the journal
+                // or says why not: the refusal stays what is reported.
                 store.entry.update.as_mut().unwrap().phase = Phase::Planned;
-                store.save()?;
+                let _ = store.save();
             }
             return Err(why);
         }
@@ -418,11 +425,12 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecor
         return finish(engine, store);
     }
     let next = candidate(&old, journal);
-    if journal.phase == Phase::Stopping && engine.existing(&old)? != State::Stopped {
-        return Err(
-            "The previous stop was not confirmed. Wait for the container to stop, or check its work before stopping it in Docker Desktop."
-                .into(),
-        );
+    if journal.phase == Phase::Stopping {
+        // Nothing was made or removed yet, and a guest stops only while it is
+        // sealed and idle. So an original that still runs after a stop's own
+        // time was refused it, and only the journal has to go. One that stops
+        // meanwhile is started again below.
+        stops(engine, &old, || false)?;
     }
     if let Some(id) = discard_candidate(engine, &old, journal)? {
         store.entry.recovery = true;
@@ -691,13 +699,22 @@ fn stop_after(
     };
     // The verified guest init can close docker exec's connection before it
     // writes an answer. Its observed exit is authoritative, not CLI EOF.
-    let until = std::time::Instant::now() + Duration::from_secs(8);
+    if stops(engine, entry, || admitted.as_ref().is_err_and(|e| control::maintenance_refused(e)))? {
+        return Ok(());
+    }
+    admitted.and(Err("The idle environment did not stop.".into()))
+}
+
+/// Whether the environment's own container stops within the time a stop that
+/// its guest took needs, or before `refused` says that it took none.
+fn stops(engine: &Engine<'_>, entry: &Entry, refused: impl Fn() -> bool) -> Result<bool, String> {
+    let until = std::time::Instant::now() + Duration::from_secs(if cfg!(test) { 1 } else { 8 });
     loop {
         if engine.existing(entry)? == State::Stopped {
-            return Ok(());
+            return Ok(true);
         }
-        if admitted.as_ref().is_err_and(|e| control::maintenance_refused(e)) || std::time::Instant::now() >= until {
-            return admitted.and(Err("The idle environment did not stop.".into()));
+        if refused() || std::time::Instant::now() >= until {
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -10,6 +10,8 @@ const FOREIGN: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 thread_local! {
     static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// From this point on no journal is written (store.rs `NO_REPLACE`).
+    static UNWRITABLE_FROM: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 pub(in crate::environments::driver) fn interrupt_at(point: &'static str) {
@@ -17,6 +19,12 @@ pub(in crate::environments::driver) fn interrupt_at(point: &'static str) {
 }
 
 pub(super) fn crash_at_checkpoint(point: &str) {
+    UNWRITABLE_FROM.with(|p| {
+        if p.get() == Some(point) {
+            p.set(None);
+            crate::environments::store::NO_REPLACE.set(true);
+        }
+    });
     CRASH_AT.with(|p| {
         if p.get() == Some(point) {
             p.set(None);
@@ -37,6 +45,8 @@ enum Fault {
     BadHash,
     None,
     Busy,
+    /// Busy, and from then on no journal is written.
+    BusyUnwritable,
     Unreachable,
     Foreign,
     ForeignCandidate,
@@ -311,6 +321,10 @@ impl Fixture {
                 ["exec", "-u", "agent", OLD, _, "inspect"] => Err("inspection interrupted".into()),
                 ["exec", "-u", "agent", OLD, _, "relay-maintenance"] => match r.fault {
                     Fault::Busy => Err("luna relay: maintenance refused: work is still running".into()),
+                    Fault::BusyUnwritable => {
+                        crate::environments::store::NO_REPLACE.set(true);
+                        Err("luna relay: maintenance refused: work is still running".into())
+                    }
                     Fault::Unreachable => Err("luna relay: maintenance refused: no trusted guest core".into()),
                     _ => {
                         r.old = Some(false);
@@ -649,6 +663,86 @@ fn interruption_after_rollback_restart_does_not_stop_the_original_again() {
     assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
     assert!(f.saved().update.is_none());
     assert_eq!(f.actions(), actions);
+}
+
+/// What a last write that never succeeds leaves behind can be finished later.
+/// The write is refused here before it is tried (`NO_REPLACE`), so nothing
+/// waits: that Luna tries again while a program holds the file is store.rs's
+/// `a_registry_a_program_holds_open_is_written_once_it_lets_go`, on Windows.
+#[test]
+fn a_rollback_whose_last_write_fails_is_finished_later() {
+    let f = Fixture::new(Fault::Welcome);
+    let initial = f.saved();
+    UNWRITABLE_FROM.set(Some("after-rollback-start"));
+    let why = f.run().unwrap_err();
+    crate::environments::store::NO_REPLACE.set(false);
+    assert!(why.contains("Recovery is required: ") && !why.contains(".."), "{why}");
+
+    // The original runs again and its receipt stands; only the journal is left.
+    let left = f.saved();
+    assert_eq!(left.update.as_ref().unwrap().phase, Phase::RollingBack);
+    assert_eq!((&left.record.container_id, &left.volume_created), (&initial.record.container_id, &initial.volume_created));
+    assert_eq!(f.runtime.lock().unwrap().old, Some(true));
+    let actions = f.actions();
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), actions, "nothing is done in Docker a second time");
+}
+
+/// The guest refused the stop, and neither that nor the end of the update
+/// could be written: the original never stopped, so finishing the update only
+/// drops its journal.
+#[test]
+fn a_refused_stop_that_could_not_be_noted_is_finished_later() {
+    let f = Fixture::new(Fault::BusyUnwritable);
+    let why = f.run().unwrap_err();
+    crate::environments::store::NO_REPLACE.set(false);
+    assert!(why.contains("work is still running. Recovery is required: "), "{why}");
+    let left = f.saved().update.unwrap();
+    assert!(left.phase == Phase::Stopping && left.candidate.is_none());
+
+    assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    assert!(f.saved().update.is_none() && f.actions().is_empty());
+    assert_eq!(f.runtime.lock().unwrap().old, Some(true));
+}
+
+/// The stop was under way when Luna went: what stops while the recovery looks
+/// was running before, so it is started again.
+#[test]
+fn an_original_that_stops_during_the_recovery_is_started_again() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("after-stop");
+    f.runtime.lock().unwrap().old = Some(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            f.runtime.lock().unwrap().old = Some(false);
+        });
+        assert_eq!(f.recover().unwrap().container_id.as_deref(), Some(OLD));
+    });
+    assert!(f.saved().update.is_none());
+    assert_eq!(f.actions(), ["stop old", "start old"]);
+}
+
+/// A container that is not the original is not taken for one that still runs.
+#[test]
+fn a_recovery_of_an_unconfirmed_stop_checks_whose_container_runs() {
+    let f = Fixture::new(Fault::None);
+    f.interrupted("after-stop");
+    {
+        let mut r = f.runtime.lock().unwrap();
+        (r.old, r.fault) = (Some(true), Fault::WrongLabels);
+    }
+    assert!(f.recover().is_err());
+    assert_eq!(f.saved().update.unwrap().phase, Phase::Stopping);
+    assert_eq!(f.actions(), ["stop old"]);
+}
+
+#[test]
+fn an_error_ends_with_one_period_before_what_follows() {
+    for why in ["It failed", "It failed.", "It failed.\n"] {
+        assert_eq!(sentence(why), "It failed.");
+    }
 }
 
 #[test]
