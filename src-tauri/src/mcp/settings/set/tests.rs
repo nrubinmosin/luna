@@ -1,5 +1,8 @@
 use super::*;
+use crate::agents::operator::{answered, asks_for_test, open_for_test, operator_says, OPERATOR_WAIT, WAIT_FOR_TEST};
+use crate::agents::{forget, presenting, register};
 use crate::settings::OwnSettings;
+use std::time::Duration;
 
 /// A Luna of its own: accounts work and home of Claude Code, work of Codex,
 /// and the skills review and release.
@@ -20,8 +23,52 @@ fn own(name: &str, settings: Value) -> OwnSettings {
     own
 }
 
+fn set(caller: &str, changes: &Value) -> Result<Value, String> {
+    super::set(caller, changes, &|| false)
+}
+
+/// A person's chat that calls, as the hub has it. It runs unrestricted, which
+/// spares it no question.
+struct Chat {
+    id: &'static str,
+    _presenting: Box<dyn std::any::Any>,
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        forget(self.id);
+    }
+}
+
+fn starts(id: &str) -> String {
+    register(id, Provider::Claude, "", "", None, true, json!({ "permissionMode": "bypassPermissions" })).unwrap()
+}
+
+fn chat(id: &'static str) -> Chat {
+    let token = starts(id);
+    Chat { id, _presenting: Box::new(presenting(id, &token)) }
+}
+
+/// Does `then` in a thread of its own, once `id`'s question is up.
+fn once_asked(id: &'static str, then: impl FnOnce(&str) + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for _ in 0..1000 {
+            if let Some((question, _)) = open_for_test(id).pop() {
+                return then(&question);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{id} never asked");
+    })
+}
+
 fn change(name: &str, was: Value, value: Value) -> Value {
     json!({ "name": name, "was": was, "value": value })
+}
+
+/// How often the person was told that what they allowed was not made.
+fn not_made() -> usize {
+    crate::emit::sent_for_test("settings://not-made").len()
 }
 
 fn text(own: &OwnSettings) -> String {
@@ -30,8 +77,12 @@ fn text(own: &OwnSettings) -> String {
 
 /// Refused, with nothing saved: the words it is refused with.
 fn refused(own: &OwnSettings, changes: Value) -> String {
+    refused_to("chat", own, changes)
+}
+
+fn refused_to(caller: &str, own: &OwnSettings, changes: Value) -> String {
     let before = text(own);
-    let why = set("chat", &changes).expect_err(&changes.to_string());
+    let why = set(caller, &changes).expect_err(&changes.to_string());
     assert_eq!(text(own), before, "{changes}");
     why
 }
@@ -60,7 +111,7 @@ fn what_gives_nobody_more_is_set_at_once_and_all_of_it() {
     ]);
     let answer = set("chat", &changes).unwrap();
     assert!(sent() > before, "the open pages read again");
-    assert_eq!(answer["changes"].as_array().unwrap().len(), 7, "{answer}");
+    assert_eq!((answer["changes"].as_array().unwrap().len(), &answer["asked"]), (7, &json!(false)), "{answer}");
     assert_eq!(answer["changes"][3], json!({ "name": "maxHelpers", "was": 12, "value": 4 }));
     let s = crate::settings::get_checked().unwrap();
     assert!(!s.keep_awake && s.copy_on_select == CopyOnSelect::Account);
@@ -71,32 +122,264 @@ fn what_gives_nobody_more_is_set_at_once_and_all_of_it() {
     drop(own);
 }
 
-/// In whatever words, and beside whatever harmless change.
+/// In whatever words, and beside whatever harmless change: a no is a no to all
+/// of it, and so is a yes.
 #[test]
-fn what_gives_more_is_refused_and_nothing_beside_it_is_set() {
+fn what_gives_more_waits_for_a_click_on_the_whole_list() {
     let own = own("set-gives", library());
+    let chat = chat("set-gives");
     let accounts = json!(["claude", "codex/work", "!claude/home"]);
     let harmless = change("keepAwake", json!(true), json!(false));
-    for gives in [
-        change("maxHelpers", json!(12), json!(13)),
-        change("accounts/codex/work", json!(false), json!(true)),
+    let others = json!({ "words": "any other Codex account, there now or added later" });
+    for (gives, adds) in [
+        (change("maxHelpers", json!(12), json!(13)), json!([])),
+        (change("accounts/codex/work", json!(false), json!(true)), json!([])),
         // Looks like taking an entry away.
-        change("skills/review/accounts", accounts.clone(), json!(["claude", "codex/work"])),
-        change("skills/review/accounts", accounts.clone(), json!(["all", "!claude/home"])),
+        (change("skills/review/accounts", accounts.clone(), json!(["claude", "codex/work"])), json!([{ "name": "claude/home" }])),
+        (
+            change("skills/review/accounts", accounts.clone(), json!(["all", "!claude/home"])),
+            json!([others, { "words": "accounts of a CLI Luna learns later" }]),
+        ),
         // Gives one and takes another.
-        change("skills/review/accounts", accounts.clone(), json!(["claude/home"])),
-        change("skills/review/accounts", accounts.clone(), json!(["codex", "!claude/home"])),
+        (change("skills/review/accounts", accounts.clone(), json!(["claude/home"])), json!([{ "name": "claude/home" }])),
+        (change("skills/review/accounts", accounts.clone(), json!(["codex", "!claude/home"])), json!([others])),
     ] {
-        let why = refused(&own, json!([harmless, gives]));
-        assert!(why.contains("would give more than now") && why.contains("only the user does that, in"), "{why}");
-        assert!(!why.contains("keepAwake"), "{why}");
+        let said = operator_says(chat.id, false);
+        let why = refused_to(chat.id, &own, json!([harmless, gives]));
+        assert!(why.contains("the operator denied it") && why.contains("they can do it themselves in"), "{why}");
+        let shown = said.join().unwrap();
+        assert_eq!((&shown["kind"], &shown["reach"]), (&json!("settings"), &json!("settings")));
+        let list = shown["changes"].as_array().unwrap();
+        assert_eq!((list.len(), &list[0]["gives"], &list[1]["gives"]), (2, &json!(true), &json!(false)), "{shown}");
+        assert_eq!(list[0]["adds"], adds, "{shown}");
+        assert!(list[0]["lets"].is_string() && list[1]["lets"].is_null(), "{shown}");
+        assert_eq!(list[1]["setting"], "Stay awake while sessions work");
     }
-    // Lowered, the old number is a gift again.
-    set("chat", &json!([change("maxHelpers", json!(12), json!(4))])).unwrap();
-    assert!(refused(&own, json!([change("maxHelpers", json!(4), json!(12))])).contains("Settings → Helpers"));
-    set("chat", &json!([change("skills/release/roles", json!(["chat", "lead", "helper"]), json!(["chat"]))])).unwrap();
-    let back = change("skills/release/roles", json!(["chat"]), json!(["helper"]));
-    assert!(refused(&own, json!([back])).contains("in Library"));
+    let said = operator_says(chat.id, true);
+    let raise = change("maxHelpers", json!(12), json!(20));
+    let roles = change("skills/release/roles", json!(["chat", "lead", "helper"]), json!(["chat"]));
+    let answer = set(chat.id, &json!([harmless, raise, roles])).unwrap();
+    assert_eq!((&answer["asked"], answer["changes"].as_array().unwrap().len()), (&json!(true), 3));
+    let shown = said.join().unwrap();
+    assert_eq!((&shown["changes"][0]["was"], &shown["changes"][0]["value"]), (&json!("12"), &json!("20")));
+    assert_eq!(
+        (&shown["changes"][2]["item"], &shown["changes"][2]["drops"]),
+        (&json!("release"), &json!([{ "words": "leads" }, { "words": "helpers" }]))
+    );
+    let s = crate::settings::get_checked().unwrap();
+    assert_eq!((s.max_helpers, s.keep_awake), (20, false));
+    assert_eq!(s.library.audience.skills["release"].roles(), [Role::Chat]);
+}
+
+/// Lowered at once, the old number is a gift again; a role as well.
+#[test]
+fn nothing_taken_away_at_once_comes_back_without_a_click() {
+    let own = own("set-back", library());
+    let chat = chat("set-back");
+    let roles = |was: Value, value: Value| change("skills/release/roles", was, value);
+    let all = json!(["chat", "lead", "helper"]);
+    let lower = json!([change("maxHelpers", json!(12), json!(4)), roles(all.clone(), json!(["chat"]))]);
+    assert_eq!(set(chat.id, &lower).unwrap()["asked"], false);
+    for back in [change("maxHelpers", json!(4), json!(12)), roles(json!(["chat"]), all), roles(json!(["chat"]), json!(["helper"]))] {
+        let said = operator_says(chat.id, false);
+        refused_to(chat.id, &own, json!([back]));
+        said.join().unwrap();
+    }
+}
+
+#[test]
+fn no_answer_is_a_no() {
+    let own = own("set-silent", library());
+    let chat = chat("set-silent");
+    WAIT_FOR_TEST.set(Duration::from_millis(30));
+    let why = refused_to(chat.id, &own, json!([change("maxHelpers", json!(12), json!(20))]));
+    WAIT_FOR_TEST.set(OPERATOR_WAIT);
+    assert!(why.contains("did not answer") && why.contains("Settings → Helpers"), "{why}");
+}
+
+/// What the question is about goes from under it: it is taken back, and a yes
+/// that comes first is good for nothing.
+#[test]
+fn a_question_is_over_once_what_it_shows_is() {
+    let own = own("set-moves", library());
+    let chat = chat("set-moves");
+    let raise = json!([change("maxHelpers", json!(12), json!(20))]);
+    let (path, before) = (own.path(), text(&own));
+    let moved = [r#""maxHelpers":12"#, r#""agentBlockedAccounts":["#];
+    for (from, to) in [(moved[0], r#""maxHelpers":11"#), (moved[1], r#""agentSettings":false,"agentBlockedAccounts":["#)] {
+        assert!(before.contains(from), "{before}");
+        for yes in [false, true] {
+            let (path, now) = (path.clone(), before.replace(from, to));
+            let there = now.clone();
+            let changed = once_asked(chat.id, move |question| {
+                std::fs::write(path, now).unwrap();
+                if yes {
+                    let _ = answered(question, true);
+                }
+            });
+            set(chat.id, &raise).expect_err(to);
+            changed.join().unwrap();
+            assert_eq!(text(&own), there, "{to}, yes: {yes}");
+            own.write(&before);
+        }
+    }
+    // Started again, as a handover does: the token of the call is no longer
+    // the chat's.
+    let handed = once_asked(chat.id, move |question| {
+        starts("set-moves");
+        let _ = answered(question, true);
+    });
+    refused_to(chat.id, &own, raise.clone());
+    handed.join().unwrap();
+    // And the call given up on.
+    let chat = self::chat("set-canceled");
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = {
+        let gone = gone.clone();
+        once_asked(chat.id, move |question| {
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = answered(question, true);
+        })
+    };
+    super::set(chat.id, &raise, &|| gone.load(std::sync::atomic::Ordering::SeqCst)).unwrap_err();
+    cancel.join().unwrap();
+    assert_eq!(text(&own), before);
+}
+
+/// What happens once the yes is in, as the change is weighed and waits for the
+/// locks, counts as well.
+#[test]
+fn a_yes_is_good_for_nothing_once_its_call_or_its_chat_is_gone() {
+    let own = own("set-after", library());
+    let before = text(&own);
+    let raise = change("maxHelpers", json!(12), json!(20));
+    let open = change("skills/review/accounts", json!(["claude", "codex/work", "!claude/home"]), json!(["claude", "codex/work"]));
+    for changes in [json!([raise]), json!([raise, open])] {
+        for handed_over in [false, true] {
+            let chat = chat("set-after");
+            let was_up = std::cell::Cell::new(false);
+            let canceled = || {
+                if asks_for_test("set-after") {
+                    was_up.set(true);
+                } else if was_up.get() && handed_over {
+                    starts("set-after");
+                } else if was_up.get() {
+                    return true;
+                }
+                false
+            };
+            let said = operator_says(chat.id, true);
+            let told = not_made();
+            let why = super::set(chat.id, &changes, &canceled).unwrap_err();
+            said.join().unwrap();
+            assert!(not_made() > told, "the person hears that their yes changed nothing");
+            assert!(why.contains("the call was given up on"), "{why}");
+            assert_eq!(text(&own), before, "handed over: {handed_over}");
+        }
+    }
+}
+
+/// An account or a skill that comes or goes while the question is up.
+#[test]
+fn a_yes_does_not_reach_an_account_or_a_skill_that_came_or_went_meanwhile() {
+    let own = own("set-around", library());
+    let chat = chat("set-around");
+    let new = own.dir.join("accounts/openai/new");
+    let skill = own.dir.join("library/skills/review");
+    let gone = own.dir.join("accounts/openai/work");
+    let widen = change("skills/review/accounts", json!(["claude", "codex/work", "!claude/home"]), json!(["all"]));
+    let open = change("accounts/codex/work", json!(false), json!(true));
+    let cases: [(Value, Box<dyn FnOnce() + Send>, &str); 3] = [
+        (widen.clone(), Box::new(move || std::fs::create_dir(new).unwrap()), "no longer what the user was asked about"),
+        (widen, Box::new(move || std::fs::remove_dir_all(skill).unwrap()), "not a skill's accounts or roles"),
+        (open, Box::new(move || std::fs::remove_dir_all(gone).unwrap()), "Luna has no account"),
+    ];
+    for (change, meanwhile, says) in cases {
+        let moved = once_asked(chat.id, move |question| {
+            meanwhile();
+            answered(question, true).unwrap();
+        });
+        let why = refused_to(chat.id, &own, json!([change]));
+        moved.join().unwrap();
+        assert!(why.contains(says), "{why}");
+    }
+}
+
+/// What was weighed is what is saved: a change of the Library's settings in
+/// between, by the person or another chat, takes the yes with it.
+#[test]
+fn a_library_changed_between_the_look_and_the_save_refuses_the_list() {
+    let own = own("set-between", library());
+    let chat = chat("set-between");
+    let gives = change("skills/review/accounts", json!(["claude", "codex/work", "!claude/home"]), json!(["claude", "codex/work"]));
+    let takes = change("skills/review/accounts", json!(["claude", "codex/work", "!claude/home"]), json!(["codex/work"]));
+    let before = text(&own);
+    for (one, asks) in [(gives, true), (takes, false)] {
+        let (path, now) = (own.path(), before.replace(r#""release":["all"]"#, r#""release":["claude"]"#));
+        assert_ne!(now, before);
+        let there = now.clone();
+        MEANWHILE.set(Some(Box::new(move || std::fs::write(path, now).unwrap())));
+        let said = asks.then(|| operator_says(chat.id, true));
+        let why = set(chat.id, &json!([one])).unwrap_err();
+        assert!(why.contains("the Library's settings changed meanwhile"), "{why}");
+        assert_eq!(text(&own), there);
+        if let Some(said) = said {
+            said.join().unwrap();
+        }
+        own.write(&before);
+    }
+}
+
+/// An account is a folder somebody named: it stays an entry of its own.
+#[test]
+fn an_accounts_name_is_shown_apart_from_the_words_beside_it() {
+    let own = own("set-posing", library());
+    let chat = chat("set-posing");
+    let posing = "claude/x, not codex, no account";
+    std::fs::create_dir(own.dir.join("accounts/anthropic/x, not codex, no account")).unwrap();
+    let said = operator_says(chat.id, false);
+    let was = json!(["claude", "codex/work", "!claude/home"]);
+    refused_to(chat.id, &own, json!([change("skills/review/accounts", was, json!([posing, "codex", "!codex/work"]))]));
+    let shown = said.join().unwrap();
+    assert_eq!(
+        shown["changes"][0]["was"],
+        json!([{ "words": "every Claude Code account" }, { "name": "codex/work" }, { "words": "not", "name": "claude/home" }])
+    );
+    assert_eq!(
+        shown["changes"][0]["value"],
+        json!([{ "name": posing }, { "words": "every Codex account" }, { "words": "not", "name": "codex/work" }])
+    );
+}
+
+/// The yes is to the list as it was shown, whatever `make` is given later.
+#[test]
+fn a_yes_to_one_list_is_none_to_another() {
+    let own = own("set-other", library());
+    let asked: Vec<Asked> = serde_json::from_value(json!([change("maxHelpers", json!(12), json!(20))])).unwrap();
+    let (changes, around) = read(&asked).unwrap();
+    let mut s = crate::settings::get_checked().unwrap();
+    let mut wanted = checked(&s, &asked, &changes, &around).unwrap();
+    assert!(make(&mut s, &asked, &changes, &around, None).err().unwrap().contains("no longer what the user was asked"));
+    wanted[0].value = Said::Words("13".into());
+    assert!(make(&mut s, &asked, &changes, &around, Some(&wanted)).is_err());
+    assert_eq!(s.max_helpers, 12);
+    drop(own);
+}
+
+/// Two lists of one chat are not up beside each other.
+#[test]
+fn a_chat_has_one_question_about_settings_at_a_time() {
+    let own = own("set-two", library());
+    let chat = chat("set-two");
+    let second = once_asked(chat.id, |question| {
+        let wanted = open_for_test("set-two").remove(0).1;
+        assert_eq!(wanted["changes"].as_array().unwrap().len(), 1);
+        let why = ask_for_settings("set-two", Vec::new(), &|| true).unwrap_err();
+        assert!(why.contains("another change of yours waits"), "{why}");
+        answered(question, false).unwrap();
+    });
+    refused_to(chat.id, &own, json!([change("maxHelpers", json!(12), json!(20))]));
+    second.join().unwrap();
 }
 
 #[test]
@@ -183,7 +466,7 @@ fn the_switch_off_refuses_every_change() {
     let changes = json!([change("keepAwake", json!(true), json!(false))]);
     assert!(refused(&own, changes).contains("the user has turned this off"));
     let mut s = Settings { agent_settings: false, ..Settings::default() };
-    assert_eq!(make(&mut s, &[], &[], &Around::empty()).err().unwrap(), OFF);
+    assert_eq!(make(&mut s, &[], &[], &Around::empty(), None).err().unwrap(), OFF);
     own.write(OwnSettings::CUT);
     assert!(set("chat", &json!([change("keepAwake", json!(true), json!(false))])).unwrap_err().contains("cannot be read now"));
 }
@@ -193,7 +476,7 @@ fn the_log_has_who_what_and_the_value_before() {
     let made = |name: &str, was: Value, value: Value| Made { name: name.into(), was, value };
     let all = [made("maxHelpers", json!(12), json!(4)), made("keepAwake", json!(true), json!(true)), made("a", json!([]), json!(["b"]))];
     assert_eq!(
-        log_lines("chat-1", &all),
+        log_lines("chat-1", &all, "at once"),
         ["chat-1 set maxHelpers: 12 → 4 (1 of 3, at once)", "chat-1 set a: [] → [\"b\"] (3 of 3, at once)"],
         "one line a change, none for a value that was so already"
     );
@@ -276,6 +559,10 @@ fn roles_that_would_overfill_codexs_hide_list_are_the_users_to_set() {
         let before = text(&own);
         let why = set("chat", &ask(names)).err()?;
         assert_eq!(text(&own), before);
+        // Refused as well where the list would ask, and before it does.
+        let mut with_a_gift = ask(names);
+        with_a_gift.as_array_mut().unwrap().push(change("maxHelpers", json!(32), json!(40)));
+        assert_eq!(refused(&own, with_a_gift), why);
         Some(why)
     });
     let why = why.expect("sixty do not fit");

@@ -26,15 +26,25 @@ settings in one go, all or none. It can
 
 - keep the PC awake while sessions work, or not;
 - set copy on select and when helpers shorten a long conversation;
-- take away: allow fewer helpers, close an account to agents, give a skill to
-  fewer accounts or kinds of session.
+- allow more or fewer helpers in a chat, choose whether helpers and leads may
+  use an account, and choose the accounts and kinds of session that get a skill.
 
-What would give more it cannot do, whatever mode it runs in: more helpers, an
-account opened, a skill for one more account. That you do in Luna's window, as
-everything else there. If a setting has changed since the chat read it, the
-chat is told the new value and nothing is changed. An open page shows a chat's
-change at once, and `luna.log` has a line for each, with the chat, the value
-before and after.
+What takes away happens at once. **What gives anybody more asks you first**,
+whatever mode the chat runs in: more helpers, an account opened, a skill for one
+more account. Luna opens **Change Luna's settings?** with every change of the
+call in a list, those that give more on top: the value now and the one it would
+be, who gets it and who no longer does, and where it holds. **Allow all changes**
+opens once you have scrolled to the end; there is no choice within the list.
+**Deny**, closing the dialog, or no answer within two minutes changes nothing.
+So does a value that moves while you read. If another list comes up right after,
+the dialog says so, and its **Allow all changes** opens a few seconds later.
+Should changes you allowed not be made after all, a notice above the board tells
+you. If a setting has changed since the
+chat read it, the chat is told the new value and nothing is changed.
+
+An open page shows a chat's change at once, and `luna.log` has a line for each,
+with the chat, the value before and after, and whether you allowed it.
+Everything else you change in Luna's window yourself.
 
 Leads and environments have neither tool, and **Let chats read and change
 Luna's settings** in [Settings → Helpers](settings.md#helpers) turns both off,

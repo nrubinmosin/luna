@@ -504,6 +504,7 @@ pub(super) fn through_operator(
         from: need.child.from.clone(),
         account: Some(account.clone()),
         folder: Some(folder.clone()),
+        changes: Vec::new(),
     };
     let still = || !canceled() && stands(&reg().lock().unwrap_or_else(|e| e.into_inner()), caller);
     match operator::ask(question, &still) {

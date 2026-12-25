@@ -64,7 +64,7 @@ mod fit_tests;
 mod tests;
 
 pub use desktop::{Desktop, Request};
-pub use dialogs::approval::{HELPER_APPROVAL_BODY, HELPER_APPROVAL_TITLE};
+pub use dialogs::approval::approval_words;
 pub use dto::ThemePref;
 pub use environments::held_by_work;
 pub use host::{

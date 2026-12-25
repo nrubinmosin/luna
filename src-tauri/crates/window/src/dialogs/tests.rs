@@ -4753,6 +4753,7 @@ fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) 
     d.arm_approval();
     d.click("approval-allow");
     assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    assert!(d.drawn("approval-more"), "it says why Allow is closed");
     let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
     let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
     assert!(f32::from(scroll.max_offset().y) > 100., "it does not fit");
@@ -4763,8 +4764,95 @@ fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) 
     d.settle();
     view.update(d.cx, |_, cx| cx.notify());
     d.settle();
+    assert!(!d.drawn("approval-more"));
     d.click("approval-allow");
     assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+}
+
+/// A chat's changes are one question: read to the end, one click for all, and
+/// taken from This PC's core alone.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_chats_changes_to_the_settings_are_allowed_as_one_list(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(400.)));
+    let guest = attached_guest(&mut d);
+    let event = crate::event::HELPER_APPROVAL;
+    d.mailbox.scoped_event(guest.binding(), event, super::approval::settings_sample(), 1024, || true);
+    d.settle();
+    assert_eq!(d.name(), None, "no environment asks about This PC's settings");
+    d.mailbox.event(event, super::approval::settings_sample());
+    d.settle();
+    let notices = d.host.desktop.notices.lock().unwrap().clone();
+    assert!(format!("{notices:?}").contains("A chat wants to change Luna's settings"), "{notices:?}");
+    d.arm_approval();
+    d.click("approval-allow");
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "the last change is out of sight");
+    assert!(d.drawn("approval-more"), "and the dialog says to scroll to it");
+    let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
+    let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+    view.update(d.cx, |_, cx| {
+        scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    d.settle();
+    view.update(d.cx, |_, cx| cx.notify());
+    d.settle();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+}
+
+/// A list withdrawn as it was being read, and another in its place at once: a
+/// click meant for the first does not allow the second.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_list_in_place_of_one_that_was_being_read_opens_its_allow_later(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let list = |id: &str| {
+        let mut ask = super::approval::settings_sample();
+        ask["id"] = json!(id.repeat(32));
+        ask["question"]["changes"].as_array_mut().unwrap().truncate(1);
+        ask
+    };
+    d.mailbox.event(event, list("a"));
+    d.settle();
+    d.arm_approval();
+    assert!(!d.drawn("approval-after"));
+    d.mailbox.event(event, json!({ "id": "a".repeat(32) }));
+    d.mailbox.event(event, list("b"));
+    d.settle();
+    assert!(d.name() == Some("helper-approval") && d.drawn("approval-after"));
+    d.arm_approval();
+    d.click("approval-allow");
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "too soon for it");
+    d.cx.executor().advance_clock(super::approval::ARM_AFTER);
+    d.settle();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "b".repeat(32), "allow": true })]);
+}
+
+/// A yes covers the skill it names: a long name goes on over more lines, and
+/// none of it past the dialog's edge.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_long_name_in_a_request_about_settings_is_there_whole(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |_| {});
+    let mut ask = super::approval::settings_sample();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, ask.clone());
+    d.settle();
+    let short = d.cx.debug_bounds("approval-item").expect("the skill's name");
+    d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": "e".repeat(32) }));
+    d.settle();
+    ask["id"] = json!("f".repeat(32));
+    ask["question"]["changes"][0]["item"] = json!("release-notes-".repeat(18));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, ask);
+    d.settle();
+    let long = d.cx.debug_bounds("approval-item").expect("the skill's name");
+    let dialog = d.cx.debug_bounds("helper-approval").expect("the dialog");
+    assert!(long.size.height > short.size.height * 2., "{long:?} beside {short:?}");
+    assert!(long.left() > dialog.left() && long.right() < dialog.right(), "{long:?} in {dialog:?}");
 }
 
 /// Who asks and where stand below the request, and need not be read for it: at

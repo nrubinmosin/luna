@@ -291,10 +291,10 @@ mod tests {
             reg().lock().unwrap().spawns.remove(&request).and_then(|s| s.news).unwrap()
         };
         for (i, (folder, why)) in kept.iter().enumerate() {
-            let news = news_of(9_000_400 + i as u64, folder);
+            let news = news_of(9_000_500 + i as u64, folder);
             assert!(news.contains("never completed") && news.contains(&format!("it failed too: {why}")), "{folder}: {news}");
         }
-        let news = news_of(9_000_410, &own);
+        let news = news_of(9_000_510, &own);
         assert!(news.contains("it failed too") && !news.contains("it failed too: folder:"), "its own folder: {news}");
         forget("kf-caller");
     }

@@ -19,8 +19,9 @@ pub(super) use set::set;
 const WINDOW: &str = "window";
 /// By a chat too, at once (`luna_setting_set`).
 const NOW: &str = "now";
-/// By a chat only where nobody is given more by it.
-const LESS: &str = "now to take away, window to give";
+/// By a chat too, at once where nobody is given more by it, else once the
+/// person has said yes.
+const ASKS: &str = "now or asks";
 
 const OFF: &str =
     "the user has turned this off: Settings → Helpers → Let chats read and change Luna's settings. Ask them for what you need";
@@ -187,10 +188,10 @@ fn rows(settings: Settings, around: Around) -> Vec<Row> {
     let folders: Vec<Value> =
         folders.iter().map(|LibraryFolder { path, skills, slug: _ }| json!({ "path": path, "skills": skills })).collect();
     let row = |change: &'static str| move |name: &str, value: Value| Row { name: name.into(), value, change };
-    let (window, now, less) = (row(WINDOW), row(NOW), row(LESS));
+    let (window, now, asks) = (row(WINDOW), row(NOW), row(ASKS));
     let mut rows = vec![
         now("keepAwake", json!(keep_awake)),
-        less("maxHelpers", json!(helpers.max_helpers)),
+        asks("maxHelpers", json!(helpers.max_helpers)),
         now("delegateAutoCompactTokens", json!(helpers.delegate_auto_compact_tokens)),
         now("copyOnSelect", json!(copy_word(*copy_on_select))),
         window("waitingTexts", json!({ "on": waiting, "texts": texts })),
@@ -219,13 +220,13 @@ fn rows(settings: Settings, around: Around) -> Vec<Row> {
     rows.extend(around.clis.into_iter().map(|(p, value)| window(&format!("cli/{}", p.as_str()), value)));
     rows.extend(around.accounts.iter().map(|a| {
         let account = format!("{}/{}", a.provider.as_str(), a.name);
-        less(&format!("accounts/{account}"), json!(!agent_blocked_accounts.contains(&account)))
+        asks(&format!("accounts/{account}"), json!(!agent_blocked_accounts.contains(&account)))
     }));
     let reach = |of: &std::collections::BTreeMap<String, Vec<String>>, name: &str| json!(of.get(name).cloned().unwrap_or_default());
     for Item { skill, name, roles } in around.items {
         if skill {
-            rows.push(less(&format!("skills/{name}/accounts"), reach(skills, &name)));
-            rows.push(less(&format!("skills/{name}/roles"), roles));
+            rows.push(asks(&format!("skills/{name}/accounts"), reach(skills, &name)));
+            rows.push(asks(&format!("skills/{name}/roles"), roles));
         } else {
             rows.push(window(&format!("instructions/{name}"), json!({ "accounts": reach(instructions, &name), "roles": roles })));
         }
@@ -338,8 +339,8 @@ mod tests {
             let by = match row["name"].as_str().unwrap() {
                 "power" => "luna_power_set",
                 "keepAwake" | "delegateAutoCompactTokens" | "copyOnSelect" => NOW,
-                "maxHelpers" => LESS,
-                name if name.starts_with("accounts/") => LESS,
+                "maxHelpers" => ASKS,
+                name if name.starts_with("accounts/") => ASKS,
                 _ => WINDOW,
             };
             assert_eq!(row["change"], by, "{row}");

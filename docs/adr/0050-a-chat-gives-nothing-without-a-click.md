@@ -1,9 +1,6 @@
 # ADR-0050: A chat reads Luna's settings, and gives nothing without a click
 
-- **Status:** Accepted. Built in steps: there are `luna_settings_get`, the
-  switch, and `luna_setting_set` for what happens at once. Until the click (3)
-  is there, a change that would ask is refused and the rows say `now to take
-  away, window to give`
+- **Status:** Accepted
 - **Date:** 2026-12-25
 
 ## Context
@@ -87,7 +84,10 @@ is one request of the person's, so it is one call and one click.*
   yet is hidden from each session the settings do not give it to. Codex's list
   of hidden skills has room for some thirty: a change that would leave a skill
   a rule keeps out no room there is refused, with how many fit, and is the
-  person's to make in Library.
+  person's to make in Library. That weighs This PC's accounts, not an
+  environment's, and only skills a rule keeps out: a copy that merely waits to
+  be taken out comes last on the list, and may stay visible to a Codex session
+  that saw it before.
 - **All or none.** Every change is checked before any is made: its name, its
   value, its `was` and which way it goes. One that fails refuses the call, and
   the error names each that failed. If one of them asks, the whole call waits
@@ -141,7 +141,7 @@ what makes the next list hold.
   question's id.
 - **Through the switch** (5). It is a `window` row.
 - **Through a handover or a restart.** The caller's token and standing are
-  checked again after the click, before anything is saved.
+  checked again after the click, under the lock the list is saved under.
 
 ### 3. The click
 
@@ -151,16 +151,21 @@ the changes as a list, those that give more first and marked. Luna writes all of
 it, for each change:
 
 - the setting by its name in the window, from → to, with the accounts or roles
-  that are added and taken away spelled out;
-- what that lets happen ("Sessions of any chat may then start on claude/work");
+  that are added and taken away spelled out. The accounts are This PC's by name;
+  the others of a provider, an environment's own among them, are one entry. A
+  name stands in a box, whole, so that an account called like Luna's words is
+  not read as them;
+- what that lets happen ("Any chat or lead with Luna tools may then start helpers on this account");
 - for a skill, that a skill can bring permissions and commands of its own, with
   its name in the Library to read it there;
-- "Also in environments" where the value is shared with them.
+- where it holds: This PC, environments or both.
 
 The tool takes no reason from the chat. *A reason written by the one that asks
-argues for the yes; the chat gives it in its conversation.* **Allow 6 changes**
+argues for the yes; the chat gives it in its conversation.* **Allow all changes**
 opens once the list has been seen to its end, as now. There is no choice within
-it: a no is a no to all, and the chat can ask for fewer. A list too long to be
+it: a no is a no to all, and the chat can ask for fewer. A list that comes up
+soon after one that went while it was being read says so, and its Allow opens
+only after five seconds: a click meant for the first is not one for the second. A list too long to be
 shown whole is refused unseen, as other requests are. A chat has at most one such
 question open.
 
@@ -170,7 +175,12 @@ for later: *a yes given hours later meets settings that have moved, and Library
 Review keeps texts because a text is work that would be lost. Here the chat
 asks again.* The error tells the chat to say what it wanted and where in the
 window it is. The question is taken back if one of the values moves meanwhile, the call
-is canceled, the chat ends or the tools are turned off.
+is canceled, the chat ends or the tools are turned off. A yes is to the list as it
+was shown: under the lock what the changes come to is worked out once more, and
+anything else, an account made meanwhile that a wider list takes in too, is
+refused. The dialog has closed by then, so the window says that the changes the
+person allowed were not made (`settings://not-made`): the chat may keep it to
+itself.
 
 ### 4. Stale changes and the log
 

@@ -235,14 +235,19 @@ The Library holds the skills and instructions Luna gives its sessions. Read an i
   `names`: every row but the skills', and how many `skills` there are. `names` takes whole names
   and prefixes that end in `/`: `skills/`, `skills/<name>/`, `accounts/`, `instructions/`, `cli/`.
   `missing`: the prefixes that could not be read, and why.
-- `change` says who changes it. `now`: you, with `luna_setting_set`. `now to take away, window to
-  give`: you, if nobody gets or may do more by it: fewer helpers, an account closed to agents, a
-  skill for fewer accounts or roles. `window`: only the user, in Luna's Settings, Library or
-  Accounts, so say what to set and where. Else the tool named. Never edit `settings.json`.
+- `change` says who changes it. `now`: you, with `luna_setting_set`. `now or asks`: you too, at
+  once if nobody gets or may do more by it (fewer helpers, an account helpers may not use, a skill
+  for fewer accounts or roles), else once the user clicks Allow in Luna. `window`: only the user,
+  in Luna's Settings, Library or Accounts, so say what to set and where. Else the tool named.
+  Never edit `settings.json`.
 - `luna_setting_set` makes up to 20 changes, all or none. Change what the user asked for and nothing
-  else, and tell them each value before and after. `was` is the value as you read it; if it has
-  moved, nothing is changed and the error has it as it is now. A list is sent whole, in any order.
-  `left` in the answer: the settings are saved, but copies in the accounts are not all as they say.
+  else, and tell them each value before and after. One change that asks makes the whole list ask, so
+  put what belongs together in one call: it is one click. Say first in the chat what you are about
+  to set and why, as Luna's question does not. The call waits up to two minutes; a no, or no answer,
+  changes nothing: do not ask again unless the user says so. `was` is the value as you read it; if
+  it has moved, nothing is changed and the error has it as it is now. A list is sent whole, in any
+  order. `left` in the answer: the settings are saved, but copies in the accounts are not all as
+  they say.
 - Accounts are `all`, a provider (`claude`) or one account (`claude/work`); `!` before one leaves it
   out, so dropping `!claude/work` gives. Roles are `chat`, `lead` and `helper`. A folder with rules
   of its own (`folders`) can give a skill where its accounts do not.

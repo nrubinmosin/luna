@@ -31,18 +31,46 @@ pub(super) fn reaches(reach: &[String], a: &AccountInfo) -> bool {
     closeness(reach, a).is_some()
 }
 
-/// Whether `new` takes in an account that `old` does not, one added later or
-/// of another provider included. Of two reaches that `tidy_reach` lets
-/// through: an entry it refuses could stand for an account there is not.
-pub(crate) fn widens(old: &[String], new: &[String]) -> bool {
-    let has = |reach: &[String], entry: &str| reach.iter().any(|r| r == entry);
-    let named: Vec<(&str, &str)> = old.iter().chain(new).filter_map(|r| r.strip_prefix('!').unwrap_or(r).split_once('/')).collect();
-    let mut accounts = Provider::ALL.into_iter().flat_map(|p| {
-        let names = named.iter().filter(move |(q, _)| *q == p.as_str()).map(|(_, name)| *name);
+/// Whom a reach takes in, as `moves` counts them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// `provider/name`.
+    Account(String),
+    /// Every account of the provider's that is not named.
+    Others(Provider),
+    /// Those of a CLI there is none of yet.
+    Later,
+}
+
+/// Whom `new` takes in that `old` does not, and the other way about: of
+/// `accounts` and those either names, by name, and all others of a provider as
+/// one: those an environment has of its own, and the ones added later. Of two
+/// reaches that `tidy_reach` lets through: an entry it refuses could stand
+/// for an account there is not.
+pub(crate) fn moves(old: &[String], new: &[String], accounts: &[AccountInfo]) -> (Vec<Who>, Vec<Who>) {
+    let (mut gets, mut loses) = (Vec::new(), Vec::new());
+    let mut say = |before: bool, after: bool, who: Who| match (before, after) {
+        (false, true) => gets.push(who),
+        (true, false) => loses.push(who),
+        _ => {}
+    };
+    let named = |p: Provider| {
+        let entries = old.iter().chain(new).filter_map(|r| r.strip_prefix('!').unwrap_or(r).split_once('/'));
+        entries.filter(move |(q, _)| *q == p.as_str()).map(|(_, name)| name)
+    };
+    for p in Provider::ALL {
+        let known = accounts.iter().filter(|a| a.provider == p).map(|a| a.name.as_str());
+        for name in known.chain(named(p)).collect::<BTreeSet<_>>() {
+            let a = stand_in(p, name);
+            say(reaches(old, &a), reaches(new, &a), Who::Account(format!("{}/{name}", p.as_str())));
+        }
         // No name, which no entry has, stands for all the others.
-        names.chain([""]).map(move |name| stand_in(p, name))
-    });
-    has(new, ALL) && !has(old, ALL) || accounts.any(|a| reaches(new, &a) && !reaches(old, &a))
+        let other = stand_in(p, "");
+        say(reaches(old, &other), reaches(new, &other), Who::Others(p));
+    }
+    let all = |reach: &[String]| reach.iter().any(|r| r == ALL);
+    say(all(old), all(new), Who::Later);
+    (gets, loses)
 }
 
 /// Each entry `all`, a provider or `provider/account`, with exclusions
@@ -514,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_reach_widens_by_the_accounts_it_takes_in_and_not_by_its_entries() {
-        let widens = |old: &[&str], new: &[&str]| widens(&reach(old), &reach(new));
+        let widens = |old: &[&str], new: &[&str]| !moves(&reach(old), &reach(new), &[]).0.is_empty();
         for (old, new) in [
             (&["claude"][..], &["claude/work"][..]),
             (&["all"], &["claude", "codex/home"]),
@@ -543,6 +571,16 @@ mod tests {
         ] {
             assert!(widens(old, new), "{old:?} to {new:?} gives somebody more");
         }
+        let there = [stand_in(Provider::Claude, "home"), stand_in(Provider::Claude, "work"), stand_in(Provider::Codex, "main")];
+        let moves = |old: &[&str], new: &[&str]| moves(&reach(old), &reach(new), &there);
+        let account = |name: &str| Who::Account(name.into());
+        let others = Who::Others(Provider::Claude);
+        assert_eq!(moves(&["claude/work"], &["claude"]).0, [account("claude/home"), others.clone()]);
+        assert_eq!(
+            moves(&["claude", "!claude/work"], &["codex/main", "claude/work"]),
+            (vec![account("claude/work"), account("codex/main")], vec![account("claude/home"), others])
+        );
+        assert_eq!(moves(&["claude", "codex"], &["all"]).0, [Who::Later]);
     }
 
     #[test]

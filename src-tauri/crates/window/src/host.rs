@@ -493,6 +493,9 @@ pub mod event {
     /// A chat changed settings of This PC's (core mcp/settings/set.rs): null.
     /// An open page reads again, or its next click would send the old ones.
     pub const SETTINGS_CHANGED: &str = "settings://changed";
+    /// The person allowed a chat's changes of the settings, and none was made
+    /// (core mcp/settings/set.rs): null.
+    pub const SETTINGS_NOT_MADE: &str = "settings://not-made";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
     /// An environment said something new of the Library's hooks: `{ id }` (core
     /// library/hooks/places.rs).
@@ -541,6 +544,7 @@ pub mod event {
         LIBRARY_HOOKS_TOLD,
         LIBRARY_INCOMING,
         SETTINGS_CHANGED,
+        SETTINGS_NOT_MADE,
         LIBRARY_LAID_OUT,
         PTY_EXIT,
         PTY_INPUT_REFUSED,

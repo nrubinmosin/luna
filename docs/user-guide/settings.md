@@ -124,7 +124,7 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
   have Luna tools. On, as it starts, such a chat can look up how Luna is set:
   these pages, your accounts, trusted folders and who gets which skill, but no
   sign-in and no account's own settings file. It can change a few of them, and
-  never so that a session may do or gets more than before
+  what would let a session do or get more than before asks you first
   ([agents and tools](agents-and-tools.md)).
 
 ### Trusted folders

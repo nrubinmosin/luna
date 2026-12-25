@@ -214,6 +214,7 @@ pub(super) fn put_up(by: &str, id: &str, ask_id: &str, still: &dyn Fn() -> bool)
         from: ask.asker(),
         account: None,
         folder: crate::background::working_dir(id),
+        changes: Vec::new(),
     };
     operator::settle(question, Some((id.to_string(), ask_id.to_string())), still, &act)
 }

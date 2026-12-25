@@ -478,7 +478,9 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             crate::power::arm_for_agent(caller, a["action"].as_str().unwrap_or(""), a["quietSec"].as_u64(), a["drain"].as_bool())
         }),
         "luna_settings_get" => persons_chat_only(caller, name).and_then(|()| super::settings::get(&strings(&a["names"]))),
-        "luna_setting_set" => persons_chat_only(caller, name).and_then(|()| super::settings::set(caller, &a["changes"])),
+        "luna_setting_set" => {
+            persons_chat_only(caller, name).and_then(|()| super::settings::set(caller, &a["changes"], &|| this.canceled()))
+        }
         _ => Err(unknown_tool(caller, name)),
     };
     match out {

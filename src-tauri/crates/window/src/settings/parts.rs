@@ -113,7 +113,7 @@ fn compact_says(tokens: u32) -> String {
 
 fn agent_settings_say(on: bool) -> String {
     let text = if on {
-        "On: a chat with Luna tools can look up how Luna is set, and change it where that gives nobody more. The log has each change."
+        "On: a chat with Luna tools can look up how Luna is set, and change some of it. What gives anybody more asks you first. The log has each change."
     } else {
         "Off: chats have no tool that looks up or changes how Luna is set."
     };

@@ -62,7 +62,8 @@ impl Named {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Question {
     /// `spawn`: a helper that would run unrestricted. `answer`: a helper's
-    /// permission its parent wants allowed.
+    /// permission its parent wants allowed. `settings`: a chat's changes to
+    /// Luna's settings, `changes`, which alone say what a yes covers.
     pub(super) kind: &'static str,
     pub(super) session: Named,
     /// The mode the asking session runs in, and where that came from.
@@ -83,7 +84,59 @@ pub(super) struct Question {
     pub(super) account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) folder: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) changes: Vec<Wanted>,
 }
+
+/// One change of `settings`, in Luna's words but for the names in it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Wanted {
+    /// The setting as the window calls it, and whose it is: an account's or a
+    /// skill's name.
+    pub(crate) setting: &'static str,
+    pub(crate) item: Option<String>,
+    /// It lets somebody do or get more than now.
+    pub(crate) gives: bool,
+    pub(crate) was: Said,
+    pub(crate) value: Said,
+    /// Who gets it that does not now, and who no longer will.
+    pub(crate) adds: Vec<Entry>,
+    pub(crate) drops: Vec<Entry>,
+    /// What a yes lets happen, where it `gives`.
+    pub(crate) lets: Option<String>,
+    /// Where it holds.
+    pub(crate) place: &'static str,
+}
+
+/// One of a list: Luna's words, or a name somebody else chose, which the
+/// window draws in a box of its own, with what Luna says before it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Entry {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) words: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+}
+
+impl Entry {
+    pub(crate) fn words(words: impl Into<String>) -> Entry {
+        Entry { words: words.into(), name: None }
+    }
+
+    pub(crate) fn name(name: impl Into<String>) -> Entry {
+        Entry { words: String::new(), name: Some(name.into()) }
+    }
+}
+
+/// A setting's value: Luna's words, or a list with names in it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum Said {
+    Words(String),
+    Entries(Vec<Entry>),
+}
+
+const SETTINGS: &str = "settings";
 
 /// One thing a yes covers: an argument by its name, or a setting.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -110,6 +163,8 @@ pub(crate) enum Reach {
     PlanOver,
     /// The helper, for as long as it stays under the session that asked.
     Helper,
+    /// The settings asked for, until somebody sets them anew.
+    Settings,
 }
 
 /// All that a yes covers.
@@ -163,6 +218,8 @@ pub(super) enum Verdict {
     Withdrawn,
     /// Too many are up already: it was never shown.
     Full,
+    /// The chat has one about settings up already: it was never shown.
+    Another,
     /// All that a yes covers cannot be shown, and this is why: it was not
     /// shown.
     Unshown(&'static str),
@@ -180,6 +237,7 @@ impl Verdict {
             Verdict::Withdrawn => "the request to the operator was withdrawn: what it was about had changed".into(),
             Verdict::Unshown(why) => format!("the operator was not asked, as they cannot be shown all that a yes would cover: {why}"),
             Verdict::Full => "too many requests wait for the operator already, so this one was not shown; try again later".into(),
+            Verdict::Another => "another change of yours waits for the operator already, so this one was not shown".into(),
         }
     }
 }
@@ -246,6 +304,32 @@ pub(super) fn ask(question: Question, still: &dyn Fn() -> bool) -> Verdict {
     verdict
 }
 
+/// Puts a chat's `changes` to the operator, and waits. `still`: whether they
+/// stand as they are shown; that the chat is there and a person's, its token
+/// good, is looked at here.
+pub(crate) fn ask_for_settings(caller: &str, changes: Vec<Wanted>, still: &dyn Fn() -> bool) -> Result<(), String> {
+    let mode = crate::agents::authority::mode_of_session(caller);
+    let provider = crate::agents::provider_of(caller);
+    let question = Question {
+        kind: SETTINGS,
+        session: Named::of(caller),
+        session_mode: format!("{} ({})", mode.words, mode.from),
+        helper: None,
+        provider: provider.map_or("", |p| p.as_str()),
+        asks: String::new(),
+        details: Vec::new(),
+        reach: Reach::Settings,
+        from: String::new(),
+        account: None,
+        folder: None,
+        changes,
+    };
+    match ask(question, &|| crate::agents::still_persons_chat(caller) && still()) {
+        Verdict::Allowed => Ok(()),
+        verdict => Err(verdict.why()),
+    }
+}
+
 /// `ask`, for one request between all who need the answer `about` something:
 /// the first puts it up and, once it has ended, acts on it with `act`, still
 /// alone; whoever comes meanwhile waits for that and has the same outcome.
@@ -269,7 +353,12 @@ pub(super) fn settle(
             drop(all);
             return wait_on(&there, still);
         }
-        let mine = all.iter().filter(|p| p.question.session.id == question.session.id).count();
+        let by_it = || all.iter().filter(|p| p.question.session.id == question.session.id);
+        // Two lists of one chat would each be read beside the other's.
+        if kind == SETTINGS && by_it().any(|p| p.question.kind == SETTINGS) {
+            return (Verdict::Another, Ok(()));
+        }
+        let mine = by_it().count();
         if mine >= PER_CALLER || all.len() >= IN_ALL {
             return (Verdict::Full, Ok(()));
         }
@@ -280,7 +369,7 @@ pub(super) fn settle(
         Up(id)
     };
     crate::log::info("agents", &format!("{of}: {kind} put to the operator"));
-    notify_without_window();
+    notify_without_window(kind);
     let verdict = loop {
         if !still() {
             break Verdict::Withdrawn;
@@ -346,15 +435,12 @@ pub(crate) fn show_open() {
 /// With no window process up nobody shows the notification a window would
 /// (dialogs/approval.rs), so the core does. Its text is fixed: what an agent
 /// wrote belongs in the dialog. A container's core has no desktop.
-fn notify_without_window() {
+fn notify_without_window(kind: &str) {
     if cfg!(test) || crate::core_volume::root().is_some() || crate::coreproc::has_window() {
         return;
     }
-    let notice = crate::desktop::notify::Notice {
-        title: luna_window::HELPER_APPROVAL_TITLE.into(),
-        body: luna_window::HELPER_APPROVAL_BODY.into(),
-        ..Default::default()
-    };
+    let (title, body) = luna_window::approval_words(kind == SETTINGS);
+    let notice = crate::desktop::notify::Notice { title: title.into(), body: body.into(), ..Default::default() };
     if let Err(e) = crate::desktop::notify::show(notice) {
         crate::log::warn("agents", &format!("could not notify of a request to the operator: {e}"));
     }
@@ -368,6 +454,12 @@ pub(crate) fn open_for_test(session: &str) -> Vec<(String, serde_json::Value)> {
         .filter(|p| p.question.session.id == session && p.verdict.is_none())
         .map(|p| (p.id.clone(), serde_json::json!(p.question)))
         .collect()
+}
+
+/// Whether a request of `session` is not over yet, answered or not.
+#[cfg(test)]
+pub(crate) fn asks_for_test(session: &str) -> bool {
+    pending().0.lock().unwrap().iter().any(|p| p.question.session.id == session)
 }
 
 /// Answers the next request of `session` as the operator would, from a thread
@@ -403,6 +495,7 @@ mod tests {
             reach: Reach::Helper,
             account: None,
             folder: None,
+            changes: Vec::new(),
         }
     }
 

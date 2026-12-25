@@ -92,7 +92,9 @@ pub use read::{read, report_get, Message};
 pub use registry::set_task_for_test;
 #[cfg(test)]
 pub use registry::DEV_CALLER;
-pub(crate) use registry::{authenticated_mcp, mint, record_chat_launch, turn_exited, turn_starts, Standing};
+pub(crate) use registry::{
+    authenticated_mcp, mint, provider_of, record_chat_launch, still_persons_chat, turn_exited, turn_starts, Standing,
+};
 pub use registry::{
     caller_of, chat_name, chat_names, has_tools, in_scope, is_known, is_persons_chat, label, own_or_self, parent_of, presented, presenting,
     register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,

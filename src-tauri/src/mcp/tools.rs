@@ -301,13 +301,13 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         }));
         all.push(json!({
             "name":SETTINGS_GET,
-            "description":"Luna's settings on This PC: rows of name, value and change (now: luna_setting_set; window: only the user, in Luna; now to take away, window to give: either). Skills' accounts and roles, CLI versions and power too. names: only these, or a prefix.",
+            "description":"Luna's settings on This PC: rows of name, value and change (now, now or asks: luna_setting_set; window: only the user, in Luna). Skills' accounts and roles, CLI versions and power too. names: only these, or a prefix.",
             "inputSchema":s(json!({"names":strings}),&[]),"annotations":reads,"_meta":rare
         }));
         let value = json!({"anyOf":[{"type":"boolean"},{"type":"integer"},{"type":"string"},strings]});
         all.push(json!({
             "name":SETTING_SET,
-            "description":"Changes settings, all or none, at once. Only what the user asked for, and only rows whose change starts with now; one that would give more is refused. was: the value as you read it.",
+            "description":"Changes settings, all or none. Only what the user asked for. What gives nobody more happens at once; with one that does, the user is asked about the whole list and the call waits up to two minutes. was: the value as you read it.",
             "inputSchema":s(json!({"changes":{"type":"array","minItems":1,"maxItems":20,"items":
                 s(json!({"name":string,"was":value,"value":value}),&["name","was","value"])}}),&["changes"]),
             "annotations":acts,"_meta":rare

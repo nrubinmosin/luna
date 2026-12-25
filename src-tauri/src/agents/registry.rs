@@ -763,6 +763,17 @@ pub fn is_persons_chat(id: &str) -> bool {
     persons_chat_in(&reg().lock().unwrap_or_else(|e| e.into_inner()), id)
 }
 
+/// `is_persons_chat`, of a call whose token names it still (`stands`): asked
+/// again once a call has waited for the person.
+pub(crate) fn still_persons_chat(id: &str) -> bool {
+    let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    stands(&r, id) && persons_chat_in(&r, id)
+}
+
+pub(crate) fn provider_of(id: &str) -> Option<Provider> {
+    reg().lock().unwrap_or_else(|e| e.into_inner()).known.get(id).map(|k| k.provider)
+}
+
 /// What a helper hears when it reaches past the sessions under it.
 fn not_under_you(id: &str, verb: &str) -> String {
     format!(

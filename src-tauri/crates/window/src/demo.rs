@@ -474,7 +474,7 @@ impl Scene {
             "settings" => host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "off" })),
             "settings-helpers" => host.answer(
                 crate::panels::cmd::HELPER_SETTINGS,
-                json!({ "maxHelpers": 12, "min": 1, "max": 64, "delegateAutoCompactTokens": 400_000 }),
+                json!({ "maxHelpers": 12, "min": 1, "max": 64, "delegateAutoCompactTokens": 400_000, "agentSettings": true }),
             ),
             "settings-pc" => {
                 host.answer(crate::panels::cmd::GET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));

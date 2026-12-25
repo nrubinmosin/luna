@@ -204,6 +204,8 @@ pub struct DialogLayer {
     window: gpui::AnyWindowHandle,
     held: std::collections::VecDeque<held::Pending>,
     approvals: std::collections::VecDeque<approval::Pending>,
+    /// When a chat's list of changes went from under the person's eyes.
+    list_gone: Option<std::time::Instant>,
 }
 
 /// The window's layer, for whoever opens a dialog from outside its views.
@@ -259,6 +261,7 @@ impl DialogLayer {
             window: window.window_handle(),
             held: Default::default(),
             approvals: Default::default(),
+            list_gone: None,
         }
     }
 
@@ -854,6 +857,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     l.next_question(window, cx);
                 }),
                 "helper-approval" => layer.update(cx, |l, cx| {
+                    l.list_gone = (arg == "settings-after").then(std::time::Instant::now);
                     l.approvals.push_back(approval::example(arg, crate::host::Attachment::capture(&l.models.host)));
                     l.next_question(window, cx);
                 }),

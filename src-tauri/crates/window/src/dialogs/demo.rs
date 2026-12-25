@@ -313,6 +313,9 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-helper-approval-spawn", vec!["dialog helper-approval spawn"]),
         ("dialog-helper-approval-turn", vec!["dialog helper-approval turn"]),
         ("dialog-helper-approval-long", vec!["dialog helper-approval long"]),
+        ("dialog-helper-approval-settings", vec!["dialog helper-approval settings"]),
+        ("dialog-helper-approval-settings-after", vec!["dialog helper-approval settings-after"]),
+        ("dialog-helper-approval-settings-long", vec!["dialog helper-approval settings-long"]),
         ("dialog-new-chat-approval-waits", vec!["dialog new-chat", "dialog helper-approval"]),
     ]
 }

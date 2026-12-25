@@ -493,6 +493,7 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
             models.status.update(cx, |status, cx| status.read_blocked(cx));
             crate::panels::settings_changed(cx)
         }
+        event::SETTINGS_NOT_MADE if !models.host.session_paths().is_guest() => models.workspace.update(cx, |w, cx| w.changes_not_made(cx)),
         event::ENVIRONMENT_DELIVERY => match serde_json::from_value::<DeliveryChanged>(payload) {
             Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),
             Err(e) => log::warn!("{name}: {e}"),

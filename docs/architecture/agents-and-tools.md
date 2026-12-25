@@ -38,7 +38,7 @@ unrestricted from every other.
 | `agents/handover.rs` | a helper the person opens as a chat, handed over for good (`take_over`) |
 | `agents/answer.rs`, `wait.rs`, `list.rs` | `luna_session_answer`, `luna_session_wait`, `luna_session_list` |
 | `agents/authority.rs` | whether a session runs unrestricted (`lets_itself`), what a spawn comes to (`of_spawn`) and its refusal's words |
-| `agents/operator.rs` | a request to the operator: shown in the windows, waited for up to `OPERATOR_WAIT`, answered once |
+| `agents/operator.rs` | a request to the operator, about a helper or a chat's changes to Luna's settings: shown in the windows, waited for up to `OPERATOR_WAIT`, answered once |
 | `agents/escalate.rs` | a helper's permission no session above it may allow, put to the operator as it is held |
 | `agents/teardown.rs` | kill, delete, the person's guarded delete (`delete_by_user`, `at_stake`), `reap` (autoDelete), `forget` |
 | `agents/question.rs` | what a person's chat's last report asks of them, by its last line ([below](#what-a-report-asks-its-person)) |
@@ -164,7 +164,7 @@ their usual CLI settings.
 | `luna_session_answer` with `allow`, or on a CLI's own list | descendants only, whatever mode either runs in |
 | `luna_session_spawn` | a background helper in the mode it names or the effective default, never in, below or above the data dir (links resolved, a worktree's project folder checked too: `agents/admission.rs`); what a Codex one asks comes to its caller |
 | `luna_notification_send`, `luna_power_set` | a person's chat only (`persons_chat_only`): a helper's word reaches the person through the chat above it |
-| `luna_settings_get`, `luna_setting_set` | a person's chat on This PC only, while **Let chats read and change Luna's settings** is on (`mcp/settings.rs`, `mcp/settings/set.rs`, [ADR-0050](../adr/0050-a-chat-gives-nothing-without-a-click.md)). A call's changes are made all or none, by one write, each against the value the chat read; one that would give anybody more than now is refused, whoever calls. An open page of the window reads again (`settings://changed`) |
+| `luna_settings_get`, `luna_setting_set` | a person's chat on This PC only, while **Let chats read and change Luna's settings** is on (`mcp/settings.rs`, `mcp/settings/set.rs`, [ADR-0050](../adr/0050-a-chat-gives-nothing-without-a-click.md)). A call's changes are made all or none, by one write, each against the value the chat read; with one among them that gives anybody more than now, the whole list waits for the operator's yes, whoever calls (`agents/operator.rs` `ask_for_settings`), which is good for the list as it was shown and no other. An open page of the window reads again (`settings://changed`) |
 
 Every descendant is a background helper: a chat the window runs has no parent,
 so no agent interrupts, stops, deletes or approves for it.
@@ -539,6 +539,8 @@ held, and held modes are not compared
   taken back with the id alone. The answer is the window command
   `helper_approval_answer`, taken once. The wait is on the MCP request's
   thread or the watcher's, with no lock held and outside power admission. A
+  chat's changes to Luna's settings go the same way as `changes`, in place of
+  `details`: from This PC's core alone, one list of a chat at a time. A
   session may have 4 open and a core 16; past that a spawn is refused unseen
   and a watched ask waits for room, 120 s at most, then is denied. Each core counts its own, a Docker
   environment's apart from This PC's. With no window process This PC's core

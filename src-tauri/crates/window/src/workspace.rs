@@ -467,6 +467,9 @@ pub struct Workspace {
     /// Why the orphan line's last Adopt listed nothing (`say_orphan`), until
     /// dismissed.
     orphan_note: Option<String>,
+    /// What the person allowed a chat to change was not changed
+    /// (`event::SETTINGS_NOT_MADE`), until dismissed.
+    not_made: bool,
     /// Chats off the list whose delete is pending or lost its reply. Keep
     /// their IDs for orphan scans and their names for worktree-removal notices.
     deleting: HashMap<String, DeletingChat>,
@@ -645,6 +648,7 @@ impl Workspace {
             gsync_offer: None,
             gsync_later: false,
             orphan_note: None,
+            not_made: false,
             deleting: HashMap::new(),
             delete_errors: Vec::new(),
             selector_error: None,
@@ -989,6 +993,10 @@ impl Workspace {
         if let Some(text) = &self.orphan_note {
             out.push(n("orphan", text.clone(), false, true));
         }
+        if self.not_made {
+            let text = "The changes you allowed were not made, and nothing in Luna's settings was changed by them.";
+            out.push(n("not-made", text.into(), false, true));
+        }
         if let Some(why) = &self.selector_error {
             out.push(n("selectors", why.clone(), false, true));
         }
@@ -1311,6 +1319,11 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn changes_not_made(&mut self, cx: &mut Context<Self>) {
+        self.not_made = true;
+        cx.notify();
+    }
+
     /// The account an orphan runs on, by its path, among those Luna lists
     /// for its CLI: the one its chat's pane can start on. None where none
     /// is, or the list has not come.
@@ -1401,6 +1414,7 @@ impl Workspace {
             "aside" => self.notices.aside = None,
             "gpu" => self.gpu_hint = None,
             "orphan" => self.orphan_note = None,
+            "not-made" => self.not_made = false,
             "delete" => self.delete_errors.clear(),
             "selectors" => self.selector_error = None,
             "import" => return self.dismiss_notice(cx),
@@ -2861,11 +2875,11 @@ impl Workspace {
             .collect()
     }
 
-    /// The notification of a core's request about a helper
+    /// The notification of a core's request to the person
     /// (dialogs/approval.rs), which shows with the window hidden to the tray.
     /// A guest's has a budget of its own, so that a chat's wait told just
     /// before does not use it up.
-    pub(crate) fn approval_notice(&mut self, cx: &App) {
+    pub(crate) fn approval_notice(&mut self, settings: bool, cx: &App) {
         if self.host.session_paths().is_guest() {
             let now = cx.background_executor().now();
             if self.last_guest_approval.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
@@ -2873,7 +2887,8 @@ impl Workspace {
             }
             self.last_guest_approval = Some(now);
         }
-        self.show_notice(crate::HELPER_APPROVAL_TITLE.into(), crate::HELPER_APPROVAL_BODY.into(), None, cx);
+        let (title, body) = crate::approval_words(settings);
+        self.show_notice(title.into(), body.into(), None, cx);
     }
 
     fn show_notice(&self, title: String, body: String, chat_id: Option<String>, cx: &App) {

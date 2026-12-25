@@ -276,6 +276,7 @@ mod tests {
             event::LIBRARY_HOOKS_TOLD,
             event::LIBRARY_INCOMING,
             event::SETTINGS_CHANGED,
+            event::SETTINGS_NOT_MADE,
             event::NOTIFY,
             event::START_OVER,
             event::STATE_SAVED,

@@ -1192,6 +1192,17 @@ fn adoption_reports_the_shared_board_read_error(cx: &mut TestAppContext) {
     });
 }
 
+/// The dialog went as if the changes were made.
+#[gpui::test]
+fn what_the_person_allowed_and_was_not_made_is_said_until_dismissed(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    assert_eq!(w.notice_of("not-made"), None);
+    w.event(event::SETTINGS_NOT_MADE, Value::Null);
+    assert!(w.notice_of("not-made").is_some_and(|says| says.contains("were not made")));
+    w.ws(|w, cx| w.dismiss("not-made", cx));
+    assert_eq!(w.notice_of("not-made"), None);
+}
+
 #[gpui::test]
 fn guest_toasts_have_a_per_target_cooldown_and_plain_bounded_titles(cx: &mut TestAppContext) {
     let mut w = chats(cx, 1);
