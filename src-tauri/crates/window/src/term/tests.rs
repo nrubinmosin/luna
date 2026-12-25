@@ -774,6 +774,41 @@ fn a_guest_panes_file_links_are_read_by_the_guest(cx: &mut TestAppContext) {
     assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
 }
 
+/// The strip follows the link under a resting pointer though the text and its
+/// style stay the same, and a click opens what the strip shows.
+#[gpui::test]
+fn the_link_strip_follows_a_target_that_changes_under_the_same_text(cx: &mut TestAppContext) {
+    let root = if cfg!(windows) { "C:/work" } else { "/work" };
+    let slash = if cfg!(windows) { "/" } else { "" };
+    let linked = |name: &str| format!("\x1b[H\x1b]8;;file://{slash}{root}/{name}\x07notes\x1b]8;;\x07");
+    let mut p = open(cx);
+    let modifiers = link_modifier();
+    p.host.answer(cmd::READ_TEXT_FILE, json!({"text": "notes"}));
+    p.output(linked("a.txt").as_bytes());
+    let position = p.at(2., 0.);
+    p.cx.simulate_event(gpui::MouseMoveEvent { position, modifiers, pressed_button: None });
+    p.cx.run_until_parked();
+    let strip = |p: &mut Pane<'_>| p.view.read_with(p.cx, |v, _| v.drawn.borrow().link.clone());
+    // Another target, the link taken off, and one put on again.
+    for (output, file) in [(linked("b.txt"), Some("b.txt")), ("\x1b[Hnotes".to_owned(), None), (linked("c.txt"), Some("c.txt"))] {
+        p.output(output.as_bytes());
+        let shown = strip(&mut p);
+        assert_eq!(shown.is_some(), file.is_some(), "{file:?}: {shown:?}");
+        let before = p.host.calls_of(cmd::READ_TEXT_FILE).len();
+        p.cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        p.cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+        p.cx.run_until_parked();
+        let opened = p.host.calls_of(cmd::READ_TEXT_FILE).split_off(before);
+        let Some(file) = file else {
+            assert!(opened.is_empty(), "{opened:?}");
+            continue;
+        };
+        let path: PathBuf = std::path::Path::new(&format!("{root}/{file}")).components().collect();
+        assert_eq!(opened, vec![json!({ "path": path })]);
+        assert!(shown.unwrap().ends_with(file));
+    }
+}
+
 fn link_modifier() -> Modifiers {
     if cfg!(target_os = "macos") {
         Modifiers { platform: true, ..Modifiers::none() }
@@ -2530,6 +2565,25 @@ fn a_synchronized_update_past_its_bound_is_drawn_without_its_end(cx: &mut TestAp
     big.extend(std::iter::repeat_n(b'y', super::parser::SYNC_MAX + 8192));
     p.output(&big);
     assert!(p.shows("yyyy"), "drawn past the bound without its end");
+}
+
+/// Until the frame that is owed has read the grid, output is not compared,
+/// not even output that puts the screen back as the last frame shows it.
+#[gpui::test]
+fn output_is_not_compared_while_a_frame_is_owed(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"one");
+    let view = p.view.clone();
+    p.cx.update(|window, cx| {
+        view.update(cx, |pane, cx| {
+            for text in [b"\rtwo", b"\rone"] {
+                pane.parser().feed(text);
+                pane.parser().settle();
+                pane.on_msgs(vec![super::parser::UiMsg::Wake], window, cx);
+                assert!(pane.drawn.borrow().owed);
+            }
+        });
+    });
 }
 
 #[gpui::test]

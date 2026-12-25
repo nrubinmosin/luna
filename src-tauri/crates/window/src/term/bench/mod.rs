@@ -23,6 +23,10 @@
 #![cfg_attr(not(feature = "shots"), allow(dead_code))]
 
 pub mod feed;
+#[cfg(feature = "shots")]
+pub mod frames;
+#[cfg(feature = "shots")]
+pub mod load;
 
 #[cfg(feature = "shots")]
 use super::TermPane;
@@ -329,7 +333,8 @@ pub async fn run(
     let stats = std::rc::Rc::new(std::cell::RefCell::new(FrameStats::new(probe.clone())));
     let term = pane.update(cx, |p, cx| {
         p.bench = Some(stats.clone());
-        p.parser().set_probe(probe.clone());
+        let probe = probe.clone();
+        p.parser().on_parsed(move |n| probe.parsed(n));
         cx.notify();
         p.parser().term.clone()
     });

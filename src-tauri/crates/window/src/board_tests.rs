@@ -1407,6 +1407,12 @@ impl W<'_> {
         self.view.read_with(self.cx, |v, cx| v.board.read(cx).terminal_of(id).map(|t| t.entity_id()))
     }
 
+    /// Everything chat `id`'s session wrote is parsed, and drawn if it is shown.
+    fn settle(&mut self, id: &str) {
+        self.view.read_with(self.cx, |v, cx| v.board.read(cx).terminal_of(id).unwrap().read(cx).parser().settle());
+        self.cx.run_until_parked();
+    }
+
     fn focus(&mut self, id: &str) {
         let board = self.view.read_with(self.cx, |v, _| v.board.clone());
         let id = id.to_owned();
@@ -2205,6 +2211,78 @@ fn a_restart_resumes_the_session_as_it_is_now_and_lets_hidden_ones_go(cx: &mut T
     assert_eq!(last["resume"], "s-now");
     assert_eq!(w.host.calls_of(cmd::ENSURE_CODEX_SESSION).len(), codex_starts, "the hidden one is not started");
     assert!(w.terminal_of("c-codex").is_none(), "and let go");
+}
+
+/// Output of a chat kept warm off the board is parsed and draws no frame:
+/// the board used to draw for it as for a pane of its own.
+#[gpui::test]
+fn output_of_a_chat_off_the_board_draws_nothing(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 4);
+    // Each layout has seats of its own.
+    w.ws(|w, cx| {
+        w.set_layout(1, cx);
+        w.put(0, "c-parser", cx);
+    });
+    let frames = |w: &mut W<'_>| w.view.read_with(w.cx, |v, cx| v.title_bar.read(cx).controls.painted.get());
+    let before = frames(&mut w);
+    let hidden = ["c-codex", "c-notes", "c-old"];
+    for id in hidden.into_iter().cycle().take(30) {
+        assert!(w.host.output(id, b"\r\nstill at work"), "{id} is warm");
+        w.settle(id);
+    }
+    assert_eq!(frames(&mut w), before);
+    // On the board again, it shows what it was sent meanwhile.
+    w.ws(|w, cx| w.set_layout(4, cx));
+    let shown = frames(&mut w);
+    assert!(shown > before);
+    assert!(w.host.output("c-codex", b"\r\nstill at work"));
+    w.settle("c-codex");
+    assert_eq!(frames(&mut w), shown + 1);
+}
+
+/// Output that leaves the screen as it was draws no frame either: a CLI at
+/// work animates its window title, and hides and shows the cursor.
+#[gpui::test]
+fn output_that_changes_nothing_on_screen_draws_nothing(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 4);
+    let frames = |w: &mut W<'_>| w.view.read_with(w.cx, |v, cx| v.title_bar.read(cx).controls.painted.get());
+    assert!(w.host.output("c-codex", b"at work"));
+    w.settle("c-codex");
+    let before = frames(&mut w);
+    for title in ["* At work", "+ At work"] {
+        assert!(w.host.output("c-codex", format!("\x1b]0;{title}\x07\x1b[?25l\x1b[?25h\x1b[1;1Hat work").as_bytes()));
+        w.settle("c-codex");
+    }
+    assert_eq!(frames(&mut w), before);
+    // A move of the cursor alone shows.
+    assert!(w.host.output("c-codex", b"\x1b[1;1H"));
+    w.settle("c-codex");
+    assert_eq!(frames(&mut w), before + 1);
+}
+
+/// The whole board draws for one pane's output, but only the rows that
+/// changed are shaped anew: none in the other panes.
+#[gpui::test]
+fn one_panes_output_shapes_only_the_rows_it_changed(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 4);
+    let all = ["c-parser", "c-codex", "c-notes", "c-old"];
+    for id in all {
+        assert!(w.host.output(id, b"\x1b[2J\x1b[Hone\r\ntwo\r\nthree"));
+        w.settle(id);
+    }
+    let shaped = |w: &mut W<'_>| {
+        w.view.read_with(w.cx, |v, cx| {
+            let board = v.board.read(cx);
+            all.map(|id| board.terminal_of(id).unwrap().read(cx).drawn.borrow().shaped)
+        })
+    };
+    let before = shaped(&mut w);
+    for glyph in ["*", "+", "."] {
+        assert!(w.host.output("c-codex", format!("\x1b7\x1b[2;1H{glyph}\x1b8").as_bytes()));
+        w.settle("c-codex");
+    }
+    let after = shaped(&mut w);
+    assert_eq!(std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]), [0, 3, 0, 0]);
 }
 
 /// An exit of a spawn before the one the pane runs rests nothing.
@@ -3230,6 +3308,59 @@ mod clicks {
         assert_eq!(w.state().current().splits(), Splits::default());
         w.ws(|w, cx| w.set_layout(4, cx));
         assert_eq!(w.state().current().splits(), Splits::default(), "every layout's");
+    }
+
+    /// The rows a pane keeps as drawn are those it draws from nothing,
+    /// whatever changed on it since: its text, selection, place, theme or
+    /// scale.
+    #[gpui::test]
+    fn rows_kept_as_drawn_are_the_rows_drawn_from_nothing(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let pane = |w: &mut W<'_>| w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_of("c-parser").unwrap());
+        let rows = |w: &mut W<'_>| pane(w).read_with(w.cx, |p, _| p.drawn.borrow().rows());
+        let text = "\x1b[2J\x1b[Hplain \x1b[1;31mbold red\x1b[0m \u{754c}e\u{301}\r\n\x1b[4munder\x1b[4:3mwavy\x1b[0m \u{256d}\u{2500}\u{2573}\u{2588}\r\nlast";
+        assert!(w.host.output("c-parser", text.as_bytes()));
+        w.settle("c-parser");
+        let at = |w: &mut W<'_>, col: f32| {
+            let g = pane(w).read_with(w.cx, |p, _| p.geom());
+            gpui::point(g.origin.x + g.cell_w * col, g.origin.y + g.line_h * 0.5)
+        };
+        type Change<'a> = (&'static str, &'a dyn Fn(&mut W<'_>));
+        let changes: [Change<'_>; 6] = [
+            ("text", &|w| {
+                assert!(w.host.output("c-parser", b"\x1b[3;1Hother"));
+                w.settle("c-parser");
+            }),
+            ("a selection", &|w| {
+                let (from, to) = (at(w, 0.2), at(w, 8.8));
+                drag(w, Some(from), &[to]);
+                let_go(w, to);
+            }),
+            ("another place", &|w| w.ws(|w, cx| w.put(1, "c-parser", cx))),
+            ("the selection gone", &|w| {
+                let there = at(w, 3.5);
+                drag(w, Some(there), &[]);
+                let_go(w, there);
+            }),
+            ("another theme", &|w| {
+                w.cx.update(|_, cx| w.models.cycle_theme(cx));
+                w.cx.run_until_parked();
+            }),
+            ("another scale", &|w| w.ws(|w, cx| w.set_ui_scale(125, cx))),
+        ];
+        let mut last = rows(&mut w);
+        for (what, change) in changes {
+            change(&mut w);
+            let kept = rows(&mut w);
+            assert_ne!(kept, last, "{what} shows");
+            pane(&mut w).update(w.cx, |p, cx| {
+                p.drawn.take();
+                cx.notify();
+            });
+            w.cx.run_until_parked();
+            assert_eq!(rows(&mut w), kept, "{what}");
+            last = kept;
+        }
     }
 
     /// The copy key's grant in an environment's pane is for the press

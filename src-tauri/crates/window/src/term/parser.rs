@@ -4,10 +4,12 @@
 //!
 //! The `Term` sits behind alacritty's FairMutex. The parser takes it for at
 //! most `PARSE_CHUNK` bytes at a time and lets go between chunks; the window's
-//! thread takes it only to resize and to copy the viewport out (element.rs),
-//! so a burst of output costs a frame a wait of one chunk's parse at most,
-//! never the parsing itself. Once it has parsed, the parser wakes the pane,
-//! once until the pane has drawn: an idle session wakes nothing.
+//! thread takes it to resize and to copy the viewport out (element.rs), for a
+//! frame and, while none is owed, for a wake, to see whether anything on
+//! screen changed. So a burst of output costs either a wait of one chunk's
+//! parse at most, never the parsing itself. Once it has parsed, the parser
+//! wakes the pane, once until the pane has taken the wake: an idle session
+//! wakes nothing.
 //!
 //! Until the session's start has answered, the sink holds what comes. A core
 //! that numbers its output (each chunk's text offset) answers with the offset
@@ -570,10 +572,11 @@ impl Parser {
         )
     }
 
-    /// The bench's probe, told of every parse from now on.
+    /// Tells `f` the length of every chunk parsed from now on (the benches).
+    /// The first given stays.
     #[cfg(feature = "shots")]
-    pub fn set_probe(&self, probe: Arc<super::bench::Probe>) {
-        let _ = self.on_parsed.set(Box::new(move |n| probe.parsed(n)));
+    pub fn on_parsed(&self, f: impl Fn(usize) + Send + Sync + 'static) {
+        let _ = self.on_parsed.set(Box::new(f));
     }
 
     pub fn sink(&self) -> Arc<Sink> {

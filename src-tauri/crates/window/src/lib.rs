@@ -72,7 +72,7 @@ pub use host::{
 };
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
 #[cfg(feature = "shots")]
-pub use shots::{bench, run as shots};
+pub use shots::{bench, load, run as shots};
 pub use term::SessionSpec;
 pub use term::paste::Provider;
 

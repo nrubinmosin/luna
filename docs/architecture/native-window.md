@@ -1405,11 +1405,32 @@ by two threads:
 - The window's thread takes the lock once a frame, in the element's prepaint
   (`element.rs`): to resize the grid to the cells that fit and to copy the
   viewport out with its colors resolved; everything after works on the copy.
+  It takes it for a wake too, to compare the viewport with the last frame's
+  copy, but only while no frame is owed: a flood that changes the screen is
+  compared once a frame. One that changes nothing owes none, and is compared
+  for each wake.
   Input takes it briefly too (the mode, the selection, the scroll position).
 
 So a burst costs a frame a wait of one chunk's parse at most, never the
 parsing, and an idle session wakes nothing: the cursor is steady and nothing
-else moves, so no timer runs and an idle pane draws no frame.
+else moves, so no timer runs and an idle pane draws no frame. Output of a chat
+off the board (one kept warm, board.rs `WARM`) is parsed and asks for no frame
+(`on_msgs`).
+
+**What a frame costs.** One pane's output draws the whole board: gpui reuses no
+cached view inside one that draws again, so a cache for each terminal would
+never be used. Output that leaves the screen as it was (a window title a CLI
+animates, the cursor hidden and shown again) asks for no frame: the pane
+compares its grid with what it last drew (`Drawn::shows`). A link's target is
+not in the grid's copy, so while Ctrl is held over the pane its output always
+draws. In a frame, two
+things keep the other panes cheap. Each row keeps the glyphs
+and shapes it was drawn with (`element.rs` `Drawn`), so only rows whose cells
+changed are shaped again. And the grid's fills are painted as one layer and its
+glyphs as another: outside a layer, gpui places every glyph by what it
+overlaps, which was half of a frame's time. Curves and diagonals stay outside:
+gpui takes the paths of a layer for apart and blends the edges of two that
+touch twice.
 
 **File links.** While Ctrl (Cmd on macOS) is held, prepaint looks for a file
 reference under the pointer in the same grid snapshot it draws. It accepts
@@ -2823,6 +2844,13 @@ session's output, every 16 ms from a thread of its own, its frames timed
 (render start to paint end), the latency from parse to frame and to the pane
 taking the parser's wake, the frame's lock wait and hold, and the grid's
 checksum against a Term fed the same bytes headless. It is in the harness only, never in the app's exe.
+
+`luna-window-shots --load SECS OUT.json` is the load bench (`term/bench/load.rs`):
+the demo's four chats in one window, those of a scenario writing as a CLI's
+spinner does. It counts the frames and presents, and the window thread's own
+cycles by part of a frame (`term/bench/frames.rs`: the terminals' render, copy,
+build and paint, gpui's own share, the upload, the present), marked where each
+part begins and ends. The marks are in the harness only.
 
 ## Tests
 

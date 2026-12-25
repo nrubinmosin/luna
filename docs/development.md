@@ -328,6 +328,15 @@ takes and writes its frame times, latencies, lock waits and the grid's
 checksum against a headless replay (architecture/native-window.md,
 "Screenshots").
 
+`test-build/luna-window-shots.exe --load 2 test-build/load.json` measures what
+the window costs while chats work: idle, one pane, four, chats off the board,
+streaming, a flood of output, typing, minimized and on another virtual desktop,
+2 s each, three rounds, about two and a half minutes in all. For each it prints
+the frames a second, the window thread's own processor time (which a busy PC
+does not change much) and that time a frame by part, and for typing the time
+from a key to the present that shows its echo. Names after the file
+(`streaming`, `four`) pick scenarios.
+
 The test build's board shows the chats of its own `window/chats.json` (or,
 on its first start, those its own data dir's 0.19 WebView store held); their
 accounts must be under `test-build/accounts`. For a smoke run that may use

@@ -271,6 +271,8 @@ impl LunaWindow {
 
 impl Render for LunaWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "shots")]
+        crate::term::bench::frames::frame();
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderWindow);
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);

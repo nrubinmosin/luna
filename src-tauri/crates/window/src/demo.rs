@@ -34,6 +34,9 @@ pub struct FakeHost {
     outputs: Mutex<HashMap<String, Arc<dyn OutputSink>>>,
     #[cfg(feature = "shots")]
     pub(crate) guest: std::sync::OnceLock<Arc<FakeHost>>,
+    /// What a session prints as its next input reaches it (`echo_next`).
+    #[cfg(feature = "shots")]
+    echoes: Mutex<HashMap<String, String>>,
     /// Sends of a command it refuses yet, by name (`refuse`).
     refusals: Mutex<HashMap<String, usize>>,
     /// Answers worked out from a call's arguments (`respond`), asked before
@@ -145,6 +148,12 @@ impl FakeHost {
         self.output_at(session, data, None)
     }
 
+    /// `session` prints `text` as its next input reaches it.
+    #[cfg(feature = "shots")]
+    pub fn echo_next(&self, session: &str, text: String) {
+        self.echoes.lock().unwrap().insert(session.to_owned(), text);
+    }
+
     /// `output`, as a core that numbers its output sends it: the text starts
     /// at `offset`.
     pub fn output_at(&self, session: &str, data: &[u8], offset: Option<u64>) -> bool {
@@ -231,7 +240,14 @@ impl Host for FakeHost {
             *left -= 1;
             return Err(format!("{cmd} refused"));
         }
-        self.sends.lock().unwrap().push((cmd.to_owned(), args));
+        self.sends.lock().unwrap().push((cmd.to_owned(), args.clone()));
+        #[cfg(feature = "shots")]
+        if cmd == cmd::WRITE_SESSION
+            && let Some(id) = args["id"].as_str()
+            && let Some(text) = self.echoes.lock().unwrap().remove(id)
+        {
+            self.output(id, text.as_bytes());
+        }
         Ok(())
     }
 

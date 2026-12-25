@@ -291,6 +291,8 @@ pub struct TermPane {
     io: Rc<Io>,
     geom: Rc<Cell<Geom>>,
     metrics: Rc<Cell<Option<Metrics>>>,
+    /// Its rows as last drawn; none while it is off the board.
+    pub(crate) drawn: Rc<std::cell::RefCell<element::Drawn>>,
     phase: Phase,
     skills_unhidden: usize,
     /// The core's epoch (models.rs `CoreLink::epoch`) the last start was
@@ -446,6 +448,7 @@ impl TermPane {
             io,
             geom: Rc::new(Cell::new(Geom::default())),
             metrics: Rc::new(Cell::new(None)),
+            drawn: Rc::default(),
             phase: Phase::Waiting,
             skills_unhidden: 0,
             epoch: 0,
@@ -930,6 +933,9 @@ impl TermPane {
             crate::diagnostics::keys::detach(self.parser.route(), "left-pane");
         }
         self.shown = on;
+        if !on {
+            self.drawn.take();
+        }
         if !on && self.scope.session_paths().is_guest() {
             if self.attachment_running() {
                 let id = self.spec.id.clone();
@@ -1270,9 +1276,26 @@ impl TermPane {
         }
         if gap {
             self.start_again("output was missed after the backlog", cx);
-        } else if redraw {
+        } else if redraw && self.shown && !self.shows_parsed(window, cx) {
             cx.notify();
         }
+    }
+
+    /// Whether the screen shows what was parsed already. A key waiting for
+    /// its output to be painted has it then. While it does not, a frame is
+    /// owed, and what comes meanwhile is not compared: a flood of output would
+    /// have the grid copied for each piece.
+    fn shows_parsed(&self, window: &Window, cx: &App) -> bool {
+        let mut drawn = self.drawn.borrow_mut();
+        let focused = self.focus.is_focused(window);
+        // The strip names the target of the link under the pointer, which can
+        // change under the same text.
+        let shows = !drawn.owed && self.link_cell_now(window).is_none() && drawn.shows(&self.parser.term.lock(), self.palette(cx), focused);
+        drawn.owed = !shows;
+        if shows && focused {
+            crate::diagnostics::keys::paint(crate::diagnostics::keys::snapshot(self.parser.route()));
+        }
+        shows
     }
 
     fn palette(&self, cx: &App) -> &'static colors::TermPalette {
@@ -1851,8 +1874,13 @@ impl TermPane {
             .to_owned()
     }
 
+    /// The cell under the pointer while the link modifier is held.
+    fn link_cell_now(&self, window: &Window) -> Option<(usize, usize)> {
+        links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten()
+    }
+
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten();
+        let cell = self.link_cell_now(window);
         if self.link_cell != cell {
             self.link_cell = cell;
             self.link_preview_scroll = None;
@@ -2212,6 +2240,8 @@ impl Focusable for TermPane {
 impl Render for TermPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderTerminal);
+        #[cfg(feature = "shots")]
+        let _part = bench::frames::part(bench::frames::Part::Render);
         self.renders += 1;
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
@@ -2315,6 +2345,7 @@ impl Render for TermPane {
                 marked: self.marked.as_ref().map(|m| m.text.clone()),
                 font_size: FONT_SIZE * crate::scale::current(),
                 palette,
+                drawn: self.drawn.clone(),
                 #[cfg(feature = "shots")]
                 bench: self.bench.clone(),
             })
