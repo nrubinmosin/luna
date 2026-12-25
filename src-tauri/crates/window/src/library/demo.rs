@@ -2,7 +2,7 @@
 //! folder on This PC and one Docker environment, and what a person may meet
 //! besides. Its names are made up.
 
-mod shared;
+pub(crate) mod shared;
 
 use crate::account_hooks::HookFile;
 use crate::demo::FakeHost;

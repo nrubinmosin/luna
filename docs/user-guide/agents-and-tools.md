@@ -462,22 +462,34 @@ The button becomes available after half a second, and only when you have
 scrolled to the end of a long request. The dialog counts the time down, and
 closing it, or no answer, denies the request.
 
-**By the keyboard:** the arrows, Page Up, Page Down, Home and End scroll the
-request. Tab and Shift+Tab go round the buttons, with a ring on the one the
-keyboard is on, and Enter or Space presses it. Tab goes to **Deny** first, and
-the button to allow is passed over until it is available.
+#### By the keyboard
+
+The arrows, Page Up, Page Down, Home and End scroll the request. Tab and
+Shift+Tab go round the buttons, with a ring on the one the keyboard is on, and
+Enter or Space presses it. Tab goes to **Deny** first, and the button to allow
+is passed over until it is available.
 
 So that nothing you type for a chat answers a request that comes up meanwhile,
 these keys work only once you have pressed no key for half a second. A key the
 dialog has no use for, such as a letter, stops them again for as long, and so
 does coming back to Luna's window. To allow, wait half a second after your last
 key, Tab and the scroll keys included, and then press Enter or Space. A key you
-were already holding down does nothing. Esc denies at any time. The list of
-settings changes above works the same way.
+were already holding down does nothing. Esc denies at any time before you allow.
 
- A request too long to show whole
-is denied without asking you, and so is a Codex file change that asks for a
-whole folder with it.
+Once you have allowed, the dialog stays until Luna has the answer, a moment as a
+rule, so that you see an error. If no answer comes within ten seconds it says so,
+and you can close it.
+
+The other questions whose yes gives something work the same way: the list of
+settings changes above, a
+[held Docker request](settings.md#docker-commands-in-an-environment), whose
+button to remember is one to allow too, and the approval of a
+[shared hook](library.md#shared-hooks), where Tab goes to **Back** first.
+
+#### When a request waits or is denied
+
+A request too long to show whole is denied without asking you, and so is a Codex
+file change that asks for a whole folder with it.
 
 The dialog comes up over the helpers popover, which is back after your answer.
 If you are in the middle of something else, such as a new chat, a yellow line

@@ -10,13 +10,13 @@ use super::super::shared::{
 };
 use super::page::{line, set};
 use super::*;
+use crate::dialogs::{ROUND_CONTEXT, keys};
 use crate::kit::text::show;
 use crate::kit::{DropItem, Dropdown};
 use crate::panels::Provider;
 use crate::shared_hooks::{
     Command, Contact, Covered, Environment, Folder, Form, Interpreter, MAX_SCRIPT, Note, On, Program, SharedHook, Standing, View as Offer,
 };
-use gpui::{canvas, px};
 use gpui_component::input::Editor;
 
 fn seconds(timeout: Option<u32>) -> String {
@@ -571,6 +571,11 @@ impl LibraryPanel {
         })
     }
 
+    /// Where the keyboard is while an approval is up.
+    pub(crate) fn approval_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.shared.read(cx).approval.as_ref()?.keys.read(cx).home.clone())
+    }
+
     /// The question, the approval, the form or the new name, over the panel.
     pub(super) fn shared_over(&self, p: &Palette, cx: &Context<Self>) -> Option<Div> {
         let shared = self.shared.read(cx);
@@ -900,15 +905,6 @@ impl LibraryPanel {
             };
             (!on.is_empty()).then(|| ui::note(p, format!("Sessions run on {} now. {then}", super::super::gets::list(&on))).flex_none())
         };
-        let (end, scroll) = (a.end.clone(), a.scroll.clone());
-        // A frame more once it moved: whether it was in view is known after it.
-        let seen = move |bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window, _: &mut App| {
-            let at = Some(bounds.bottom() - scroll.offset().y);
-            if end.replace(at) != at {
-                window.request_animation_frame();
-            }
-        };
-        let mark = canvas(seen, |_, _, _, _| {}).h(px(0.)).w_full();
         let changed = a.lines.iter().any(|block| block.side != Side::Both);
         let heading = if changed { format!("{}, with what changed", visible(&a.form.script)) } else { visible(&a.form.script) };
         let body = div()
@@ -928,30 +924,34 @@ impl LibraryPanel {
             .child(div().flex_none().pt(u(2.)).font_weight(FontWeight::BOLD).child(heading))
             .children(ends)
             .child(ui::inset(p, script(p, &a.lines)).h_auto().flex_none().debug_selector(|| "lib-shared-lines".into()))
-            .child(mark);
+            .child(ui::end_mark(&a.end, &a.scroll));
         let back = self.back_click(cx);
-        let ready = shared.busy.is_none();
+        let (ready, keys) = (shared.busy.is_none(), a.keys.read(cx));
+        let open = ready && a.open();
         let status = shared.busy.or(a.unread().then_some("Read to the end of the script first.")).unwrap_or_default();
         let foot = div()
             .items_center()
             .child(ui::note(p, status).flex_1().min_w_0())
-            .child(self.button("lib-shared-back", p, if shared.editing.is_some() { "Back" } else { "Cancel" }, ready, back.clone()))
-            .child(self.primary("lib-shared-allow", p, "Let it run", ready && a.open(), self.shared(cx, |s, _, cx| s.approve(cx))));
+            .child(
+                ui::button("lib-shared-back", p, if shared.editing.is_some() { "Back" } else { "Cancel" }, ready, back.clone())
+                    .track_focus(&keys.deny),
+            )
+            // The keyboard is on it only while it takes a click.
+            .child(
+                ui::primary("lib-shared-allow", p, "Let it run", open, self.shared(cx, |s, _, cx| s.approve(cx)))
+                    .when(open, |b| b.track_focus(&keys.allow)),
+            );
         let title = match a.new {
             true => format!("Let {} run?", visible(&a.name)),
             false => format!("Let this version of {} run?", visible(&a.name)),
         };
         let foot = said_over(self.refused(&At::Over, "lib-shared-approve-error", p, cx), foot);
-        let keys = cx.listener(|v, e: &gpui::KeyDownEvent, _, cx| {
-            let plain = !e.keystroke.modifiers.modified();
-            if plain && v.shared.read(cx).approval.as_ref().is_some_and(|a| a.key(&e.keystroke.key)) {
-                cx.stop_propagation();
-                cx.notify();
-            }
-        });
-        self.dialog_scrolled("lib-shared-approval", &title, 720., body, foot, back, Some(&a.scroll), p)
-            .track_focus(&a.focus)
-            .on_key_down(keys)
+        let (yes, no) = (self.shared(cx, |s, _, cx| s.approve(cx)), back.clone());
+        let dialog = self.dialog_scrolled("lib-shared-approval", &title, 720., body, foot, back, Some(keys), p);
+        keys::under(dialog.key_context(ROUND_CONTEXT).track_focus(&keys.home), &a.keys, move |stop, window, cx| match stop.gives() {
+            true => yes(window, cx),
+            false => no(window, cx),
+        })
     }
 }
 
@@ -1027,7 +1027,7 @@ impl LibraryPanel {
             "end" => {
                 let Some(approval) = &shared.read(cx).approval else { return false };
                 let end = -approval.scroll.max_offset().y;
-                approval.scroll.set_offset(gpui::point(px(0.), end));
+                approval.scroll.set_offset(gpui::point(gpui::px(0.), end));
                 cx.notify();
             }
             "allow" => shared.update(cx, |s, cx| s.approve(cx)),
@@ -1097,5 +1097,10 @@ impl LibraryPanel {
     /// Let it run is open.
     pub fn shared_can_allow(&self, cx: &App) -> bool {
         self.shared.read(cx).approval.as_ref().is_some_and(Approval::open)
+    }
+
+    /// The keyboard of the approval that is up.
+    pub fn shared_approval_keys(&self, cx: &App) -> Entity<Keys> {
+        self.shared.read(cx).approval.as_ref().expect("the approval is up").keys.clone()
     }
 }

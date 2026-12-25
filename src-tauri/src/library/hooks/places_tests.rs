@@ -78,11 +78,17 @@ impl Pair {
         }
     }
 
-    /// One turn on a connection that goes on.
+    /// One turn on a connection that goes on, and those after it where it ran
+    /// out of time (`TURN`): the lock that other tests take too can last longer.
     fn turn(&self) -> HookLink {
         let mut link = HookLink::new(&self.id);
-        link.turn_in(&self.desk().store, |body| self.respond(body)).unwrap();
-        link
+        for _ in 0..20 {
+            link.turn_in(&self.desk().store, |body| self.respond(body)).unwrap();
+            if !link.unfinished() {
+                return link;
+            }
+        }
+        panic!("the scripts did not all get there");
     }
 
     /// The environment starts, in a core of its own, with the list that This

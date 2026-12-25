@@ -619,6 +619,15 @@ cancels the claim. The native process admits at most 16 simultaneous
 questions and one per environment. The guest UI and guest control link
 carry neither these questions nor answers.
 
+The dialog (`crates/window/src/dialogs/held.rs`) comes up under whatever the
+person is doing. So its two yeses, **Allow once** and **Remember for this
+environment**, take a click or a key only once it has been up for 500 ms and
+the end of the request has been in view, and its keyboard goes by the rule of
+every such question (`dialogs/keys.rs`,
+[Native window](native-window.md#dialogs)). While a yes that is kept is being
+saved, neither Deny, Esc nor the close box takes the dialog down, so that a save
+that failed is always told; one with no answer after ten seconds counts as failed.
+
 The private `/control/control.sock` checks Linux SO_PEERCRED against
 `control_uid`. Use the sidecar UID for the native exec client. Send
 newline-delimited JSON. Requests and replies are limited to 16,384 bytes,

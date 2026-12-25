@@ -1080,8 +1080,10 @@ item. What it says and what it writes are worked out apart from what is drawn:
   the account's box, by **Share…**, over a dialog's buttons, or at the head of
   the page.
 - **The approval** (`Approval`) holds the form, digest, program and accounts
-  that `library_hook_view` answered, and sends just those. It has the keyboard
-  from the start (`Approval::key`). The script is drawn in blocks with the line
+  that `library_hook_view` answered, and sends just those. Its keyboard is the
+  one of every question whose yes gives something (`dialogs/keys.rs`,
+  [Native window](native-window.md#dialogs)): **Back** is its no. One that a
+  dialog lay over is up anew from when that is gone (`SharedHooks::cover`). The script is drawn in blocks with the line
   numbers in a column of their own (`blocks`). **Let it run** opens after
   the dialog has been up for half a second and the script's end has been in view.
   All text of a script or a command goes through `kit::text::show`, which spells

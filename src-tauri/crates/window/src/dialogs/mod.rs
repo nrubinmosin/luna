@@ -23,7 +23,7 @@ pub mod demo;
 pub(crate) mod environment;
 pub mod held;
 pub(crate) mod helpers;
-mod keys;
+pub(crate) mod keys;
 mod new_chat;
 pub mod rows;
 
@@ -111,15 +111,15 @@ actions!(luna_dialog, [Close, Confirm]);
 
 /// The key context every dialog's frame sets.
 pub(crate) const CONTEXT: &str = "LunaDialog";
-/// The layer's while New chat or a helper's request is up: that one and
-/// theirs.
+/// The layer's while New chat, a helper's request or a Docker request is up:
+/// that one and theirs.
 const ROUND_KEYS: &str = "LunaDialog LunaRound";
-const ROUND_CONTEXT: &str = "LunaRound";
+pub(crate) const ROUND_CONTEXT: &str = "LunaRound";
 
 /// Esc closes the dialog up; Enter does what its main button does. With a
 /// drop-down list open in it, either closes the list alone. Enter is the
 /// control's that the keyboard is on in the new-chat dialog (new_chat/keys.rs)
-/// and in a helper's request, which has no main button (keys.rs).
+/// and in a request, which has no main button (keys.rs).
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Close, Some(CONTEXT)),
@@ -203,6 +203,8 @@ pub struct DialogLayer {
     /// What had the keyboard before the dialog came up: a Delete let go of
     /// gives it back (a peek's frame, where Esc still closes the peek).
     before: Option<WeakFocusHandle>,
+    /// What of the dialog had the keyboard as last looked (`keep_keyboard`).
+    inside: Option<WeakFocusHandle>,
     deleting: Deleting,
     /// The dialog a helper's request was put over, up again after it.
     under: Option<(Dialog, Deleting)>,
@@ -247,22 +249,11 @@ impl DialogLayer {
             }
         })
         .detach();
-        // The end of a key pressed here may go to another window, and that of
-        // one pressed there come here.
-        cx.observe_window_activation(window, |l, window, cx| {
-            if let Some(Dialog::HelperApproval(v)) = &l.open {
-                v.update(cx, |v, cx| v.window_left(&l.focus, window, cx));
-            }
-        })
-        .detach();
-        // A key that a binding takes is no less typed for something else.
+        // A key that comes before the next draw has looked (`render`).
         let (this, own) = (cx.weak_entity(), window.window_handle());
-        cx.intercept_keystrokes(move |e, window, cx| {
-            let Some(l) = this.upgrade().filter(|_| window.window_handle() == own) else { return };
-            let l = l.read(cx);
-            if let Some(Dialog::HelperApproval(v)) = &l.open {
-                let (v, home) = (v.clone(), l.focus.clone());
-                v.update(cx, |v, cx| v.key_heard(&home, &e.keystroke, window, cx));
+        cx.intercept_keystrokes(move |_, window, cx| {
+            if window.window_handle() == own && !this.update(cx, |l, cx| l.keep_keyboard(window, cx)).unwrap_or(true) {
+                cx.stop_propagation();
             }
         })
         .detach();
@@ -281,6 +272,7 @@ impl DialogLayer {
             open: None,
             focus: cx.focus_handle(),
             before: None,
+            inside: None,
             deleting: None,
             under: None,
             parked: None,
@@ -336,6 +328,35 @@ impl DialogLayer {
         self.open.as_ref().map(Dialog::name)
     }
 
+    /// The one guard of the keyboard of what is up. A panel or the board can
+    /// take the focus late, as a reply comes or a timer ends: under a dialog it
+    /// gives it back at once, and has it when the dialog has gone. True: the
+    /// focus was in the dialog, as the window was last drawn, or none is up. The
+    /// menu of a dialog's text field is drawn over the window, not in the layer,
+    /// where the system has none of its own (Linux): it is the dialog's.
+    fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.open.is_none() {
+            self.inside = None;
+            return true;
+        }
+        let now = window.focused(cx);
+        if let Some(now) = now.as_ref().filter(|now| self.focus.contains(now, window)) {
+            self.inside = Some(now.downgrade());
+            return true;
+        }
+        if window.context_stack().iter().any(|context| context.contains("PopupMenu")) {
+            return true;
+        }
+        // The window's own frame, which a click on the title bar gives it to,
+        // asks for nothing.
+        if let Some(took) = now.filter(|now| *now != self.models.home) {
+            self.before = Some(took.downgrade());
+        }
+        let back = self.inside.take().and_then(|f| f.upgrade()).filter(|f| self.focus.contains(f, window));
+        back.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+        false
+    }
+
     fn show(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
         self.show_for(dialog, None, window, cx);
     }
@@ -353,6 +374,11 @@ impl DialogLayer {
                     return;
                 }
             },
+            // It comes once the dialog has said how the save went.
+            Some(Dialog::Held(v)) if v.read(cx).saving() => {
+                self.under = Some((dialog, deleting));
+                return;
+            }
             Some(_) => {}
         }
         self.under = None;
@@ -562,6 +588,22 @@ impl DialogLayer {
         }
     }
 
+    /// A yes is on its way, whose dialog has yet to say whether it worked.
+    fn settling(&self, cx: &App) -> bool {
+        match &self.open {
+            Some(Dialog::HelperApproval(v)) => v.read(cx).allowing(),
+            Some(Dialog::Held(v)) => v.read(cx).saving(),
+            _ => false,
+        }
+    }
+
+    /// The person's no to a request, or the end of one that failed.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settling(cx) {
+            self.close(window, cx);
+        }
+    }
+
     /// Esc: the dialog says whether it may go (a list open, a chat being made).
     fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let go = match &self.open {
@@ -575,7 +617,7 @@ impl DialogLayer {
                 | Dialog::Environment(_)
                 | Dialog::NewEnvironment(_)
                 | Dialog::Defaults(_),
-            ) => true,
+            ) => !self.settling(cx),
             None => false,
         };
         if go {
@@ -592,7 +634,7 @@ impl DialogLayer {
             }
             Some(Dialog::Delete(v)) if v.update(cx, |v, cx| v.confirm(cx)) => self.close(window, cx),
             // For the button the keyboard is on.
-            Some(Dialog::HelperApproval(_)) => cx.propagate(),
+            Some(Dialog::HelperApproval(_) | Dialog::Held(_)) => cx.propagate(),
             _ => {}
         }
     }
@@ -756,15 +798,27 @@ fn new_chat_draft(models: Models, folder: Option<String>, window: &mut Window, c
 }
 
 impl Render for DialogLayer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderDialog);
         let Some(open) = &self.open else { return div().id("dialogs").into_any_element() };
+        // Each change of the focus draws the window, and only once drawn is it
+        // known where it is. One that has moved on since draws it again.
+        let drawn = window.focused(cx);
+        cx.defer_in(window, move |l, window, cx| {
+            if window.focused(cx) == drawn {
+                l.keep_keyboard(window, cx);
+            }
+        });
         let p = self.models.shell.read(cx).palette();
         let popover = matches!(open, Dialog::Helpers(_));
         let layer = div()
             .id("dialogs")
             .selector(|| "dialogs".into())
-            .key_context(if matches!(open, Dialog::NewChat(_) | Dialog::HelperApproval(_)) { ROUND_KEYS } else { CONTEXT })
+            .key_context(if matches!(open, Dialog::NewChat(_) | Dialog::HelperApproval(_) | Dialog::Held(_)) {
+                ROUND_KEYS
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Close, window, cx| this.ask_close(window, cx)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
@@ -786,16 +840,18 @@ impl Render for DialogLayer {
                     .capture_any_mouse_down(move |_, _, cx| mouse.update(cx, |v, _| v.mouse_used()))
             }
             Dialog::HelperApproval(v) => {
-                let (down, up, mouse) = (v.clone(), v.clone(), v.clone());
-                let (home, back) = (self.focus.clone(), self.focus.clone());
-                layer
-                    .capture_key_down(move |e, window, cx| down.update(cx, |v, cx| v.key_down(&home, e, window, cx)))
-                    .capture_key_up(cx.listener(move |l, e, window, cx| match up.update(cx, |v, cx| v.key_up(e, window, cx)) {
-                        Some(keys::Stop::Allow) => up.update(cx, |v, cx| v.allow(window, cx)),
-                        Some(keys::Stop::Deny | keys::Stop::Close) => l.close(window, cx),
-                        None => {}
-                    }))
-                    .capture_any_mouse_down(move |_, window, cx| mouse.update(cx, |v, cx| v.mouse_used(&back, window, cx)))
+                let (view, this) = (v.clone(), cx.entity());
+                keys::under(layer, &v.read(cx).keys, move |stop, window, cx| match stop.gives() {
+                    true => view.update(cx, |v, cx| v.allow(window, cx)),
+                    false => this.update(cx, |l, cx| l.dismiss(window, cx)),
+                })
+            }
+            Dialog::Held(v) => {
+                let (view, this) = (v.clone(), cx.entity());
+                keys::under(layer, &v.read(cx).keys, move |stop, window, cx| match stop {
+                    keys::Stop::Remember => view.update(cx, |v, cx| v.remember(true, window, cx)),
+                    _ => this.update(cx, |l, cx| l.decide_held(stop.gives(), window, cx)),
+                })
             }
             _ => layer,
         };
@@ -819,6 +875,14 @@ impl Render for DialogLayer {
             crate::motion::fade_in(open.name(), layer)
         }
     }
+}
+
+/// A key pressed and let go of, each as the platform hands it over: a button
+/// here takes a press only as the key comes up (keys.rs).
+#[cfg(any(test, luna_test, feature = "shots"))]
+pub(crate) fn strike(key: gpui::Keystroke, window: &mut Window, cx: &mut App) {
+    window.dispatch_keystroke(key.clone(), cx);
+    window.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: key }), cx);
 }
 
 /// What is up, for the driver's `dialogs` line.
@@ -920,7 +984,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         #[cfg(any(test, feature = "shots"))]
         ("keys", Some(_)) => {
             for key in rest.split_whitespace().filter_map(|k| gpui::Keystroke::parse_with_os(k, gpui::OperatingSystem::Linux).ok()) {
-                window.dispatch_keystroke(key, cx);
+                strike(key, window, cx);
             }
             true
         }
@@ -935,7 +999,11 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             }
             true
         }
-        ("held-answer", Some(Dialog::Held(_))) if matches!(rest, "yes" | "no") => {
+        ("held-answer", Some(Dialog::Held(v))) if matches!(rest, "yes" | "no") => {
+            // For a person who has read it.
+            if rest == "yes" {
+                v.update(cx, |v, _| v.arm());
+            }
             layer.update(cx, |l, cx| l.decide_held(rest == "yes", window, cx));
             true
         }

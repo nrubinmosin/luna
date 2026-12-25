@@ -90,7 +90,8 @@ or a final line break, is said in words. In all three, lines wrap, invisible
 characters are escaped and long runs of spaces, tabs and blank lines are
 counted, applied to a script line by line. The lines of a script have numbers,
 and what a long one goes on with has none. **Let it run** opens at the script's
-end, which the keyboard reaches too. The script is UTF-8 text of at most
+end, which the keyboard reaches too, by the rule of
+[ADR-0050](0050-a-chat-gives-nothing-without-a-click.md). The script is UTF-8 text of at most
 64 KiB.
 
 Every account that gets the hook by the yes is named, one that is away

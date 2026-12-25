@@ -309,6 +309,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-crash", vec!["dialog crash"]),
         ("dialog-settings-defaults", vec!["dialog defaults"]),
         ("dialog-docker-held", vec!["dialog docker-held"]),
+        ("dialog-docker-held-keys", vec!["dialog docker-held", "keys", "keys", "keys", "keys tab tab tab"]),
         ("dialog-docker-network-join", vec!["dialog docker-network-join"]),
         ("dialog-helper-approval", vec!["dialog helper-approval"]),
         // Its keyboard wakes half a second after it came up: some steps go by.

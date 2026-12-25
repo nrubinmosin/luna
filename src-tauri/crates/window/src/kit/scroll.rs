@@ -11,7 +11,7 @@ use crate::theme::{Palette, gb};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DispatchPhase, Div, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, fill, hsla, linear_color_stop,
+    MouseUpEvent, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, fill, hsla, linear_color_stop,
     linear_gradient, point, px, quad, rgb, size,
 };
 use std::cell::Cell;
@@ -60,6 +60,30 @@ pub fn scroll_key(handle: &ScrollHandle, key: &str) -> bool {
     };
     handle.set_offset(point(handle.offset().x, -to.min(all).max(px(0.))));
     true
+}
+
+/// Where what has to be read ends, from the top of what scrolls, as last laid
+/// out.
+pub type End = Rc<Cell<Option<Pixels>>>;
+
+/// Put after the last of it: notes where that is, as the area of `handle` lays
+/// it out.
+pub fn end_mark(end: &End, handle: &ScrollHandle) -> impl IntoElement {
+    let (end, handle) = (end.clone(), handle.clone());
+    // A frame more once it moved: whether it was in view is known after it.
+    let seen = move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+        let at = Some(bounds.bottom() - handle.offset().y);
+        if end.replace(at) != at {
+            window.request_animation_frame();
+        }
+    };
+    canvas(seen, |_, _, _, _| {}).h(px(0.)).w_full()
+}
+
+/// Whether the end is in view, by the last frame's layout.
+pub fn end_seen(end: &End, handle: &ScrollHandle) -> bool {
+    let seen = handle.bounds();
+    end.get().is_some_and(|end| seen.size.height > px(0.) && end + handle.offset().y <= seen.bottom() + px(4.))
 }
 
 #[derive(IntoElement)]

@@ -341,7 +341,7 @@ fn covered_away(name: &str) -> Vec<Covered> {
     on.into_iter().map(of).collect()
 }
 
-fn view(name: &str, args: &Value) -> Value {
+pub(crate) fn view(name: &str, args: &Value) -> Value {
     let form: Form = serde_json::from_value(args["form"].clone()).expect("a form");
     let (mut claude, mut codex) = commands(&form, BASH, NEXT);
     let gone = name == "library-shared-approval-program";

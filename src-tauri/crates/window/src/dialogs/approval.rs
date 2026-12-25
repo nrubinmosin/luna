@@ -27,13 +27,12 @@ use crate::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ParentElement,
-    Pixels, Render, ScrollHandle, Styled, WeakEntity, Window, canvas, div, px,
+    App, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Styled,
+    WeakEntity, Window, div,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -67,6 +66,11 @@ pub(super) const ARM: Duration = Duration::from_millis(500);
 /// went while it was being read: it looks the same, and a click may be on its
 /// way to the one before.
 pub(super) const ARM_AFTER: Duration = Duration::from_secs(5);
+
+/// How long a dialog stays up for the answer to its yes. A core that waits for
+/// another answers within 8 s.
+pub(super) const ANSWERS: Duration = Duration::from_secs(10);
+pub(super) const UNANSWERED: &str = "The core has not answered. It may have taken this all the same.";
 const AFTER: Duration = Duration::from_secs(30);
 
 /// The most of a name that is drawn, in characters.
@@ -258,7 +262,7 @@ pub(crate) struct View {
     ask: Pending,
     scroll: ScrollHandle,
     /// Where the request ends, from the top of what scrolls, as last laid out.
-    end: Rc<Cell<Option<Pixels>>>,
+    end: ui::End,
     /// It came up where another list of changes was being read.
     after: bool,
     /// It has been up for `ARM`, or `ARM_AFTER`.
@@ -266,12 +270,16 @@ pub(crate) struct View {
     /// The request's end has been in view, so that all of it could be read.
     read: bool,
     sent: bool,
+    /// The yes is on its way: nothing takes the dialog down before it is known
+    /// whether that worked.
+    allowing: bool,
     error: Option<String>,
-    keys: Keys,
+    pub(super) keys: Entity<Keys>,
 }
 
 impl View {
-    fn new(models: Models, layer: WeakEntity<DialogLayer>, ask: Pending, after: bool, cx: &mut Context<Self>) -> Self {
+    /// `home`: the layer's own focus.
+    fn new(models: Models, layer: WeakEntity<DialogLayer>, home: FocusHandle, ask: Pending, after: bool, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(if after { ARM_AFTER } else { ARM }).await;
             let _ = this.update(cx, |v, cx| {
@@ -280,8 +288,18 @@ impl View {
             });
         })
         .detach();
-        let (scroll, end, keys) = (ScrollHandle::new(), Rc::default(), Keys::new(cx));
-        Self { models, layer, ask, scroll, end, after, armed: false, read: false, sent: false, error: None, keys }
+        let scroll = ScrollHandle::new();
+        let (keys, end) = (Keys::new(home, scroll.clone(), cx), ui::End::default());
+        Self { models, layer, ask, scroll, end, after, armed: false, read: false, sent: false, allowing: false, error: None, keys }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(super) fn allowing(&self) -> bool {
+        self.allowing
     }
 
     /// Whether Allow takes a click.
@@ -289,67 +307,10 @@ impl View {
         !self.sent && self.armed && self.read
     }
 
-    /// A key anywhere in the dialog. `home` is the layer's own focus, which
-    /// holds the keyboard while no button does.
-    pub(super) fn key_down(&mut self, home: &FocusHandle, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.open();
-        if self.keys.down(e, home, &self.scroll, open, window, cx) {
-            cx.stop_propagation();
-        }
-        cx.notify();
-    }
-
-    /// The button a key was let go of on, for the layer to press.
-    pub(super) fn key_up(&mut self, e: &KeyUpEvent, window: &Window, cx: &mut Context<Self>) -> Option<Stop> {
-        let pressed = self.keys.up(e, window)?;
-        cx.stop_propagation();
-        Some(pressed)
-    }
-
-    /// Any key gone down in the window, one that a binding takes too.
-    pub(super) fn key_heard(&mut self, home: &FocusHandle, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        self.keys.heard(key, crate::diagnostics::keys::message_age(), home, window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn mouse_used(&mut self, home: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        self.keys.let_go(home, window, cx);
-        // Else the button under the pointer takes the focus, and shows the ring
-        // at the next key.
-        window.prevent_default();
-    }
-
-    pub(super) fn window_left(&mut self, home: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        self.keys.window_left(home, window, cx);
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(super) fn on(&self, window: &Window) -> Option<Stop> {
-        self.keys.on(window)
-    }
-
-    /// Whether the focus, and so the ring, is on a button.
-    #[cfg(test)]
-    pub(super) fn ringed(&self, window: &Window) -> bool {
-        [&self.keys.deny, &self.keys.allow, &self.keys.close].iter().any(|stop| stop.is_focused(window))
-    }
-
-    #[cfg(test)]
-    pub(super) fn scroll(&self) -> &ScrollHandle {
-        &self.scroll
-    }
-
     /// The request, while it is neither answered nor over: what waits again
     /// when another dialog takes this one's place.
     pub(super) fn unanswered(&self) -> Option<Pending> {
         (!self.sent && self.ask.current()).then(|| self.ask.clone())
-    }
-
-    /// Whether the request's end is in view, by the last frame's layout.
-    fn at_end(&self) -> bool {
-        let seen = self.scroll.bounds();
-        self.end.get().is_some_and(|end| seen.size.height > px(0.) && end + self.scroll.offset().y <= seen.bottom() + px(4.))
     }
 
     fn send(&mut self, allow: bool) -> Option<crate::host::Answer> {
@@ -373,16 +334,29 @@ impl View {
     /// The dialog stays until the core has taken the yes, and says so if it
     /// did not.
     pub(super) fn allow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.read |= self.at_end();
+        self.read |= ui::end_seen(&self.end, &self.scroll);
         if !(self.armed && self.read) {
             return;
         }
         let Some(result) = self.send(true) else { return };
+        self.allowing = true;
         let layer = self.layer.clone();
         let id = cx.entity().entity_id();
         cx.notify();
+        // Its core can hang, or go with its link and never answer.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWERS).await;
+            let _ = this.update(cx, |v, cx| {
+                if std::mem::take(&mut v.allowing) {
+                    v.error = Some(UNANSWERED.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| match result.await {
             Ok(_) => {
+                let _ = this.update(cx, |v, _| v.allowing = false);
                 let _ = cx.update(|window, cx| {
                     let _ = layer.update(cx, |l, cx| {
                         if matches!(&l.open, Some(Dialog::HelperApproval(v)) if v.entity_id() == id) {
@@ -393,7 +367,7 @@ impl View {
             }
             Err(why) => {
                 let _ = this.update(cx, |v, cx| {
-                    v.error = Some(why);
+                    (v.allowing, v.error) = (false, Some(why));
                     cx.notify();
                 });
             }
@@ -409,7 +383,8 @@ impl DialogLayer {
             let Some(models) = crate::target_models(ask.scope.target(), cx).filter(|_| ask.current()) else { continue };
             let layer = cx.weak_entity();
             let after = ask.q.kind == Kind::Settings && self.list_gone.is_some_and(|at| at.elapsed() < AFTER);
-            return Some(Dialog::HelperApproval(cx.new(|cx| View::new(models, layer, ask, after, cx))));
+            let home = self.focus.clone();
+            return Some(Dialog::HelperApproval(cx.new(|cx| View::new(models, layer, home, ask, after, cx))));
         }
         None
     }
@@ -443,10 +418,11 @@ impl DialogLayer {
         Some(ui::alert_content(p, Tone::Attention, line).flex_none().w(u(620.)).max_w_full())
     }
 
-    /// The request up is over: its dialog goes, unless it says a yes failed.
+    /// The request up is over: its dialog goes, unless it says a yes failed or
+    /// has yet to say how one went.
     fn approval_over(&mut self, over: impl Fn(&Pending) -> bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::HelperApproval(v)) = &self.open else { return };
-        if over(&v.read(cx).ask) && v.read(cx).error.is_none() {
+        if over(&v.read(cx).ask) && v.read(cx).error.is_none() && !v.read(cx).allowing {
             if v.read(cx).ask.q.kind == Kind::Settings && !v.read(cx).sent {
                 self.list_gone = Some(Instant::now());
             }
@@ -631,13 +607,15 @@ fn change(p: &Palette, c: &Wanted) -> Div {
 }
 
 impl Render for View {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.read |= self.at_end();
-        self.keys.drawn(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read |= ui::end_seen(&self.end, &self.scroll);
+        let open = self.open();
+        let stops = Stop::with([Stop::Allow].into_iter().filter(|_| open)).into_iter().filter(|_| !self.allowing);
+        self.keys.update(cx, |k, cx| k.drawn(stops, window, cx));
         let p = self.models.shell.read(cx).palette();
         let layer = self.layer.clone();
         let deny: OnClick = Rc::new(move |window, cx| {
-            let _ = layer.update(cx, |l, cx| l.close(window, cx));
+            let _ = layer.update(cx, |l, cx| l.dismiss(window, cx));
         });
         let view = cx.weak_entity();
         let allow: OnClick = Rc::new(move |window, cx| {
@@ -704,8 +682,7 @@ impl Render for View {
             .py(u(6.))
             .children(q.details.iter().map(|Detail { name, value }| line(&p, show(name), show_lines(value))))
             .children(q.changes.iter().enumerate().map(|(i, c)| change(&p, c).when(i > 0, |d| d.pt(u(8.)))));
-        let (end, scroll) = (self.end.clone(), self.scroll.clone());
-        let ends = canvas(move |bounds, _, _| end.set(Some(bounds.bottom() - scroll.offset().y)), |_, _, _, _| {}).h(px(0.)).w_full();
+        let ends = ui::end_mark(&self.end, &self.scroll);
 
         let mut about = div().flex().flex_col().gap(u(4.)).pt(u(10.)).child(why).child(from);
         if let Some(helper) = &q.helper {
@@ -740,7 +717,7 @@ impl Render for View {
             (None, true) => div().child("Allowing..."),
             (None, false) => bold(format!("Denied in {} without an answer. Closing this dialog denies it.", clock(self.ask.left()))),
         };
-        let open = self.open();
+        let keys = self.keys.read(cx);
         let buttons = div()
             .flex()
             .flex_none()
@@ -748,11 +725,11 @@ impl Render for View {
             .gap(u(8.))
             .p(u(10.))
             .child(
-                ui::button("approval-deny", &p, if self.error.is_some() { "Close" } else { "Deny" }, true, deny.clone())
-                    .track_focus(&self.keys.deny),
+                ui::button("approval-deny", &p, if self.error.is_some() { "Close" } else { "Deny" }, !self.allowing, deny.clone())
+                    .track_focus(&keys.deny),
             )
             // The keyboard is on it only while it takes a click.
-            .child(ui::primary("approval-allow", &p, q.reach.button(), open, allow).when(open, |b| b.track_focus(&self.keys.allow)));
+            .child(ui::primary("approval-allow", &p, q.reach.button(), open, allow).when(open, |b| b.track_focus(&keys.allow)));
         let scroll = ui::scroll("approval-scroll", &p, div().flex_1().min_h_0().child(body)).tracked(&self.scroll);
         ui::frame_with_close_focus(
             &p,
@@ -777,7 +754,7 @@ impl Render for View {
                         .child("There is more of the request below. Scroll to its end to be able to allow it.")
                 }))
                 .child(buttons),
-            &self.keys.close,
+            &keys.close,
         )
     }
 }

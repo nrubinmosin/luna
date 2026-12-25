@@ -152,6 +152,12 @@ impl HookLink {
         Self { id: id.into(), number, sent: None, at: Instant::now() }
     }
 
+    /// The last turn ran out of time: the scripts left go with the next.
+    #[cfg(test)]
+    pub(super) fn unfinished(&self) -> bool {
+        self.sent.is_none()
+    }
+
     /// One turn: the list where it is another or it is time, and then the
     /// scripts that are missing. `send` returns None where the environment
     /// could not do it, and an error where the connection is gone.

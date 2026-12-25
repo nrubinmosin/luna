@@ -8,22 +8,21 @@ use super::gets::{Mark, Say, cap, list};
 use super::hooks::event_when;
 use crate::account_hooks::{CLAUDE_EVENTS, CODEX_EVENTS, Effects, HookFile, Place};
 use crate::accounts::Identity;
+use crate::dialogs::keys::Keys;
 use crate::host::Attachment;
-use crate::kit::Tone;
 use crate::kit::text::{SPACES, show, visible};
+use crate::kit::{End, Tone, end_seen};
 use crate::line_diff;
 use crate::panels::{Provider, ask, cmd};
 use crate::shared_hooks::{
     Choice, Command, Covered, Folder, Form, Interpreter, Listing, Named, Note, Now, On, OtherOwn, Picked, Program, Replaced, Shared,
     SharedHook, Standing, View, Was,
 };
-use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, Pixels, ScrollHandle, Subscription, Window, point, px};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, ScrollHandle, Subscription, Window};
 use gpui_component::input::{EditorState, InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 use std::time::Duration;
 
 mod away;
@@ -862,8 +861,10 @@ impl Editing {
 pub(super) struct Approval {
     /// The one that a timer started for.
     id: u64,
-    /// It has the keyboard from the start, to be read to its end by it.
-    pub focus: FocusHandle,
+    /// A dialog lies over it.
+    covered: bool,
+    /// Its keyboard, which it has from the start.
+    pub keys: Entity<Keys>,
     pub to_focus: bool,
     pub name: String,
     pub form: Form,
@@ -874,38 +875,16 @@ pub(super) struct Approval {
     pub taken: Option<Taken>,
     pub lines: Lines,
     pub scroll: ScrollHandle,
-    /// Where the script ends, from the top of what scrolls, as last laid out.
-    pub end: Rc<Cell<Option<Pixels>>>,
+    /// Where the script ends.
+    pub end: End,
     armed: bool,
     /// The script's end has been in view, so that all of it could be read.
     read: bool,
 }
 
 impl Approval {
-    fn at_end(&self) -> bool {
-        let seen = self.scroll.bounds();
-        self.end.get().is_some_and(|end| seen.size.height > px(0.) && end + self.scroll.offset().y <= seen.bottom() + px(4.))
-    }
-
     pub fn look(&mut self) {
-        self.read |= self.at_end();
-    }
-
-    /// The keys that move through a text. Whether it was one of them.
-    pub fn key(&self, key: &str) -> bool {
-        let (page, all) = (self.scroll.bounds().size.height, self.scroll.max_offset().y);
-        let at = -self.scroll.offset().y;
-        let to = match key {
-            "down" => at + px(40.),
-            "up" => at - px(40.),
-            "pagedown" => at + page * 0.9,
-            "pageup" => at - page * 0.9,
-            "home" => px(0.),
-            "end" => all,
-            _ => return false,
-        };
-        self.scroll.set_offset(point(self.scroll.offset().x, -to.min(all).max(px(0.))));
-        true
+        self.read |= end_seen(&self.end, &self.scroll);
     }
 
     /// The end is still to be scrolled to. Not said before the first layout
@@ -1525,12 +1504,12 @@ impl SharedHooks {
         let replaces = taken.as_ref().map(|t| &t.replaces);
         let args = json!({ "name": name, "form": form, "accounts": adds, "replaces": replaces });
         self.call(at, cmd::LIBRARY_HOOK_VIEW, args, "Reading the hook…", cx, move |v, view: View, cx| {
-            v.approvals += 1;
-            let id = v.approvals;
+            let scroll = ScrollHandle::new();
             let before = view.approved.as_ref().and_then(|was| was.form.as_ref()).map(|was| was.text.as_str());
             v.approval = Some(Approval {
-                id,
-                focus: cx.focus_handle().tab_stop(true),
+                id: 0,
+                covered: false,
+                keys: Keys::new(cx.focus_handle(), scroll.clone(), cx),
                 to_focus: true,
                 lines: script_lines(before.filter(|was| *was != form.text), &form.text),
                 name,
@@ -1539,22 +1518,39 @@ impl SharedHooks {
                 new,
                 adds,
                 taken,
-                scroll: ScrollHandle::new(),
-                end: Rc::default(),
+                scroll,
+                end: End::default(),
                 armed: false,
                 read: false,
             });
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(ARM).await;
-                let _ = this.update(cx, |v, cx| {
-                    if let Some(a) = v.approval.as_mut().filter(|a| a.id == id) {
-                        a.armed = true;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            v.arm(cx);
         });
+    }
+
+    /// The approval takes a yes once it has been up for `ARM` from now.
+    fn arm(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = &mut self.approval else { return };
+        self.approvals += 1;
+        let id = self.approvals;
+        (a.id, a.armed) = (id, false);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ARM).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(a) = v.approval.as_mut().filter(|a| a.id == id) {
+                    a.armed = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether a dialog lies over the approval. Nobody saw it under one, and a
+    /// second click there would be for that dialog: it is up anew after it.
+    pub fn cover(&mut self, covered: bool, cx: &mut Context<Self>) {
+        let Some(a) = self.approval.as_mut().filter(|a| a.covered != covered) else { return };
+        a.covered = covered;
+        self.arm(cx);
     }
 
     /// The person's yes.

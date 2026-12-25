@@ -871,7 +871,7 @@ pub(crate) fn incoming(request: Option<&str>, pending: Option<usize>, cx: &mut A
 }
 
 impl Render for PanelLayer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else {
             let Some(request) = &self.library_request else { return div().id("panels") };
             let p = self.models.shell.read(cx).palette();
@@ -897,6 +897,18 @@ impl Render for PanelLayer {
                     .child(crate::kit::button("open-library-review", &p, "Review", true, review)),
             );
         };
+        // A click beside the panel gives the focus to this frame.
+        if self.focus.is_focused(window)
+            && let Open::Library(v) = open
+            && let Some(home) = v.read(cx).approval_focus(cx)
+        {
+            let frame = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if frame.is_focused(window) {
+                    home.focus(window, cx);
+                }
+            });
+        }
         let p = self.models.shell.read(cx).palette();
         div()
             .id("panels")

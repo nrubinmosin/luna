@@ -3,6 +3,7 @@
 //! time or core changes nothing.
 
 use super::*;
+use crate::dialogs::keys::Stop;
 use crate::library::AccountRef;
 use crate::library::demo::answer;
 use gpui::{Bounds, Pixels, px};
@@ -155,8 +156,155 @@ fn a_script_is_read_to_its_end_and_let_run_by_the_keyboard(cx: &mut TestAppConte
     // Back, then Let it run.
     f.cx.simulate_keystrokes("tab tab");
     press_enter(&mut f);
+    assert_eq!(f.calls(cmd::LIBRARY_HOOK_APPROVE).len(), 0, "straight after Tab");
+    wait(&mut f, 500);
+    press_enter(&mut f);
     assert_eq!(f.calls(cmd::LIBRARY_HOOK_APPROVE).len(), 1);
     assert_eq!(up(&mut f).0, None);
+}
+
+fn wait(f: &mut Fixture<'_>, ms: u64) {
+    f.cx.executor().advance_clock(Duration::from_millis(ms));
+    f.cx.run_until_parked();
+}
+
+/// The approval's keyboard, and the button it is on.
+fn on_button(f: &mut Fixture<'_>) -> Option<Stop> {
+    let keys = f.library().read_with(f.cx, |v, cx| v.shared_approval_keys(cx));
+    f.cx.update(|window, cx| keys.read(cx).on(window))
+}
+
+/// Keys typed on after the click that asked for it are not the approval's: they
+/// let nothing run and read no script.
+#[gpui::test]
+fn keys_typed_on_let_no_hook_run_and_read_no_script(cx: &mut TestAppContext) {
+    let mut f = shared(cx, "library-shared");
+    fill(&mut f, "exit 2");
+    act(&mut f, "look", "");
+    for (after, key) in
+        [(300, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter"), (80, "tab"), (450, "tab"), (80, "enter")]
+    {
+        wait(&mut f, after);
+        match key {
+            "enter" => press_enter(&mut f),
+            key => f.cx.simulate_keystrokes(key),
+        }
+        assert_eq!((up(&mut f).0, f.calls(cmd::LIBRARY_HOOK_APPROVE).len()), (Some("approval"), 0), "{key}");
+        assert_eq!(on_button(&mut f), None, "asleep all along: {key}");
+    }
+    // The rule of every request: awake, the no first, and Tab stays in it.
+    wait(&mut f, 500);
+    for stop in [Stop::Deny, Stop::Allow, Stop::Close, Stop::Deny] {
+        f.cx.simulate_keystrokes("tab");
+        assert_eq!(on_button(&mut f), Some(stop));
+    }
+    press_enter(&mut f);
+    assert_eq!(up(&mut f).0, Some("form"), "Back needs no wait");
+
+    act(&mut f, "text", &"echo a line of it\n".repeat(300));
+    act(&mut f, "look", "");
+    for (after, key) in [(100, "end"), (100, "home"), (450, "end"), (450, "home")] {
+        wait(&mut f, after);
+        f.cx.simulate_keystrokes(key);
+    }
+    for key in ["down", "pagedown"] {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        for _ in 0..80 {
+            f.cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: true, prefer_character_input: false });
+            wait(&mut f, 30);
+        }
+    }
+    wait(&mut f, 500);
+    assert!(!can_allow(&mut f), "its end was not read");
+    for stop in [Stop::Deny, Stop::Close] {
+        f.cx.simulate_keystrokes("tab");
+        assert_eq!(on_button(&mut f), Some(stop), "Tab passes the closed yes");
+    }
+}
+
+/// The core can answer "Look at it" only once a helper's request is up: the
+/// approval drawn under that one takes no key and no focus, and has both when
+/// the request is answered.
+#[gpui::test]
+fn an_approval_drawn_under_a_request_takes_no_keys(cx: &mut TestAppContext) {
+    let mut f = shared(cx, "library-shared");
+    f.host.answer(crate::dialogs::cmd::HELPER_APPROVAL_ANSWER, Value::Null);
+    fill(&mut f, "exit 2");
+    f.host.defer(cmd::LIBRARY_HOOK_VIEW);
+    act(&mut f, "look", "");
+    f.cx.update(|window, cx| assert!(crate::dialogs::drive("dialog", "helper-approval", window, cx)));
+    f.cx.run_until_parked();
+    let view = crate::library::demo::shared::view("library-shared", &f.calls(cmd::LIBRARY_HOOK_VIEW)[0]);
+    assert!(f.host.resolve(cmd::LIBRARY_HOOK_VIEW, Ok(view)));
+    f.cx.run_until_parked();
+    assert_eq!(up(&mut f).0, Some("approval"));
+    // The way to the request's yes, each key after a rest.
+    for key in ["tab", "tab"] {
+        wait(&mut f, 500);
+        f.cx.simulate_keystrokes(key);
+        assert_eq!(on_button(&mut f), None);
+    }
+    wait(&mut f, 500);
+    press_enter(&mut f);
+    assert_eq!(f.calls(cmd::LIBRARY_HOOK_APPROVE).len(), 0);
+    assert_eq!(f.calls(crate::dialogs::cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+    // It is up from now: no second click of the first, and then its keyboard.
+    assert!(!can_allow(&mut f));
+    act(&mut f, "allow", "");
+    wait(&mut f, 500);
+    assert!(can_allow(&mut f));
+    for stop in [Stop::Deny, Stop::Allow] {
+        f.cx.simulate_keystrokes("tab");
+        assert_eq!(on_button(&mut f), Some(stop));
+    }
+    assert_eq!(f.calls(cmd::LIBRARY_HOOK_APPROVE).len(), 0);
+    wait(&mut f, 500);
+    press_enter(&mut f);
+    assert_eq!(f.calls(cmd::LIBRARY_HOOK_APPROVE).len(), 1);
+}
+
+/// A click beside the panel leaves the approval its keyboard.
+#[gpui::test]
+fn a_click_beside_the_panel_keeps_the_approvals_keyboard(cx: &mut TestAppContext) {
+    let mut f = shared(cx, "library-shared");
+    fill(&mut f, "exit 2");
+    act(&mut f, "look", "");
+    f.cx.simulate_click(gpui::point(px(4.), px(300.)), gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert_eq!(up(&mut f).0, Some("approval"));
+    wait(&mut f, 500);
+    f.cx.simulate_keystrokes("tab");
+    assert_eq!(on_button(&mut f), Some(Stop::Deny));
+}
+
+/// A helper's request that comes up over it has the keys to itself, and the
+/// approval takes none of them for its own.
+#[gpui::test]
+fn a_request_over_the_approval_has_the_keys_alone(cx: &mut TestAppContext) {
+    let mut f = shared(cx, "library-shared");
+    f.host.answer(crate::dialogs::cmd::HELPER_APPROVAL_ANSWER, Value::Null);
+    fill(&mut f, "exit 2");
+    act(&mut f, "look", "");
+    wait(&mut f, 500);
+    f.cx.simulate_keystrokes("tab tab");
+    assert_eq!(on_button(&mut f), Some(Stop::Allow));
+    f.cx.update(|window, cx| assert!(crate::dialogs::drive("dialog", "helper-approval", window, cx)));
+    f.cx.run_until_parked();
+    // One that is none of either's, then the person's way through the request.
+    f.cx.simulate_keystrokes("x");
+    wait(&mut f, 500);
+    f.cx.simulate_keystrokes("tab tab");
+    wait(&mut f, 500);
+    press_enter(&mut f);
+    assert_eq!(f.calls(crate::dialogs::cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+    assert_eq!((up(&mut f).0, f.calls(cmd::LIBRARY_HOOK_APPROVE).len()), (Some("approval"), 0));
+    // Back in the approval, on no button: its keyboard starts anew.
+    let keys = f.library().read_with(f.cx, |v, cx| v.shared_approval_keys(cx));
+    let ringed = f.cx.update(|window, cx| keys.read(cx).ringed(window));
+    assert!(!ringed);
+    wait(&mut f, 500);
+    f.cx.simulate_keystrokes("tab");
+    assert_eq!(on_button(&mut f), Some(Stop::Deny));
 }
 
 /// The timer of an approval that is gone arms no other one.

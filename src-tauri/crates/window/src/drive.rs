@@ -7,7 +7,8 @@
 //! the polling runs only while a file is named. A line runs once it is whole,
 //! its newline written: one read while it is being appended waits for it.
 //!
-//! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation.
+//! - `keys ctrl-c enter shift-pageup`: keystrokes, in gpui's notation, each
+//!   key pressed and let go of.
 //! - `text some words`: each character typed.
 //! - `links`: the UI links and current board target in the log.
 //! - `board-target this-pc` or `board-target work`: focus that target on the board.
@@ -322,7 +323,12 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     _ => log::warn!("drive: {line}: not understood"),
                 }
             }
-            "keys" | "text" => {
+            "keys" => {
+                for k in keys {
+                    crate::dialogs::strike(k, window, cx);
+                }
+            }
+            "text" => {
                 for k in keys {
                     window.dispatch_keystroke(k, cx);
                 }

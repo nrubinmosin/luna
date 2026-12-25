@@ -378,6 +378,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-no-git", "newchat-create", "newchat"),
     popup("dialog-delete", "delete-yes", "delete"),
     popup("dialog-docker-held", "held-remember", "docker-held"),
+    popup("dialog-docker-held-keys", "held-remember", "docker-held"),
     popup("dialog-docker-network-join", "held-allow", "docker-held"),
     popup("dialog-helper-approval", "approval-allow", "helper-approval"),
     popup("dialog-helper-approval-keys", "approval-allow", "helper-approval"),

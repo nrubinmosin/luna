@@ -674,9 +674,9 @@ matcher, the timeout, what runs the script (`bash`, `sh`, `pwsh`,
 `powershell`, `python` or `node`) and the script itself, typed or from a file.
 **Look at it…** then shows all that your yes covers: the accounts, the exact
 command each CLI gets, with the full path of the program, and the script to
-its end. **Let it run** opens once you have scrolled there, with the wheel or
-with the arrow keys, Page Down or End. No session can add, change or approve a
-hook.
+its end. **Let it run** opens once you have scrolled there, with the wheel or by
+the [keyboard](agents-and-tools.md#by-the-keyboard), which works as it does for a
+helper's request. No session can add, change or approve a hook.
 
 An edit asks again. The version you approved before goes on until you let the
 new one run. What differs is marked: the old event, matcher, timeout, program or

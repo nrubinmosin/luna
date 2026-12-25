@@ -123,19 +123,28 @@ impl D<'_> {
         self.settle();
     }
 
+    /// The keyboard of the request that is up.
     #[cfg(debug_assertions)]
-    fn request(&mut self) -> Entity<super::approval::View> {
+    fn request_keys(&mut self) -> Entity<super::keys::Keys> {
         match self.dialog() {
-            Some(Dialog::HelperApproval(v)) => v,
+            Some(Dialog::HelperApproval(v)) => v.read_with(self.cx, |v, _| v.keys.clone()),
+            Some(Dialog::Held(v)) => v.read_with(self.cx, |v, _| v.keys.clone()),
             _ => panic!("no request is up"),
         }
     }
 
-    /// The button of a helper's request that the keyboard is on.
+    /// The button of a request that the keyboard is on.
     #[cfg(debug_assertions)]
     fn on_button(&mut self) -> Option<super::keys::Stop> {
-        let v = self.request();
-        self.cx.update(|window, cx| v.read(cx).on(window))
+        let keys = self.request_keys();
+        self.cx.update(|window, cx| keys.read(cx).on(window))
+    }
+
+    /// How far down the request is scrolled.
+    #[cfg(debug_assertions)]
+    fn scrolled(&mut self) -> gpui::Pixels {
+        let keys = self.request_keys();
+        keys.read_with(self.cx, |k, _| -k.scroll.offset().y)
     }
 
     /// So long goes by.
@@ -148,14 +157,14 @@ impl D<'_> {
     /// The request is up and nothing was answered.
     #[cfg(debug_assertions)]
     fn unanswered(&mut self, why: &str) {
-        assert_eq!(self.name(), Some("helper-approval"), "{why}");
-        assert!(self.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "{why}");
+        assert!(matches!(self.name(), Some("helper-approval" | "docker-held")), "{why}");
+        assert!(self.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty() && self.calls(cmd::HELD_ANSWER).is_empty(), "{why}");
     }
 
     #[cfg(debug_assertions)]
     fn ringed(&mut self) -> bool {
-        let v = self.request();
-        self.cx.update(|window, cx| v.read(cx).ringed(window))
+        let keys = self.request_keys();
+        self.cx.update(|window, cx| keys.read(cx).ringed(window))
     }
 
     /// A helper's request has been up long enough to take a yes.
@@ -428,6 +437,25 @@ fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut Test
     d.cx.update(|_, cx| {
         assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::environments::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
     });
+}
+
+/// The menu of a dialog's text field, which only Linux has drawn by the
+/// component library, over the window: Esc is the menu's, and then the dialog's.
+#[gpui::test]
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn esc_closes_a_text_fields_menu_before_its_dialog(cx: &mut TestAppContext) {
+    let mut d = removable_environment(cx);
+    d.click("environments-new");
+    let at = d.cx.debug_bounds("environment-new-name").unwrap().center();
+    d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    d.settle();
+    let menu = |d: &mut D<'_>| d.cx.update(|window, _| window.context_stack().iter().any(|c| c.contains("PopupMenu")));
+    assert!(menu(&mut d));
+    d.press("escape");
+    assert_eq!((menu(&mut d), d.name()), (false, Some("environment-new")));
+    d.press("escape");
+    assert_eq!(d.name(), None);
 }
 
 /// A name the core would refuse is refused before it is asked.
@@ -2727,6 +2755,14 @@ fn a_peeks_delete_asks_and_cancel_gives_the_peek_back_its_keyboard(cx: &mut Test
     assert!(d.state().find("c-notes").is_some());
     assert!(d.calls(cmd::DELETE_SESSION).is_empty());
     assert!(peek_has_it(&mut d), "back in the peek's frame");
+    // Also after clicks on the title bar, which give the window's frame the focus.
+    d.click("peek-menu");
+    d.click("menu-delete");
+    d.click("title-menu");
+    d.click("title-menu");
+    d.click("delete-cancel");
+    assert_eq!(d.name(), None);
+    assert!(peek_has_it(&mut d), "back in the peek's frame, not the window's");
     d.cx.simulate_keystrokes("escape");
     d.settle();
     assert_eq!(d.state().peek, None, "Esc closed the peek");
@@ -4637,6 +4673,7 @@ fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
     d.cx.dispatch_action(super::Confirm);
     d.settle();
     assert!(d.calls(cmd::HELD_ANSWER).is_empty());
+    d.arm_approval();
     d.click("held-allow");
     assert_eq!(d.name(), None);
     let answers = d.calls(cmd::HELD_ANSWER);
@@ -4827,7 +4864,7 @@ fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) 
     assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
     assert!(d.drawn("approval-more"), "it says why Allow is closed");
     let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
-    let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+    let scroll = view.read_with(d.cx, |v, cx| v.keys.read(cx).scroll.clone());
     assert!(f32::from(scroll.max_offset().y) > 100., "it does not fit");
     view.update(d.cx, |_, cx| {
         scroll.scroll_to_bottom();
@@ -4903,8 +4940,7 @@ fn a_long_request_is_read_and_allowed_from_the_keyboard(cx: &mut TestAppContext)
     d.press("tab");
     d.press("tab");
     assert_eq!(d.on_button(), Some(Stop::Close), "Allow is closed");
-    let view = d.request();
-    let at = |d: &mut D<'_>| view.read_with(d.cx, |v, _| -v.scroll().offset().y);
+    let at = |d: &mut D<'_>| d.scrolled();
     d.press("down");
     let line = at(&mut d);
     assert!(line > gpui::px(0.));
@@ -4934,6 +4970,242 @@ fn a_long_request_is_read_and_allowed_from_the_keyboard(cx: &mut TestAppContext)
     d.press("end");
     assert!(!d.drawn("approval-more"));
     assert_eq!(d.on_button(), None);
+}
+
+/// A Docker request comes up under the same hands: the same keys, for its two
+/// yeses, and a click counts for either only once the request could be read.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_docker_request_goes_by_the_keys_of_every_request(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
+    let ask = |d: &mut D<'_>, id: &str, long: bool| {
+        let mut ask = super::held::sample();
+        ask["id"] = json!(id.repeat(32));
+        ask["question"]["id"] = ask["id"].clone();
+        if long {
+            ask["question"]["fields"] = json!(vec!["Windows path E:\\fixtures mounted at /data (read-only)"; 60]);
+        }
+        d.mailbox.event(crate::event::DOCKER_HELD, ask);
+        d.settle();
+        assert_eq!(d.name(), Some("docker-held"));
+    };
+    // A chat's mode switched, or a list walked, and the draft sent.
+    ask(&mut d, "1", false);
+    for (after, key) in
+        [(300, "shift-tab"), (250, "shift-tab"), (150, "shift-tab"), (80, "enter"), (80, "tab"), (450, "tab"), (80, "enter")]
+    {
+        d.wait(after);
+        d.press(key);
+        d.unanswered(key);
+        assert_eq!(d.on_button(), None, "asleep all along: {key}");
+    }
+    // Awake, round its buttons, and straight after a Tab neither yes counts.
+    d.wait(500);
+    for stop in [Stop::Deny, Stop::Allow, Stop::Remember] {
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(stop));
+        if stop != Stop::Deny {
+            d.press("enter");
+            d.unanswered("straight after Tab");
+        }
+    }
+    d.wait(500);
+    d.press("enter");
+    let answer = |id: &str, allow: bool| json!({ "environment": "a".repeat(32), "id": id.repeat(32), "allow": allow });
+    let mut remembered = answer("1", true);
+    remembered["remember"] = json!(true);
+    let mut answers = vec![remembered];
+    assert_eq!(d.calls(cmd::HELD_ANSWER), answers);
+    for (id, tabs, allow) in [("2", 2, true), ("3", 1, false), ("4", 4, false)] {
+        ask(&mut d, id, false);
+        d.wait(500);
+        for _ in 0..tabs {
+            d.press("tab");
+        }
+        d.wait(500);
+        d.press("space");
+        answers.push(answer(id, allow));
+        assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER)), (None, answers.clone()));
+    }
+    // A long one: End and Home, or a held key, typed for a chat read nothing.
+    ask(&mut d, "5", true);
+    for (after, key) in [(100, "end"), (100, "home"), (450, "end"), (450, "home")] {
+        d.wait(after);
+        d.press(key);
+    }
+    for _ in 0..60 {
+        d.key_down("down", true);
+        d.wait(30);
+    }
+    d.key_up("down");
+    assert_eq!(d.scrolled(), gpui::px(0.));
+    d.wait(500);
+    assert!(d.drawn("held-more"));
+    for id in ["held-allow", "held-remember"] {
+        d.click(id);
+        assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER).len()), (Some("docker-held"), answers.len()), "{id}: not read to its end");
+    }
+    d.wait(500);
+    for stop in [Stop::Deny, Stop::Close] {
+        d.press("tab");
+        assert_eq!(d.on_button(), Some(stop), "Tab passes both by");
+    }
+    d.press("end");
+    assert!(!d.drawn("held-more"));
+    d.click("held-allow");
+    answers.push(answer("5", true));
+    assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER)), (None, answers.clone()));
+    // A second click, meant for the one before.
+    ask(&mut d, "6", false);
+    d.click("held-allow");
+    assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER).len()), (Some("docker-held"), answers.len()));
+}
+
+/// While a yes that Luna keeps is on its way nothing takes the dialog down, so
+/// that a save that failed is always told.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_docker_yes_on_its_way_is_not_closed_over_its_error(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(cmd::HELD_ANSWER));
+    let sample = super::held::sample();
+    d.mailbox.event(crate::event::DOCKER_HELD, sample.clone());
+    d.settle();
+    d.wait(500);
+    d.click("held-remember");
+    assert_eq!(d.calls(cmd::HELD_ANSWER).len(), 1);
+    for stop in ["tab", "tab", "shift-tab"] {
+        d.wait(500);
+        d.press(stop);
+        assert_eq!(d.on_button(), None, "no button takes a click");
+        d.press("enter");
+    }
+    d.press("escape");
+    d.click("held-deny");
+    d.click("docker-held-close");
+    // The question is over for the core, and another takes its place.
+    let mut next = sample.clone();
+    next["id"] = json!("e".repeat(32));
+    next["question"]["id"] = next["id"].clone();
+    d.mailbox.event(crate::event::DOCKER_HELD, next);
+    d.settle();
+    assert_eq!((d.name(), d.calls(cmd::HELD_ANSWER).len()), (Some("docker-held"), 1));
+    assert!(d.host.resolve(cmd::HELD_ANSWER, Err("the disk is full".into())));
+    d.settle();
+    assert_eq!(d.name(), Some("docker-held"));
+    let error = |d: &mut D<'_>| {
+        let Some(Dialog::Held(v)) = d.dialog() else { panic!("a question is up") };
+        v.read_with(d.cx, |v, _| v.error().map(str::to_owned))
+    };
+    assert_eq!(error(&mut d).as_deref(), Some("the disk is full"));
+    // Read, it goes, and the one that waited comes up.
+    d.press("escape");
+    assert_eq!((d.name(), error(&mut d)), (Some("docker-held"), None));
+    // One that is never answered does not stay for good.
+    d.wait(500);
+    d.click("held-remember");
+    d.press("escape");
+    // Nor does New chat take its place: it comes after it.
+    d.cx.dispatch_action(crate::keys::NewChat);
+    d.settle();
+    assert_eq!(error(&mut d), None);
+    d.wait(10_000);
+    assert!(error(&mut d).unwrap().starts_with(super::approval::UNANSWERED));
+    d.press("escape");
+    assert_eq!(d.name(), Some("new-chat"));
+}
+
+/// The same for a helper's request: its no closes nothing over "Allowing...".
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_helpers_yes_on_its_way_is_not_closed_over_its_error(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(cmd::HELPER_APPROVAL_ANSWER));
+    let error = |d: &mut D<'_>| {
+        let Some(Dialog::HelperApproval(v)) = d.dialog() else { panic!("the request is up") };
+        v.read_with(d.cx, |v, _| v.error().map(str::to_owned))
+    };
+    for (id, answer) in [("1", Some("the request is over")), ("2", None)] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, short(id));
+        d.settle();
+        d.wait(500);
+        d.click("approval-allow");
+        d.wait(500);
+        d.press("tab");
+        assert_eq!(d.on_button(), None, "no button takes a click");
+        d.press("enter");
+        d.press("escape");
+        d.click("approval-deny");
+        d.click("helper-approval-close");
+        // The core tells every window that it is over before it answers this one.
+        d.mailbox.event(crate::event::HELPER_APPROVAL, json!({ "id": id.repeat(32) }));
+        d.settle();
+        assert_eq!(error(&mut d), None);
+        match answer {
+            Some(why) => assert!(d.host.resolve(cmd::HELPER_APPROVAL_ANSWER, Err(why.into()))),
+            None => d.wait(10_000),
+        }
+        d.settle();
+        assert_eq!(error(&mut d).as_deref(), Some(answer.unwrap_or(super::approval::UNANSWERED)));
+        d.press("escape");
+        assert_eq!(d.name(), None);
+    }
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 2, "two yeses and no no");
+}
+
+/// The driver's `keys` presses a button as a person does, pauses included.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn the_drivers_keys_press_a_button_of_a_request(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("1"));
+    d.settle();
+    let keys = |d: &mut D<'_>, keys: &str| {
+        d.cx.update(|window, cx| assert!(super::drive("keys", keys, window, cx)));
+        d.settle();
+    };
+    d.wait(500);
+    keys(&mut d, "tab tab enter");
+    d.unanswered("straight after Tab");
+    d.wait(500);
+    keys(&mut d, "enter");
+    assert_eq!((d.name(), d.calls(cmd::HELPER_APPROVAL_ANSWER).len()), (None, 1));
+}
+
+/// What takes the focus behind a dialog gives it back, and no key reaches it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn what_is_behind_a_dialog_takes_no_keyboard(cx: &mut TestAppContext) {
+    use super::keys::Stop;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let behind = d.models.home.clone();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short("1"));
+    d.settle();
+    d.wait(500);
+    d.press("tab");
+    assert_eq!(d.on_button(), Some(Stop::Deny));
+    // Taken between two frames: it keeps the button it was on.
+    d.cx.update(|window, cx| behind.focus(window, cx));
+    d.settle();
+    assert_eq!(d.on_button(), Some(Stop::Deny));
+    // A key that comes before the next frame is nobody's.
+    let layer = d.view.read_with(d.cx, |v, _| v.dialogs.clone());
+    d.cx.update(|window, cx| {
+        behind.focus(window, cx);
+        window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-n").unwrap(), cx);
+        assert!(layer.read(cx).focus.contains_focused(window, cx));
+    });
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"), "no binding had it");
+    // It is the person's to answer as before.
+    d.wait(500);
+    d.press("tab");
+    d.wait(500);
+    while d.on_button() != Some(Stop::Allow) {
+        d.press("tab");
+    }
+    d.wait(500);
+    d.press("enter");
+    assert_eq!((d.name(), d.calls(cmd::HELPER_APPROVAL_ANSWER).len()), (None, 1));
 }
 
 /// The request `id`, short enough to be read at once.
@@ -4991,8 +5263,7 @@ fn keys_typed_for_a_chat_read_no_list(cx: &mut TestAppContext) {
     use super::keys::Stop;
     let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
     let unread = |d: &mut D<'_>, why: &str| {
-        let view = d.request();
-        assert_eq!(view.read_with(d.cx, |v, _| v.scroll().offset().y), gpui::px(0.), "{why}");
+        assert_eq!(d.scrolled(), gpui::px(0.), "{why}");
         d.wait(500);
         assert!(d.drawn("approval-more"), "{why}");
         for stop in [Stop::Deny, Stop::Close] {
@@ -5258,7 +5529,7 @@ fn a_chats_changes_to_the_settings_are_allowed_as_one_list(cx: &mut TestAppConte
     assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "the last change is out of sight");
     assert!(d.drawn("approval-more"), "and the dialog says to scroll to it");
     let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
-    let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+    let scroll = view.read_with(d.cx, |v, cx| v.keys.read(cx).scroll.clone());
     view.update(d.cx, |_, cx| {
         scroll.scroll_to_bottom();
         cx.notify();
@@ -5333,7 +5604,7 @@ fn a_short_request_is_allowed_unscrolled_on_a_small_screen(cx: &mut TestAppConte
         d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(spawn));
         d.settle();
         let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
-        let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+        let scroll = view.read_with(d.cx, |v, cx| v.keys.read(cx).scroll.clone());
         assert!(f32::from(scroll.max_offset().y) > 0., "the lines about it do not fit");
         d.arm_approval();
         d.click("approval-allow");
@@ -5481,6 +5752,7 @@ fn held_requests_expire_and_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
     assert_eq!(d.name(), None);
     d.mailbox.event(event, super::held::sample());
     d.settle();
+    d.arm_approval();
     d.host.reconnect(2);
     d.click("held-allow");
     assert!(d.calls(cmd::HELD_ANSWER).is_empty());
@@ -5492,6 +5764,7 @@ fn host_read_remember_uses_the_held_id_and_host_connection(cx: &mut TestAppConte
     let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
     d.mailbox.event(crate::event::DOCKER_HELD, super::held::sample());
     d.settle();
+    d.arm_approval();
     d.click("held-remember");
     assert_eq!(d.name(), None);
     assert_eq!(d.calls(cmd::HELD_ANSWER), vec![json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true,"remember":true})]);
@@ -5512,6 +5785,7 @@ fn net_join_dialog_approves_the_held_request_with_no_implicit_folder_grant(cx: &
     sample["question"]["networks"] = json!([{"id":"d".repeat(64),"name":"dev-dependencies"}]);
     d.mailbox.event(crate::event::DOCKER_HELD, sample);
     d.settle();
+    d.arm_approval();
     d.click("held-allow");
     assert_eq!(d.name(), None);
     assert_eq!(d.calls(cmd::HELD_ANSWER), vec![json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true})]);

@@ -23,6 +23,7 @@ use super::{
     shown_system,
 };
 use crate::desktop::{Pick, PickKind};
+use crate::dialogs::keys::{Keys, Stop};
 use crate::environments::{WayIn, start_environment, way_in};
 use crate::host::Attachment;
 use crate::kit::text::visible;
@@ -1307,25 +1308,19 @@ impl LibraryPanel {
         body: Div,
         foot: Div,
         close: OnClick,
-        handle: Option<&ScrollHandle>,
+        keys: Option<&Keys>,
         p: &Palette,
     ) -> Div {
         let body = ui::scroll(SharedString::from(format!("{id}-scroll")), p, body.flex().flex_col().min_h_0().p(u(10.)).gap(u(8.)));
-        let body = if let Some(handle) = handle { body.tracked(handle) } else { body };
+        let body = if let Some(keys) = keys { body.tracked(&keys.scroll) } else { body };
         let content =
             div().flex().flex_col().min_h_0().child(body).child(foot.flex().flex_none().justify_end().gap(u(6.)).px(u(10.)).pb(u(10.)));
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(u(12.))
-            .bg(ui::scrim(p))
-            .occlude()
-            .child(ui::frame(p, id, title.to_owned(), u(width), close, content))
+        div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().p(u(12.)).bg(ui::scrim(p)).occlude().child(
+            match keys {
+                Some(keys) => ui::frame_with_close_focus(p, id, title.to_owned(), u(width), close, content, &keys.close),
+                None => ui::frame(p, id, title.to_owned(), u(width), close, content),
+            },
+        )
     }
 
     /// Who gets it, larger than the rest: the words that carry it in the
@@ -1366,10 +1361,19 @@ impl Render for LibraryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tips = ui::tips_on(window);
         // A scroll draws the panel again, and with it is known what was read.
-        let to_focus = self.shared.update(cx, |s, _| {
+        let covered = crate::dialogs::showing(cx);
+        let to_focus = self.shared.update(cx, |s, cx| {
+            s.cover(covered, cx);
+            let ready = s.busy.is_none();
             let approval = s.approval.as_mut()?;
-            approval.look();
-            std::mem::take(&mut approval.to_focus).then(|| approval.focus.clone())
+            if !covered {
+                approval.look();
+            }
+            // On its way it takes no answer, as its buttons and Esc.
+            let yes = [Stop::Allow].into_iter().filter(|_| approval.open());
+            let stops = Stop::with(yes).into_iter().filter(|_| ready);
+            approval.keys.update(cx, |k, cx| k.drawn(stops, window, cx));
+            std::mem::take(&mut approval.to_focus).then(|| approval.keys.read(cx).home.clone())
         });
         if let Some(focus) = to_focus {
             window.defer(cx, move |window, cx| focus.focus(window, cx));

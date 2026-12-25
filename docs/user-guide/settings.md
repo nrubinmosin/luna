@@ -339,6 +339,11 @@ New environments get a filtered Docker socket. For a risky operation
 you may see **Review held Docker request**. Check the environment, image,
 command and requested access. The window shows how long the question has
 been open and whether the command is still waiting. You have ten minutes.
+The buttons to allow become available after half a second, and only when you
+have scrolled to the end of a long request. While Luna saves what you allowed,
+the window stays open, and says so if that failed. The
+[keyboard](agents-and-tools.md#by-the-keyboard) works as it does for a helper's
+request.
 **Allow once** sends that request if the command is waiting. If the
 command ended, approval lets the same user retry the identical request
 once within ten minutes. Python and Testcontainers clients may receive
