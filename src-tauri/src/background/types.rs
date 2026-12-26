@@ -593,10 +593,15 @@ pub struct Queued {
     /// `settle_lines`). None once nothing can come of that line any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
-    /// A core went with it on stdin and nothing can tell whether the model got
-    /// it: its sender decides, and it is not sent again by itself.
+    /// Its turn was cut off with it on stdin, by a core going or a line Luna
+    /// could not read, and nothing can tell whether the model got it: its
+    /// sender decides, and it is not sent again by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maybe_reached: bool,
+    /// The session that sent it is deleted: nobody asks for it once it cannot
+    /// reach the helper any more (queue.rs `keep_for_deleted`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sender_deleted: bool,
     /// Codex: it has gone to the server as the message `line` names (its
     /// `clientUserMessageId`), saved so before it went (appserver.rs
     /// `send_turn`, a steer): a core gone before the server said it took it
@@ -611,9 +616,28 @@ pub struct Queued {
     pub jobs: Vec<JobFooter>,
 }
 
+/// What opens a text whose sender is told that it may have arrived.
+const MAY_HAVE: &str =
+    "[This one MAY have reached it before its turn was cut off: Luna cannot tell. Check what it did before sending it again.]";
+
+/// Whether `told` (`Queued::told`) says that the text may have arrived.
+pub fn may_have_reached(told: &str) -> bool {
+    told.starts_with(MAY_HAVE)
+}
+
 impl Queued {
+    /// Its words for whoever hears that it did not reach the helper, saying so
+    /// where it may have (`maybe_reached`).
+    pub fn told(&self) -> String {
+        if self.maybe_reached {
+            format!("{MAY_HAVE}\n\n{}", self.text)
+        } else {
+            self.text.clone()
+        }
+    }
+
     pub fn new(from: Option<String>, text: String) -> Queued {
-        Queued { from, text, id: new_id(), line: None, maybe_reached: false, sent: false, jobs: Vec::new() }
+        Queued { from, text, id: new_id(), line: None, maybe_reached: false, sender_deleted: false, sent: false, jobs: Vec::new() }
     }
 }
 

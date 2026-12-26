@@ -6,6 +6,8 @@ use crate::agents::delivery::{screen_of, spilled, Reader};
 use crate::agents::lost::{lost_count, lost_whole, undelivered_note};
 use crate::agents::owed::{background_stopped_note, hand_over_scope, looked, queue_settled, seen, AnswerScope};
 use crate::agents::registry::{authorize_view, label, reg};
+use crate::agents::said::{answer_file_of, copy_file, note_file, passed_over_line, recent};
+use crate::agents::stretch::{weight, Most, Stretch};
 use crate::mcp::size;
 use crate::provider::Provider;
 use serde::{Deserialize, Serialize};
@@ -78,6 +80,9 @@ pub struct Reading {
     /// See `Waited::transcript_missing`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub transcript_missing: bool,
+    /// Records among those read were too long to (`passed_over_line`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed_over: Option<String>,
     /// A report read's report was picked by length, its CLI having marked no
     /// final answer (`said::report_guessed`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -282,8 +287,58 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// Messages read off a transcript, with the offset the read stopped at.
-type Messages = (Vec<Message>, u64);
+/// What one look of a read takes of a transcript at a time: many times what one
+/// result carries.
+const PAGE: usize = 1024 * 1024;
+
+/// How many messages there are from byte `at` on, where they end, and how many
+/// records of it could not be read: gone through a page at a time, none kept.
+fn counted(stretch: &dyn Fn(u64, Most) -> Stretch, mut at: u64) -> (usize, u64, usize) {
+    let (mut found, mut passed_over) = (0, 0);
+    loop {
+        let read = stretch(at, Most::bytes(PAGE));
+        found += read.messages.len();
+        passed_over += read.passed_over;
+        at = read.cursor;
+        if !read.more {
+            return (found, at, passed_over);
+        }
+    }
+}
+
+/// Where the `n` messages from byte `at` on end: gone through a page at a time,
+/// none kept.
+fn past(stretch: &dyn Fn(u64, Most) -> Stretch, mut at: u64, mut n: usize) -> u64 {
+    loop {
+        let read = stretch(at, Most { messages: n, ..Most::bytes(PAGE) });
+        n = n.saturating_sub(read.messages.len());
+        at = read.cursor;
+        if n == 0 || !read.more {
+            return at;
+        }
+    }
+}
+
+/// The newest `n` messages from byte `at` on, short of those one result would
+/// have no room for: them, how many there are in all, and as `counted` the rest.
+fn newest(stretch: &dyn Fn(u64, Most) -> Stretch, mut at: u64, n: usize) -> (Vec<Message>, usize, u64, usize) {
+    let mut kept: std::collections::VecDeque<Message> = Default::default();
+    let (mut found, mut bytes, mut passed_over) = (0, 0, 0);
+    loop {
+        let read = stretch(at, Most::bytes(PAGE));
+        found += read.messages.len();
+        passed_over += read.passed_over;
+        bytes += read.messages.iter().map(weight).sum::<usize>();
+        kept.extend(read.messages);
+        while kept.len() > 1 && (kept.len() > n || bytes - weight(&kept[0]) > size::ANSWER * 2) {
+            bytes -= kept.pop_front().map_or(0, |m| weight(&m));
+        }
+        at = read.cursor;
+        if !read.more {
+            return (kept.into(), found, at, passed_over);
+        }
+    }
+}
 
 /// The conversation of a session from `since` (a cursor from an earlier read;
 /// None = from the start), trimmed to the last `last` messages when asked,
@@ -314,26 +369,40 @@ pub fn read(
     // this read, for the cursor it hands back too.
     let past_end = |at: u64| path.as_ref().is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| at > m.len()));
     let from = since.filter(|&at| !past_end(at)).unwrap_or(0);
-    let messages_at = |at: u64| -> Messages {
+    let stretch = |at: u64, most: Most| -> Stretch {
         match &path {
             Some(p) => match known.provider {
-                Provider::Claude => crate::claude::session::messages_from(p, at, with_tools),
-                Provider::Codex => crate::codex::session::messages_from(p, at),
+                Provider::Claude => crate::claude::session::messages_some(p, at, with_tools, most),
+                Provider::Codex => crate::codex::session::messages_some(p, at, most),
             },
-            None => (Vec::new(), at),
+            None => Stretch { cursor: at, ..Stretch::default() },
         }
     };
-    let (mut messages, mut cursor) = messages_at(from);
-    let found = messages.len();
     // Left out at the front (`last`, or the room keeping the newest) and at
-    // the back (the room keeping the oldest).
+    // the back (the room keeping the oldest): of the messages held, and past
+    // them, which a read holds no more of than it may hand over.
     let (mut front, mut back) = (0, 0);
+    let (mut unheld, mut beyond) = (0, 0);
+    let (mut messages, mut cursor, passed_over);
     if let Some(n) = last {
         let n = n.max(1);
-        if messages.len() > n {
-            front = messages.len() - n;
-            messages.drain(..front);
+        let found;
+        (messages, found, cursor, passed_over) = newest(&stretch, from, n);
+        front = found.saturating_sub(n);
+        unheld = found - front - messages.len();
+    } else {
+        let page = stretch(from, Most::bytes(PAGE));
+        let mut unread = page.passed_over;
+        (messages, cursor) = (page.messages, page.cursor);
+        if page.more {
+            let (left, end, passed) = counted(&stretch, cursor);
+            beyond = left;
+            if left == 0 {
+                cursor = end;
+                unread += passed;
+            }
         }
+        passed_over = unread;
     }
     // One it was sent as a file: the words, as the file is its own to read.
     for m in messages.iter_mut().filter(|m| m.role == "user") {
@@ -359,13 +428,15 @@ pub fn read(
         screen: with_screen.then(|| screen_of(pty, id)).flatten(),
         undelivered,
         background_stopped,
+        passed_over: passed_over_line(passed_over),
         report_guessed: false,
         file: None,
         acked: false,
         cut: false,
     };
     let room = reading.room();
-    if messages.iter().map(size::of_value).sum::<usize>() > room {
+    if unheld + beyond > 0 || messages.iter().map(size::of_value).sum::<usize>() > room {
+        let held = messages.len();
         // As many as fit, and the first one taken whatever its size.
         let fit = |sizes: &mut dyn Iterator<Item = usize>| {
             let (mut room, mut keep) = (room, 0);
@@ -380,26 +451,28 @@ pub fn read(
         };
         if last.is_some() {
             let keep = fit(&mut messages.iter().rev().map(size::of_value));
-            reading.rest = messages.len() - keep;
-            if let Some(p) = path.as_ref().filter(|_| reading.rest > 0) {
-                reading.rest_since = Some(if front == 0 { from } else { cursor_after(p, from, cursor, found, front, &messages_at) });
+            messages.drain(..messages.len() - keep);
+            reading.rest = unheld + held - keep;
+            if reading.rest > 0 {
+                reading.rest_since = Some(if front == 0 { from } else { past(&stretch, from, front) });
             }
             front += reading.rest;
-            messages.drain(..reading.rest);
         } else {
             let keep = fit(&mut messages.iter().map(size::of_value));
-            back = messages.len() - keep;
-            reading.rest = back;
-            if back > 0 {
+            if keep < held {
                 messages.truncate(keep);
-                if let Some(p) = &path {
-                    cursor = cursor_after(p, from, cursor, found, keep, &messages_at);
-                }
+                // Where the last of these ends: the next read begins there.
+                cursor = stretch(from, Most::messages(keep)).cursor;
             }
+            back = beyond + held - keep;
+            reading.rest = back;
         }
         // Only one taken whatever its size is over it, and is alone then.
         for m in messages.iter_mut().filter(|m| size::of_value(m) > room) {
-            let file = size::kept(Reader(caller), id, &m.text);
+            // What it was sent may stand here in the words of its message file
+            // (`spilled`), which the transcript only names: no copy.
+            let keep = if m.role == "user" { note_file } else { copy_file };
+            let file = keep(Reader(caller), id, &m.text).map(|path| path.to_string_lossy().into_owned());
             reading.cut |= file.is_none();
             cut_to(m, room, file.as_deref());
         }
@@ -413,7 +486,7 @@ pub fn read(
             && back == 0
             && from <= o.cursor
             && messages.last().is_some_and(|m| m.role == "assistant")
-            && (front == 0 || messages.len() >= messages_at(o.cursor).0.len())
+            && (front == 0 || messages.len() >= counted(&stretch, o.cursor).0)
     });
     // And the session was done with it before the read: a read while it
     // works on has seen a turn on the way, and the answer is still to come.
@@ -458,29 +531,22 @@ fn report_read(caller: &str, id: &str, provider: Provider, since: Option<u64>) -
         Some(at) => at,
         None => owed.map_or(0, |o| o.cursor),
     };
-    let read_at = |at: u64| -> Messages {
-        match &path {
-            Some(p) => match provider {
-                Provider::Claude => crate::claude::session::messages_from(p, at, false),
-                Provider::Codex => crate::codex::session::messages_from(p, at),
-            },
-            None => (Vec::new(), at),
-        }
-    };
-    let (mut found, cursor) = read_at(from);
+    let read_at = |at: u64| path.as_ref().map_or_else(Default::default, |p| recent(p, provider, at));
+    let mut found = read_at(from);
+    let cursor = if path.is_some() { found.end } else { from };
     if found.is_empty() && since.is_none() && from > 0 {
-        found = read_at(0).0.into_iter().last().into_iter().collect();
+        found = read_at(0).last_alone();
     }
     let previous = since.is_none().then(|| owed.and_then(|o| o.request_match)).flatten();
-    let replies = crate::agents::said::said_of(found).asked_after(crate::agents::owed::requests_of(caller, id), previous);
+    let replies = found.said(false).asked_after(crate::agents::owed::requests_of(caller, id), previous);
     let report_guessed = crate::agents::said::report_guessed(&replies);
     // The rest it said is a file away, report first, for a caller that wants it.
-    let whole = || size::kept(Reader(caller), id, &crate::agents::said::answer_text(&replies));
+    let whole = || answer_file_of(Reader(caller), id, &replies, "").map(|path| path.to_string_lossy().into_owned());
     let text = crate::agents::said::report_text(&replies);
     let (state, ask) = state_of(id);
     let mut reading = Reading {
         transcript_missing: text.is_none() && !transcript_found(pty, id),
-        rest: replies.len().saturating_sub(text.iter().len()),
+        rest: replies.total().saturating_sub(text.iter().len()),
         rest_since: None,
         messages: Vec::new(),
         cursor,
@@ -490,8 +556,9 @@ fn report_read(caller: &str, id: &str, provider: Provider, since: Option<u64>) -
         screen: None,
         undelivered: None,
         background_stopped: background_stopped_note(caller, id).0,
+        passed_over: replies.passed_over_line(),
         report_guessed,
-        file: (replies.len() > 1).then(whole).flatten(),
+        file: (replies.total() > 1).then(whole).flatten(),
         acked: false,
         cut: false,
     };
@@ -587,34 +654,6 @@ fn cut_to(message: &mut Message, room: usize, file: Option<&str>) {
     let room = room.saturating_sub(size::of_value(message));
     let at = file.map_or(r#"transcript via luna_session_get include:["paths"]"#.into(), |file| format!("whole: {file}"));
     message.text = size::cut(&text, room, &at);
-}
-
-/// Where a read from `from`, which found `found` messages up to `end` and
-/// hands over the first `keep` of them, is to pick up again: the first line
-/// start past which only the rest are left. What the transcript gains
-/// meanwhile is not counted as the rest; should it grow in the middle of a
-/// look, the cursor lands early, and a message comes twice rather than not
-/// at all.
-fn cursor_after(path: &std::path::Path, from: u64, end: u64, found: usize, keep: usize, messages_at: &dyn Fn(u64) -> Messages) -> u64 {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(from))?;
-        f.take(end.saturating_sub(from)).read_to_end(&mut bytes)
-    });
-    // Not knowing where the kept ones end, start this page over: they come
-    // twice rather than the rest not at all.
-    if read.is_err() {
-        return from;
-    }
-    let starts: Vec<u64> = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| from + i as u64 + 1).collect();
-    let past_kept = |at: u64| {
-        let (after, reached) = messages_at(at);
-        let grown = if reached > end { messages_at(end).0.len() } else { 0 };
-        found.saturating_sub(after.len().saturating_sub(grown)) >= keep
-    };
-    // The last start is `end` itself, past every one of them.
-    starts.get(starts.partition_point(|&at| !past_kept(at))).copied().unwrap_or(end)
 }
 
 #[cfg(test)]
@@ -880,6 +919,21 @@ mod tests {
         std::fs::write(&path, format!("{}\n", serde_json::json!({ "type": "user", "message": { "content": typed } }))).unwrap();
         let read = || read(caller, id, None, None, false, false, &crate::mcp::Call::new()).unwrap().messages.remove(0).text;
         assert_eq!(read(), words);
+
+        // Too long for the result, they go to a file that is not taken for a
+        // copy of the transcript, which only names the message's.
+        let words = "word ".repeat(20_000);
+        let typed_long = crate::agents::delivery::spill_sent("sf-other", id, &words);
+        std::fs::write(&path, format!("{}\n", serde_json::json!({ "type": "user", "message": { "content": typed_long } }))).unwrap();
+        let theirs = crate::agents::notes_of(caller);
+        assert!(read().contains(&*theirs.to_string_lossy()));
+        let files: Vec<_> = std::fs::read_dir(&theirs).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        assert!(!files[0].to_string_lossy().ends_with(crate::agents::keep::COPY), "{files:?}");
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), words);
+        std::fs::remove_dir_all(&theirs).unwrap();
+
+        std::fs::write(&path, format!("{}\n", serde_json::json!({ "type": "user", "message": { "content": typed } }))).unwrap();
         std::fs::remove_dir_all(&own).unwrap();
         assert_eq!(read(), typed, "swept, there is only the line");
 
@@ -889,26 +943,62 @@ mod tests {
         forget(caller);
     }
 
+    /// Where the messages left out by a `last` end is found a page at a time,
+    /// however many there are: a page is all one look is asked for.
     #[test]
-    fn a_cut_read_goes_on_where_the_kept_messages_end() {
-        let path = std::env::temp_dir().join(format!("luna-cursor-after-{}.jsonl", std::process::id()));
-        std::fs::write(&path, "a\nb\nc\n").unwrap();
-        // One message a line, as the transcript readers count them.
-        let messages_at = |at: u64| -> Messages {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let rest = &text[(at as usize).min(text.len())..];
-            (
-                rest.lines()
-                    .map(|l| Message { role: "assistant".into(), text: l.into(), after_cli: false, joined: false, final_answer: false })
-                    .collect(),
-                text.len() as u64,
-            )
+    fn where_the_rest_begins_is_counted_in_pages() {
+        // Messages of half a page each, ten bytes apart.
+        let look = |at: u64, most: Most| {
+            assert!(most.bytes <= PAGE, "asked for {most:?}");
+            let said =
+                |_| Message { role: "assistant".into(), text: "w".repeat(PAGE / 2), after_cli: false, joined: false, final_answer: false };
+            let messages: Vec<Message> = (0..most.messages.min(2)).map(said).collect();
+            Stretch { cursor: at + messages.len() as u64 * 10, messages, more: true, passed_over: 0 }
         };
-        assert_eq!(cursor_after(&path, 0, 6, 3, 1, &messages_at), 2);
-        assert_eq!(cursor_after(&path, 2, 6, 2, 1, &messages_at), 4);
+        assert_eq!(past(&look, 100, 7), 170);
+        assert_eq!(past(&look, 100, 1), 110);
+    }
+
+    /// Pages of one message each, and the newest few, over more than one look
+    /// holds: every message comes once, in order, and what is left out is
+    /// counted.
+    #[test]
+    fn a_conversation_longer_than_a_look_is_paged_and_counted_whole() {
+        let path = std::env::temp_dir().join(format!("luna-pages-{}.jsonl", std::process::id()));
+        let line = |i: usize| {
+            let text = format!("{i} {}", "w".repeat(PAGE / 4));
+            serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": text }] } }).to_string() + "\n"
+        };
+        std::fs::write(&path, (0..11).map(line).collect::<String>()).unwrap();
+        for provider in [Provider::Claude, Provider::Codex] {
+            if provider == Provider::Codex {
+                let line = |i: usize| {
+                    let content = serde_json::json!([{ "type": "output_text", "text": format!("{i} {}", "w".repeat(PAGE / 4)) }]);
+                    serde_json::json!({ "type": "response_item", "payload": { "type": "message", "role": "assistant", "content": content } })
+                        .to_string()
+                        + "\n"
+                };
+                std::fs::write(&path, (0..11).map(line).collect::<String>()).unwrap();
+            }
+            let look = |at: u64, most: Most| crate::agents::said::stretch(&path, provider, at, most);
+            let number = |m: &Message| m.text.split(' ').next().unwrap().parse::<usize>().unwrap();
+            assert!(look(0, Most::bytes(PAGE)).messages.len() < 6, "one look is not the whole");
+            let (found, end, passed_over) = counted(&look, 0);
+            assert_eq!((found, end, passed_over), (11, std::fs::metadata(&path).unwrap().len(), 0));
+            let (kept, found, at, _) = newest(&look, 0, 3);
+            assert_eq!((kept.iter().map(number).collect::<Vec<_>>(), found, at), (vec![10], 11, end), "no more than a result has room for");
+            let (mut at, mut seen) = (0, Vec::new());
+            loop {
+                let one = look(at, Most::messages(1));
+                seen.extend(one.messages.iter().map(number));
+                if !one.more {
+                    break;
+                }
+                at = one.cursor;
+            }
+            assert_eq!(seen, (0..11).collect::<Vec<_>>(), "{provider:?}");
+        }
         let _ = std::fs::remove_file(&path);
-        let nothing = |at: u64| -> Messages { (Vec::new(), at) };
-        assert_eq!(cursor_after(&path, 2, 6, 2, 1, &nothing), 2, "unreadable: this page over, not past the rest");
     }
 
     #[test]

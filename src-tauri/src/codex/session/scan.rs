@@ -12,11 +12,39 @@ pub(super) struct TurnCount {
     /// Bytes consumed: the end of the last complete line.
     offset: u64,
     scan: Scan,
+    /// The turns counted on this rollout when it was left, for one gone back
+    /// to, until it is read through again: it is read from the top then, and
+    /// its count is no lower meanwhile.
+    counted: u32,
     /// The rollouts it was on before this one in this process (a `/new`, a
-    /// `/resume` in its TUI), by path, as far as they were read: their turns
-    /// count on with this one's, once each, and one gone back to goes on from
-    /// where it was left.
-    before: HashMap<PathBuf, (u64, Scan)>,
+    /// `/resume` in its TUI), by path, with the turns ended on each: those
+    /// count on with this one's, once each. Nothing else is kept of one that
+    /// was left, as a chat may leave any number.
+    before: HashMap<PathBuf, u32>,
+    /// What the turns of `before` come to.
+    elsewhere: u32,
+}
+
+impl TurnCount {
+    fn on(path: PathBuf) -> TurnCount {
+        TurnCount { path, offset: 0, scan: Scan::default(), counted: 0, before: HashMap::new(), elsewhere: 0 }
+    }
+
+    /// The turns ended on the rollout it is on.
+    fn here(&self) -> u32 {
+        self.scan.completed.max(self.counted)
+    }
+
+    /// Goes on to the rollout at `path`.
+    fn move_to(&mut self, path: PathBuf) {
+        let here = self.here();
+        let was = std::mem::replace(&mut self.path, path);
+        self.before.insert(was, here);
+        self.elsewhere += here;
+        self.counted = self.before.remove(&self.path).unwrap_or_default();
+        self.elsewhere -= self.counted;
+        (self.offset, self.scan) = (0, Scan::default());
+    }
 }
 
 /// The rollout read so far, as the tracker keeps it.
@@ -140,7 +168,7 @@ pub(super) fn tracked_at(live: &Live, path: PathBuf) -> Option<Scan> {
 pub(super) fn tracked_fresh(live: &Live, path: PathBuf) -> Option<(Scan, bool)> {
     let tracker = Arc::clone(turn_counts().lock().unwrap_or_else(|e| e.into_inner()).entry(live.chat_id.to_string()).or_default());
     let mut tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = tracker.get_or_insert_with(|| TurnCount { path: path.clone(), offset: 0, scan: Scan::default(), before: HashMap::new() });
+    let entry = tracker.get_or_insert_with(|| TurnCount::on(path.clone()));
     let since = since_for(live, &path);
     if entry.path != path {
         // What the one it leaves wrote since the last look counts first: a turn
@@ -149,10 +177,7 @@ pub(super) fn tracked_fresh(live: &Live, path: PathBuf) -> Option<(Scan, bool)> 
         if !past_end(&entry.path, entry.offset) {
             entry.offset = scan_from(&entry.path, entry.offset, since_for(live, &entry.path), &mut entry.scan).0;
         }
-        let (offset, scan) = entry.before.remove(&path).unwrap_or_default();
-        let was = std::mem::replace(&mut entry.path, path.clone());
-        let left = (std::mem::replace(&mut entry.offset, offset), std::mem::replace(&mut entry.scan, scan));
-        entry.before.insert(was, left);
+        entry.move_to(path.clone());
     }
     let through = if past_end(&path, entry.offset) {
         // Cut short or written anew under the same name: what was read of it
@@ -176,8 +201,12 @@ pub(super) fn tracked_fresh(live: &Live, path: PathBuf) -> Option<(Scan, bool)> 
         (entry.offset, through) = scan_from(&path, entry.offset, since, &mut entry.scan);
         through
     };
+    if through {
+        entry.scan.completed = entry.here();
+        entry.counted = 0;
+    }
     let mut scan = entry.scan.clone();
-    scan.completed += entry.before.values().map(|(_, s)| s.completed).sum::<u32>();
+    scan.completed = entry.here() + entry.elsewhere;
     Some((scan, through))
 }
 
@@ -228,6 +257,37 @@ pub(super) struct Children {
     first_look: Option<std::collections::HashSet<PathBuf>>,
 }
 
+/// The rollouts of the accounts as one pass over the live sessions finds them:
+/// each day's folder listed once, and each rollout's first line read once, for
+/// all the chats of an account. Made anew for every pass, so no look at
+/// whether anything is at work goes by an earlier one's.
+#[derive(Default)]
+pub struct Listings {
+    /// By account and day: the rollouts there, and whether they listed whole.
+    days: HashMap<(String, Date), DayListed>,
+    /// The thread each one's first line says spawned it (`Children::parent_of`);
+    /// None where the line did not read.
+    parents: HashMap<PathBuf, Option<Option<String>>>,
+}
+
+type DayListed = Arc<(Vec<(DateTime, String, PathBuf)>, bool)>;
+
+impl Listings {
+    fn day(&mut self, account_path: &str, day: Date) -> DayListed {
+        let listed = || Arc::new(rollouts_listed(account_path, std::iter::once(day)));
+        Arc::clone(self.days.entry((account_path.to_string(), day)).or_insert_with(listed))
+    }
+
+    fn parent(&mut self, path: &Path) -> Option<Option<String>> {
+        if let Some(read) = self.parents.get(path) {
+            return read.clone();
+        }
+        let read = first_line(path).map(|meta| spawned_by(&meta));
+        self.parents.insert(path.to_owned(), read.clone());
+        read
+    }
+}
+
 /// What stands for subagents a look could not see (`children_at_work`): a
 /// folder that would not list, a known subagent's rollout that would not read.
 /// One subagent at work, to the record: not known, and so active.
@@ -252,7 +312,8 @@ pub(super) fn spawned_by(meta: &Value) -> Option<String> {
 /// first line names the thread that spawned it, and is at work while the last
 /// turn there has not ended. One done with its task stays open, asleep until it
 /// is written to, and is not at work; one it spawned in turn counts too. All of
-/// them go with the process. None until the session's own rollout is known.
+/// them go with the process. None until the session's own rollout is known
+/// (`own`, the one its turn was read off, `rollout_for`'s).
 ///
 /// Only threads begun since the process was spawned, so not one the session
 /// spawned in an earlier run and wakes now, nor the subagents of a thread it
@@ -263,7 +324,11 @@ pub(super) fn spawned_by(meta: &Value) -> Option<String> {
 /// seen (a folder that would not list, a subagent's rollout that would not
 /// read) is `NOT_SEEN`, at work; but a rollout that is no longer there once the
 /// session's own turn has ended is ended (see the loop).
-pub fn children_at_work(live: &Live) -> Option<Vec<String>> {
+///
+/// `listings` is to be no older than the read of the session's own rollout
+/// (`rollout_read`) it is put beside: a turn read as ended after them could
+/// have begun a subagent they do not hold.
+pub fn children_at_work(live: &Live, own: Option<&Path>, listings: &mut Listings) -> Option<Vec<String>> {
     let spawned = local_at(live.spawned_at_ms as i64)?;
     // A subagent's thread is begun after the session's process, give or take
     // the clocks, in the folder of the day it was begun: every day since the
@@ -272,36 +337,38 @@ pub fn children_at_work(live: &Live) -> Option<Vec<String>> {
     let not_before = spawned - 5.seconds();
     let today = local_today();
     let days = today.since(not_before.date()).map_or(0, |s| s.get_days()).clamp(0, 13) as usize + 1;
-    let (all, whole) = rollouts_listed(live.account_path, days_back(today, days));
+    let listed: Vec<DayListed> = days_back(today, days).map(|day| listings.day(live.account_path, day)).collect();
+    let whole = listed.iter().all(|day| day.1);
+    let all = || listed.iter().flat_map(|day| &day.0);
     let seen = Arc::clone(children().lock().unwrap_or_else(|e| e.into_inner()).entry(live.chat_id.to_string()).or_default());
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let Children { parent_of, read, first_look } = &mut *seen;
     // Taken before the session's own rollout is there, at the first read.
-    let first_look = seen.first_look.get_or_insert_with(|| all.iter().map(|(_, _, p)| p.clone()).collect()).clone();
-    let own = rollout_for(live)?;
+    let first_look = first_look.get_or_insert_with(|| all().map(|(_, _, p)| p.clone()).collect());
+    let own = own?;
     let (_, thread) = parse_name(&own.file_name()?.to_string_lossy())?;
     let mut files: Vec<(String, PathBuf)> =
-        all.into_iter().filter(|(ts, _, p)| *ts >= not_before || !first_look.contains(p)).map(|(_, id, p)| (id, p)).collect();
-    let listed: std::collections::HashSet<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
+        all().filter(|(ts, _, p)| *ts >= not_before || !first_look.contains(p)).map(|(_, id, p)| (id.clone(), p.clone())).collect();
+    let listed: std::collections::HashSet<&PathBuf> = files.iter().map(|(_, p)| p).collect();
     // Its subagents found before stay, listed now or not.
-    let known: Vec<(String, PathBuf)> = seen
-        .read
+    let known: Vec<(String, PathBuf)> = read
         .keys()
         .filter(|p| !listed.contains(*p))
         .filter_map(|p| Some((parse_name(&p.file_name()?.to_string_lossy())?.1, p.clone())))
         .collect();
     files.extend(known);
     let kept: std::collections::HashSet<&PathBuf> = files.iter().map(|(_, p)| p).collect();
-    seen.parent_of.retain(|p, _| kept.contains(p));
+    parent_of.retain(|p, _| kept.contains(p));
     for (_, path) in &files {
-        if !seen.parent_of.contains_key(path) {
+        if !parent_of.contains_key(path) {
             // Not kept while its first line does not read yet: a file just
             // begun may hold half of it.
-            if let Some(meta) = first_line(path) {
-                seen.parent_of.insert(path.clone(), spawned_by(&meta));
+            if let Some(parent) = listings.parent(path) {
+                parent_of.insert(path.clone(), parent);
             }
         }
     }
-    let kids = descendants(&files, thread, |path| seen.parent_of.get(path).cloned().flatten());
+    let kids = descendants(&files, thread, |path| parent_of.get(path).cloned().flatten());
     let since = Since::dated(live.spawned_at_ms as i64);
     let mut at_work = Vec::new();
     let mut unseen = !whole;
@@ -315,18 +382,21 @@ pub fn children_at_work(live: &Live) -> Option<Vec<String>> {
         // thread it archives, and one it never reads again would hold the PC
         // for as long as the process lives. While the turn runs it stays not
         // seen, as the turn itself is at work.
-        let gone = seen.read.contains_key(&path) && std::fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if gone && *parent_ended.get_or_insert_with(|| turn_events(&own, live.spawned_at_ms as i64).1.is_some()) {
-            seen.read.remove(&path);
+        let gone = read.contains_key(&path) && std::fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if gone && *parent_ended.get_or_insert_with(|| turn_events(own, live.spawned_at_ms as i64).1.is_some()) {
+            read.remove(&path);
             continue;
         }
-        let (offset, scan) = seen.read.entry(path.clone()).or_default();
+        let (offset, scan) = read.entry(path.clone()).or_default();
         if past_end(&path, *offset) {
             (*offset, *scan) = (0, Scan::default());
         }
         let through;
         (*offset, through) = scan_from(&path, *offset, since, scan);
         unseen |= !through;
+        // Only whether it is at work is asked of it, and it is kept for as
+        // long as the process lives: not with what it last said.
+        scan.last_said = None;
         // A turn dated before the spawn may be this process's all the same.
         if scan.working == Some(true) || scan.doubt {
             at_work.push(id);
@@ -341,16 +411,21 @@ pub fn children_at_work(live: &Live) -> Option<Vec<String>> {
 /// The threads of `files` (thread id, rollout) spawned under `thread`, at any
 /// depth, by the thread each rollout's first line names (`parent_of`).
 fn descendants(files: &[(String, PathBuf)], thread: String, parent_of: impl Fn(&PathBuf) -> Option<String>) -> Vec<(String, PathBuf)> {
-    let mut family = std::collections::HashSet::from([thread]);
-    let mut kids: Vec<(String, PathBuf)> = Vec::new();
-    loop {
-        let found =
-            files.iter().filter(|(id, path)| !family.contains(id) && parent_of(path).is_some_and(|parent| family.contains(&parent)));
-        let found: Vec<(String, PathBuf)> = found.cloned().collect();
-        if found.is_empty() {
-            break;
+    let mut under: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_, path)) in files.iter().enumerate() {
+        if let Some(parent) = parent_of(path) {
+            under.entry(parent).or_default().push(i);
         }
-        family.extend(found.iter().map(|(id, _)| id.clone()));
+    }
+    let mut family = std::collections::HashSet::from([thread.clone()]);
+    let mut kids: Vec<(String, PathBuf)> = Vec::new();
+    // The threads found last, whose own are looked for next.
+    let mut last = vec![thread];
+    while !last.is_empty() {
+        let found = last.iter().filter_map(|id| under.get(id)).flatten().map(|i| &files[*i]);
+        // A thread may have two rollouts (a `/revert`): both are its.
+        let found: Vec<(String, PathBuf)> = found.filter(|(id, _)| !family.contains(id)).cloned().collect();
+        last = found.iter().filter(|(id, _)| family.insert(id.clone())).map(|(id, _)| id.clone()).collect();
         kids.extend(found);
     }
     kids
@@ -614,7 +689,7 @@ mod tests {
         write_rollout(&root, t0 + 1_000, &own, Some(r#""cli""#));
         let live = Live { chat_id: &chat, cwd: "E:\\p", spawned_at_ms: t0 as u128, resume: None, account_path: &acct };
         let at_work = || {
-            let mut kids = children_at_work(&live).unwrap();
+            let mut kids = children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()).unwrap();
             kids.sort();
             kids
         };
@@ -750,6 +825,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Two chats of an account in one pass: its rollouts are listed once for
+    /// both, and each is told its own subagents by them. A rollout that comes
+    /// after is not in that pass's listing, and is in the next one's.
+    #[test]
+    fn one_listing_serves_every_chat_of_the_account_in_a_pass() {
+        let (root, t0) = rollout_bench("one-listing");
+        let acct = root.to_string_lossy().into_owned();
+        let chat = |n: u32| format!("chat-one-listing-{n}-{t0}");
+        let (first, second) = (chat(1), chat(2));
+        let on =
+            |chat, spawned: u64| Live { chat_id: chat, cwd: "E:\\p", spawned_at_ms: spawned as u128, resume: None, account_path: &acct };
+        let (one, two) = (on(&first, t0), on(&second, t0));
+        let begin = |n: u32, parent: &str| {
+            let (kid, at) = (format!("kid{n}x{t0}"), t0 + 2_000 + u64::from(n) * 1_000);
+            write_rollout(&root, at, &kid, Some(&spawned_by_json(parent)));
+            append(rollout_path(&root, &kid, at), turn_event("task_started", at));
+            kid
+        };
+        let (own_one, own_two) = (format!("own1x{t0}"), format!("own2x{t0}"));
+        write_rollout(&root, t0 + 1_000, &own_one, Some(r#""cli""#));
+        write_rollout(&root, t0 + 1_000, &own_two, Some(r#""cli""#));
+        assert!(rollout_on(&one, Some(own_one.clone())).is_some());
+        assert!(rollout_on(&two, Some(own_two.clone())).is_some());
+        let (a, b) = (begin(1, &own_one), begin(2, &own_two));
+        let mut pass = Listings::default();
+        assert_eq!(children_at_work(&one, rollout_for(&one).as_deref(), &mut pass), Some(vec![a]));
+        let (days, read) = (pass.days.len(), pass.parents.len());
+        let late = begin(3, &own_two);
+        assert_eq!(
+            children_at_work(&two, rollout_for(&two).as_deref(), &mut pass),
+            Some(vec![b.clone()]),
+            "by the listing the first one's look made"
+        );
+        assert_eq!((pass.days.len(), pass.parents.len()), (days, read), "nothing listed or read again");
+        let mut now = children_at_work(&two, rollout_for(&two).as_deref(), &mut Listings::default()).unwrap();
+        now.sort();
+        assert_eq!(now, [b, late], "the next pass lists anew");
+        release(&first);
+        release(&second);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A session days old: a subagent begun on its first day, in that day's
     /// folder, is still its own when woken now.
     #[test]
@@ -765,7 +882,7 @@ mod tests {
         let live = Live { chat_id: &chat, cwd: "E:\\p", spawned_at_ms: t0 as u128, resume: None, account_path: &acct };
         // On its own thread since its first day, as its TUI said then.
         assert!(rollout_on(&live, Some(own.clone())).is_some());
-        assert_eq!(children_at_work(&live), Some(vec![kid.clone()]));
+        assert_eq!(children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()), Some(vec![kid.clone()]));
         release(&chat);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -838,23 +955,30 @@ mod tests {
         let (own, kid) = (format!("own{t0}"), format!("kid{t0}"));
         let live = Live { chat_id: &chat, cwd: "E:\\p", spawned_at_ms: (t0 + 60_000) as u128, resume: None, account_path: &acct };
         write_rollout(&root, t0 + 61_000, &own, Some(r#""cli""#));
-        assert_eq!(children_at_work(&live), Some(vec![]), "the first look");
+        assert_eq!(children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()), Some(vec![]), "the first look");
         // Set back: the subagent's name and its turn are dated before the spawn.
         write_rollout(&root, t0 + 1_000, &kid, Some(&spawned_by_json(&own)));
         let kid_file = rollout_path(&root, &kid, t0 + 1_000);
         append(kid_file.clone(), turn_event("task_started", t0 + 2_000));
-        assert_eq!(children_at_work(&live), Some(vec![kid.clone()]));
+        assert_eq!(children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()), Some(vec![kid.clone()]));
         // Its rollout gone from where the listing looks: still the session's,
         // and what it does now is not known.
         let away = root.join("away.jsonl");
         std::fs::rename(&kid_file, &away).unwrap();
-        assert_eq!(children_at_work(&live), Some(vec![kid.clone(), NOT_SEEN.to_string()]));
+        assert_eq!(
+            children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()),
+            Some(vec![kid.clone(), NOT_SEEN.to_string()])
+        );
         // The session's own turn ending ends it with it: Codex writes no end
         // for a thread it archives, and a rollout that is not there (not one
         // that would not read) is not read again.
         append(rollout_path(&root, &own, t0 + 61_000), turn_event("task_started", t0 + 65_000) + &turn_event("task_complete", t0 + 70_000));
-        assert_eq!(children_at_work(&live), Some(vec![]), "gone, and its session's turn over: ended");
-        assert_eq!(children_at_work(&live), Some(vec![]), "and stays so");
+        assert_eq!(
+            children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()),
+            Some(vec![]),
+            "gone, and its session's turn over: ended"
+        );
+        assert_eq!(children_at_work(&live, rollout_for(&live).as_deref(), &mut Listings::default()), Some(vec![]), "and stays so");
         release(&chat);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -112,25 +112,25 @@ pub(super) fn spawn_taken(request: u64, caller: &str, helper: Option<&str>, resu
 static STOPS: Mutex<Vec<(&'static str, String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(Vec::new());
 
 /// A test's hold on a call stopped at a point (`stop_at`).
-pub(super) struct Stop {
+pub(crate) struct Stop {
     reached: std::sync::mpsc::Receiver<()>,
     go: std::sync::mpsc::Sender<()>,
 }
 
 impl Stop {
     /// Until the call is at the point.
-    pub(super) fn wait(&self) {
+    pub(crate) fn wait(&self) {
         self.reached.recv_timeout(std::time::Duration::from_secs(20)).expect("the call never reached the point");
     }
 
     /// The call goes on (as it does when the hold is dropped).
-    pub(super) fn go(self) {
+    pub(crate) fn go(self) {
         let _ = self.go.send(());
     }
 }
 
 /// The next call to reach `point` for session `who` stops there.
-pub(super) fn stop_at(point: &'static str, who: &str) -> Stop {
+pub(crate) fn stop_at(point: &'static str, who: &str) -> Stop {
     let (tell, reached) = std::sync::mpsc::channel();
     let (go, wait) = std::sync::mpsc::channel();
     STOPS.lock().unwrap().push((point, who.to_string(), tell, wait));

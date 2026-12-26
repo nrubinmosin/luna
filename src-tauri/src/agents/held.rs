@@ -10,7 +10,8 @@ use crate::agents::owed::{owe_asked, seen, Asked};
 use crate::agents::persist::{core_up_ms, returning};
 use crate::agents::read::{transcript_end, transcript_path, Message};
 use crate::agents::registry::{is_dev, label, reg, Registry};
-use crate::agents::said::messages_at;
+use crate::agents::said::stretch;
+use crate::agents::stretch::Most;
 use crate::throttle::now_ms;
 use serde::{Deserialize, Serialize};
 
@@ -255,7 +256,17 @@ fn went_in(pty: &crate::pty::PtyManager, id: &str, g: &GoingIn) -> WentIn {
         return WentIn::No;
     }
     let Some(path) = transcript_path(pty, id).filter(|path| path.is_file()) else { return WentIn::CannotTell };
-    said_to(&messages_at(&path, p.provider, g.cursor), &g.needle)
+    let mut at = g.cursor;
+    loop {
+        let read = stretch(&path, p.provider, at, Most::bytes(1024 * 1024));
+        if said_to(&read.messages, &g.needle) == WentIn::Yes {
+            return WentIn::Yes;
+        }
+        if !read.more {
+            return WentIn::No;
+        }
+        at = read.cursor;
+    }
 }
 
 /// Whether anyone told the session this, in what a transcript holds.

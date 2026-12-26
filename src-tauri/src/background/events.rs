@@ -918,6 +918,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
         save();
         let _ = start(id, &text);
     }
+    keep_for_deleted(id);
     changed();
 }
 

@@ -57,11 +57,11 @@ pub use imp::close_as_in_a_death;
 #[cfg(windows)]
 pub(crate) use imp::resume_primary;
 pub use imp::{
-    adopt, alive, also_marked, await_environment, end, end_last_ties, gone, join, keeper_from_args, let_go, marked, pin, started_of, tie,
-    Job, Pin,
+    adopt, alive, also_marked, await_environment, await_exit, end, end_last_ties, gone, join, keeper_from_args, let_go, marked, started_of,
+    tie, Job,
 };
 #[cfg(windows)]
-pub use imp::{keep_job, resume, JobSession, KeeperRelease, KeptJob, KillJob, Pickup, KEPT_JOBS_DIR};
+pub use imp::{keep_job, pin, resume, JobSession, KeeperRelease, KeptJob, KillJob, Pickup, Pin, KEPT_JOBS_DIR};
 
 /// When a process was created, epoch ms, where the platform says.
 #[cfg(windows)]

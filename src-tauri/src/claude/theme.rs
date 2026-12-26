@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const FOLDER: &str = "themes";
@@ -214,13 +214,7 @@ const LATER: [Duration; 4] = [Duration::from_millis(250), Duration::from_secs(1)
 /// on a drive that does not answer.
 const START_WAIT: Duration = Duration::from_secs(2);
 
-/// What `work` gives within `wait`, on a thread of its own that goes on
-/// after it; None where it is late.
-fn within<T: Send + 'static>(wait: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let (tell, told) = mpsc::channel();
-    std::thread::spawn(move || tell.send(work()));
-    told.recv_timeout(wait).ok()
-}
+static STARTS: crate::patience::Patience = crate::patience::Patience::new("claude-theme");
 
 static HERE: Follow = Follow::new();
 
@@ -249,7 +243,10 @@ pub(crate) fn before_chat(account_path: &str, folder: &str) -> (bool, Option<App
         return (false, None);
     }
     let (account, folder) = (account_path.to_owned(), folder.to_owned());
-    told(account_path, within(START_WAIT, move || HERE.before_chat(&account, &folder, &super::defaults::managed_dir())))
+    told(
+        account_path,
+        STARTS.within(account_path, START_WAIT, move || HERE.before_chat(&account, &folder, &super::defaults::managed_dir())),
+    )
 }
 
 /// `before_chat`'s answer for what came of `Follow::before_chat`, itself None
@@ -604,8 +601,8 @@ mod tests {
     /// A folder that does not answer holds a start up for the limit alone.
     #[test]
     fn a_start_does_not_wait_for_a_folder_that_does_not_answer() {
-        let (answer, never) = mpsc::channel::<()>();
-        let had = within(Duration::from_millis(50), move || {
+        let (answer, never) = std::sync::mpsc::channel::<()>();
+        let had = STARTS.within("acc", Duration::from_millis(50), move || {
             let _ = never.recv();
             Some(Ok(()))
         });
@@ -614,8 +611,8 @@ mod tests {
         let (named, said) = told("acc", had);
         assert!(!named);
         assert_eq!(said.unwrap().value, "not given: the account's folder did not answer within 2 s");
-        assert!(told("acc", within(Duration::from_secs(10), || Some(Ok(())))).0);
-        assert_eq!(within(Duration::from_secs(10), || None::<Result<(), String>>), Some(None));
+        assert!(told("acc", STARTS.within("acc", Duration::from_secs(10), || Some(Ok(())))).0);
+        assert_eq!(STARTS.within("acc", Duration::from_secs(10), || None::<Result<(), String>>), Some(None));
     }
 
     /// The whole way on Windows: the window's word, on a thread of its own,

@@ -1438,7 +1438,8 @@ Arguments that bound what a row grants:
 - Every tool's answer holds to 30,000 bytes and an error to 8,000
   (`mcp/size.rs`). What has no room is written owner-only to the caller's own
   folder, where the notices' answers to it are (`said::note_file`, B3), swept
-  with them after a week, and the answer names the file: it holds nothing its
+  with them after a week (copies of what a conversation holds sooner, where
+  they pass 1 GiB together, `agents/keep.rs`), and the answer names the file: it holds nothing its
   caller was not being given.
   `luna_settings_get` writes none: folders it has no room for are only counted.
 - `luna_report_get` with `ack: true` collects only an answer owed to the

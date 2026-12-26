@@ -416,6 +416,7 @@ pub fn restore(#[cfg(target_os = "linux")] mut retired: Option<Retired>) {
         let stopped = e.cut_short;
         lock().entries.insert(id.clone(), e);
         if !stopped {
+            keep_for_deleted(&id);
             back.push(crate::agents::label(&id));
         } else if !crate::agents::resumes_on_restart(&id) {
             warn_interrupted(&id, "automatic resume is off");
@@ -645,9 +646,10 @@ fn an_interrupted_helper_warns_once_across_restores_until_another_turn() {
     assert!(!mark_interruption(&mut entry));
 }
 
-fn warn_interrupted(id: &str, why: &str) -> bool {
+pub(super) fn warn_interrupted(id: &str, why: &str) -> bool {
     if lock().entries.get_mut(id).is_some_and(mark_interruption) {
         crate::log::warn("background", &format!("{}: stopped mid-turn and did not resume: {why}", crate::agents::label(id)));
+        keep_for_deleted(id);
         true
     } else {
         false

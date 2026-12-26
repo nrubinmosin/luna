@@ -736,7 +736,9 @@ folder's parent, the data dir, is synced once per run before the first write
 is acknowledged, whoever made the folder (Unix: the single instance's lock
 makes it at start, and a folder found there was never synced by the writer;
 Windows has no such call, and NTFS journals the folder's creation), so a power
-cut leaves the old list or the new one whole. Each attempt is told back to the window
+cut leaves the old list or the new one whole. A list over the 64 MiB a start
+reads is refused before the file is touched, for this PC and a guest alike, so
+the last list that loads stays. Each attempt is told back to the window
 (`window://state-saved` `{ seq, error }`); one that fails is logged and
 tried again (500 ms, doubling to 10 s) until it is written, counts as done
 only once written, and the window shows a line while the newest failure is

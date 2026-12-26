@@ -3,6 +3,7 @@
 //! agent.
 
 use super::*;
+use crate::agents::{Most, Stretch, Taken};
 
 // Claude Code encodes a project cwd into a transcript folder name by replacing
 // every non-alphanumeric character with '-'.
@@ -47,13 +48,21 @@ fn tail(path: &Path) -> Option<(String, bool)> {
 /// How long a chat's start waits for its transcript's mode.
 const MODE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+static READS: crate::patience::Patience = crate::patience::Patience::new("transcript-tail");
+
+/// The account folder of the transcript at `path`: it lies in
+/// `projects/<folder>` there.
+fn account_of(path: &Path) -> String {
+    path.ancestors().nth(3).unwrap_or(path).to_string_lossy().into_owned()
+}
+
 /// The mode a session was last in, by the last `permission-mode` entry of its
 /// transcript, which is what `--resume` goes by (docs/cli-compatibility.md).
 /// None where the tail holds none, or the file does not read within
 /// `MODE_WAIT`.
 pub(crate) fn last_permission_mode(path: &Path) -> Option<String> {
     let path = path.to_owned();
-    within(MODE_WAIT, move || permission_mode_in(&tail(&path)?.0))
+    READS.within(&account_of(&path), MODE_WAIT, move || permission_mode_in(&tail(&path)?.0)).flatten()
 }
 
 /// When the conversation of the transcript at `path` began (ms), by the first
@@ -61,14 +70,16 @@ pub(crate) fn last_permission_mode(path: &Path) -> Option<String> {
 pub(crate) fn began_ms(path: &Path) -> Option<u64> {
     use std::io::{BufRead, Read};
     let path = path.to_owned();
-    within(MODE_WAIT, move || {
-        let head = std::io::BufReader::new(std::fs::File::open(path).ok()?.take(TAIL_SCAN));
-        head.lines().map_while(Result::ok).filter(|line| line.contains("\"timestamp\"")).find_map(|line| {
-            let row: serde_json::Value = serde_json::from_str(&line).ok()?;
-            let at = row["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?;
-            at.as_millisecond().try_into().ok()
+    READS
+        .within(&account_of(&path), MODE_WAIT, move || {
+            let head = std::io::BufReader::new(std::fs::File::open(path).ok()?.take(TAIL_SCAN));
+            head.lines().map_while(Result::ok).filter(|line| line.contains("\"timestamp\"")).find_map(|line| {
+                let row: serde_json::Value = serde_json::from_str(&line).ok()?;
+                let at = row["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?;
+                at.as_millisecond().try_into().ok()
+            })
         })
-    })
+        .flatten()
 }
 
 fn permission_mode_in(lines: &str) -> Option<String> {
@@ -76,19 +87,6 @@ fn permission_mode_in(lines: &str) -> Option<String> {
         let row: serde_json::Value = serde_json::from_str(line).ok()?;
         (row["type"] == "permission-mode").then(|| row["permissionMode"].as_str().unwrap_or_default().to_owned())
     })
-}
-
-/// What `read` comes to, or None once `limit` is over: a disk that does not
-/// answer keeps the thread, not the caller.
-fn within<T: Send + 'static>(limit: std::time::Duration, read: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
-    let (done, result) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("transcript-tail".into())
-        .spawn(move || {
-            let _ = done.send(read());
-        })
-        .ok()?;
-    result.recv_timeout(limit).ok().flatten()
 }
 
 /// Whether the latest prompt snapshot since compaction names Luna's server.
@@ -177,14 +175,29 @@ pub(super) fn located_transcript(account_path: &str, cwd: &str, session_id: &str
 /// from there: a CLI prompt the lines before it end on still makes what answers
 /// it open a turn (`after_cli`). The cursor stays a byte offset its callers can
 /// hold; the state at it comes from the read that handed it back, or failing
-/// that is read back from the file within REBUILD_SCAN.
-pub fn messages_from(path: &Path, from: u64, with_tools: bool) -> (Vec<crate::agents::Message>, u64) {
+/// that is read back from the file within REBUILD_SCAN. It stops at `most`,
+/// with the cursor there: a conversation of any length is read a stretch at a
+/// time.
+pub fn messages_some(path: &Path, from: u64, with_tools: bool, most: Most) -> Stretch {
     let from = if std::fs::metadata(path).is_ok_and(|m| from > m.len()) { 0 } else { from };
     let pending = from > 0 && carried(path, from, with_tools).unwrap_or_else(|| cli_prompt_before(path, from, with_tools));
     let mut said = Conversation::resumed(with_tools, pending);
-    let read = crate::pty::complete_lines(path, from, |line| said.line(line));
-    carry(path, read, with_tools, said.cli_prompt);
-    (said.messages, read)
+    let mut taken = Taken::new(from, most);
+    let _ = crate::pty::records_from(path, from, |end, line| {
+        if let Some(line) = line {
+            said.line(line);
+        }
+        taken.on(end, line.is_none(), &said.messages, 0)
+    });
+    carry(path, taken.cursor, with_tools, said.cli_prompt);
+    taken.stretch(said.messages)
+}
+
+/// `messages_some` to the end, however much that is.
+#[cfg(test)]
+pub fn messages_from(path: &Path, from: u64, with_tools: bool) -> (Vec<crate::agents::Message>, u64) {
+    let all = messages_some(path, from, with_tools, Most::ALL);
+    (all.messages, all.cursor)
 }
 
 /// What the person of a chat and its reports say from byte offset `from` on
@@ -192,11 +205,11 @@ pub fn messages_from(path: &Path, from: u64, with_tools: bool) -> (Vec<crate::ag
 /// a command or skill they gave the model among them (`given`), and every
 /// message of the session's. Not what another session or a teammate sent it
 /// (`of_a_peer`). `copied`: also the lines a fork copied from the conversation it
-/// left, which were said there.
-pub fn heard_from(path: &Path, from: u64, copied: bool) -> (Vec<crate::agents::Message>, u64) {
+/// left, which were said there. As much as `most`.
+pub fn heard_from(path: &Path, from: u64, copied: bool, most: Most) -> Stretch {
     let from = if std::fs::metadata(path).is_ok_and(|m| from > m.len()) { 0 } else { from };
     let mut heard = Vec::new();
-    let read = crate::pty::complete_lines(path, from, |line| {
+    let hear = |heard: &mut Vec<crate::agents::Message>, line: &str| {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
         if !copied && !v["forkedFrom"].is_null() || of_a_peer(&v) {
             return;
@@ -206,8 +219,15 @@ pub fn heard_from(path: &Path, from: u64, copied: bool) -> (Vec<crate::agents::M
             Some(Line::Injected) => {}
             None => heard.extend(given(&v)),
         }
+    };
+    let mut taken = Taken::new(from, most);
+    let _ = crate::pty::records_from(path, from, |end, line| {
+        if let Some(line) = line {
+            hear(&mut heard, line);
+        }
+        taken.on(end, line.is_none(), &heard, 0)
     });
-    (heard, read)
+    taken.stretch(heard)
 }
 
 /// The conversation this one was forked off (`/branch`), by the first of the
@@ -613,17 +633,6 @@ mod tests {
         assert_eq!(last_permission_mode(&path), None, "the entry is outside the scan");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(last_permission_mode(&path), None, "no file");
-    }
-
-    #[test]
-    fn a_read_that_does_not_end_is_not_waited_for() {
-        use std::time::{Duration, Instant};
-        let (end, ended) = std::sync::mpsc::channel::<()>();
-        let began = Instant::now();
-        assert_eq!(within(Duration::from_millis(50), move || ended.recv().ok()), None);
-        assert!(began.elapsed() < Duration::from_secs(10));
-        drop(end);
-        assert_eq!(within(Duration::from_secs(10), || Some(1)), Some(1));
     }
 
     #[test]

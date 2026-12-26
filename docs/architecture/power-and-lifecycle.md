@@ -171,7 +171,16 @@ rollout says a turn runs, and what either CLI shows before its first turn
   prompt, `SessionStart` firing inside that turn), one
   that will not open or breaks off mid-read (`pty::lines_from`; the scan read
   before is no word on what came since), or one with no turn event read yet.
-  Its subagents come off their own rollouts (`children_at_work`): one begun
+  Its subagents come off their own rollouts (`children_at_work`), found in
+  one listing of the account's day folders for all its chats (`Listings`),
+  made anew in every pass, a due power-off's own among them, and only after
+  every chat's own rollout was read, so it holds what a turn read as ended
+  had begun. Which rollout a chat is on is asked once in a pass, for its turn
+  and its subagents alike. A switch (`/new`, `/resume`) after that is the next
+  pass's: it takes a key, which moves the last activity before it reaches the
+  terminal (`write_for`), and a due power-off reads that after its pass
+  (`barrier`), so it holds whether or not a hook or the title told of the
+  switch. One begun
   dated before the spawn counts when it was not there at the first look; one
   found is kept for the process's life, past the two weeks of folders looked
   at; a folder that will not list or a subagent's rollout that will not read
@@ -277,8 +286,11 @@ the session tracks it.
 
 Each chat launch has one reaper shared by the process watch, PTY reader,
 and explicit stop. The first to confirm exit sweeps the job and caches the
-CLI's status. The process watch can do this while a leftover holds the PTY
-open. Login skips the exit sweep so its browser can remain open.
+CLI's status, then lets go of the process and job handles: the entry of an
+ended chat stays for as long as its pane, and its pid may be another
+process's from then on, so nothing is sent to it (`ChatExit`). A program
+the sweep spared runs on. The process watch can do this while a leftover
+holds the PTY open. Login skips the exit sweep so its browser can remain open.
 
 Windows spares visible windows and their descendants and rechecks job
 membership on the handle it terminates. A failed job, window, or parent
@@ -343,7 +355,9 @@ process, what it started, and what is in a group or session one of those leads,
 stopped top down and looked below again so nothing forks out, then killed. So
 `luna_session_stop`, an interrupt, a core's stop and a chat that would not quit take the
 tool commands with them. In the core a live pid that is no child of the core is
-another program's and is left alone.
+another program's and is left alone; the kill of a helper's turn also goes by
+when the turn's process started, as another CLI of the core's may have the pid
+(`background/mod.rs` `TurnProcess`).
 
 ## Power across targets
 

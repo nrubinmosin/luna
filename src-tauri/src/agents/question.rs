@@ -11,6 +11,7 @@
 
 use crate::agents::read::{transcript_seen, Message};
 use crate::agents::registry::is_persons_chat;
+use crate::agents::stretch::Most;
 use crate::provider::Provider;
 use luna_window::dto::{bare, Question, WaitingTexts};
 use serde::{Deserialize, Serialize};
@@ -184,21 +185,27 @@ impl Reports {
         } else if at.len() == self.read {
             return;
         }
-        let (messages, end) = match provider {
-            Provider::Claude => crate::claude::session::heard_from(path, self.read, history),
-            Provider::Codex => crate::codex::session::heard_from(path, self.read),
-        };
-        // The readers start over in a file shorter than the cursor.
-        if end < self.read {
-            return;
-        }
-        self.read = end;
         let mut said = false;
-        for message in &messages {
-            said |= self.take(message, texts);
-        }
-        if said || moved || history {
-            self.from = end;
+        loop {
+            let most = Most::bytes(1024 * 1024);
+            let heard = match provider {
+                Provider::Claude => crate::claude::session::heard_from(path, self.read, history, most),
+                Provider::Codex => crate::codex::session::heard_from(path, self.read, most),
+            };
+            // The readers start over in a file shorter than the cursor.
+            if heard.cursor < self.read {
+                return;
+            }
+            self.read = heard.cursor;
+            for message in &heard.messages {
+                said |= self.take(message, texts);
+            }
+            if said || moved || history {
+                self.from = heard.cursor;
+            }
+            if !heard.more {
+                break;
+            }
         }
         // Said before Luna looked: shown, and nobody is called to it.
         if let Some(q) = self.question.as_mut().filter(|_| history) {

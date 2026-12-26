@@ -39,8 +39,8 @@ pub(crate) use control::{
 };
 pub(crate) use folder::folder_refusal;
 pub(crate) use probe::{
-    complete_lines, complete_lines_in, lines_from, lossy_lines, prune_session_files_periodically, read_lossy_lines, saved_title,
-    sessions_meta, tail, ActivityProbe, MetaAsk,
+    complete_lines, complete_lines_in, lines_from, lossy_lines, prune_session_files_periodically, read_lossy_lines, records_from,
+    saved_title, sessions_meta, tail, ActivityProbe, MetaAsk, BUFFER_KEPT, RECORD_MAX,
 };
 pub(crate) use screen::{sane_title, session_modes, title_from_prompt, AtStart, CliTitle, Composer, SessionMeta};
 #[cfg(test)]
@@ -60,7 +60,7 @@ pub(crate) use start::{
 };
 
 use crate::provider::Provider;
-use portable_pty::{ChildKiller, PtySize};
+use portable_pty::PtySize;
 use screen::{Drawn, Modes, Scrollback, Sent};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -286,9 +286,10 @@ struct Session {
     /// happens there, after the bytes that preceded it and before the ones
     /// that follow. What waits for the writer is bounded (`InputTx`).
     input_tx: Arc<InputTx>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    /// For asking whether the process is still there without blocking on it;
-    /// the reader thread shares it to collect the exit code.
+    /// For asking whether the process is still there without blocking on it,
+    /// and for ending it; the reader thread shares it to collect the exit
+    /// code. It has the CLI's handles and job, and lets go of them once the
+    /// CLI is gone: an ended chat stays in the map for as long as its pane.
     child: Arc<Mutex<spawn::ChatExit>>,
     scrollback: Arc<Mutex<Scrollback>>,
     /// Its screen as last drawn from that output (see `Drawn`).
@@ -318,9 +319,6 @@ struct Session {
     /// started (`accounts::folder_identity`): what a start asking for an
     /// account folder is held to before it attaches (spawn.rs `same_account`).
     account_dir: Option<String>,
-    /// The job the CLI was put in at spawn, for listing what it has running
-    /// under it (procs/). None where Windows refused or off Windows.
-    job: Option<Arc<crate::procs::Job>>,
     /// The last size the pty was given (rows, cols), so `screen` can render
     /// the scrollback the way the CLI laid it out.
     size: Arc<Mutex<(u16, u16)>>,
@@ -432,6 +430,15 @@ impl PtyManager {
         let n = NEXT.get_or_init(|| AtomicU64::new(now_ms() << 10)).fetch_add(1, Ordering::SeqCst);
         generations.insert(id.to_string(), n);
         n
+    }
+
+    /// Takes back `generation`, given to a start of `id` that came to no
+    /// session: no reader is there to say its exit, and none is said.
+    fn unnumber(&self, id: &str, generation: u64) {
+        let mut generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        if generations.get(id) == Some(&generation) {
+            generations.remove(id);
+        }
     }
 
     /// `id`'s session of spawn `generation` taken and waited for: an exit

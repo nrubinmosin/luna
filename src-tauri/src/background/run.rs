@@ -162,6 +162,7 @@ pub(super) fn run_turn_with(id: &str, reporting_to_send: Option<&str>, start: im
                 e.observed.stopped = e.error.clone().filter(|why| stopped && is_stop(why)).map(|why| (e.turns_ended, why));
             }
         }
+        keep_for_deleted(id);
         reg().1.notify_all();
         save();
         changed();
@@ -224,6 +225,18 @@ const DRAINED_AFTER: std::time::Duration = std::time::Duration::from_millis(500)
 /// disk behind the registry lock, a job writing to the pipe without end).
 const DRAIN_AT_MOST: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The longest line taken off a turn's stdout: a message with every image and
+/// tool result in it comes nowhere near, and a Codex server that hands back a
+/// resumed thread's whole history in one has room for months of it. Past it
+/// the turn ends, saying so (`TOO_LONG`), instead of growing with what comes.
+const LINE_MAX: usize = 256 * 1024 * 1024;
+
+const TOO_LONG: &str = "its CLI sent one message of over 256 MB, more than Luna reads, so Luna ended the turn. If it comes again, the \
+                        conversation has grown too long to go on with here: start a new helper";
+
+/// The longest line taken off a turn's stderr; the rest of one is not kept.
+const STDERR_LINE_MAX: usize = 1024 * 1024;
+
 /// How the reader of a turn's stdout stands, for the thread that sees the turn
 /// out: the turn is over when the CLI is, not when the pipe closes, as a job it
 /// left running can have inherited the pipe. What the CLI wrote before it went
@@ -257,12 +270,13 @@ impl OutReader {
         let bounded = std::cell::Cell::new(provider == Provider::Codex);
         self.read_bounded_lines(
             out,
-            || if bounded.get() { MAX_FRAME } else { usize::MAX },
+            || if bounded.get() { MAX_FRAME } else { LINE_MAX },
             |line| {
                 let received = std::time::Instant::now();
                 let mut invalid = |why| on_frame(Err(why), received);
                 let (read_on, validated) = match line {
-                    None => invalid("the app-server's startup frame exceeded 8 MiB"),
+                    None if bounded.get() => invalid("the app-server's startup frame exceeded 8 MiB"),
+                    None => invalid(TOO_LONG),
                     Some(line) if bounded.get() && !line.ends_with(b"\n") => {
                         invalid("the app-server closed stdout with an unterminated startup frame")
                     }
@@ -283,14 +297,28 @@ impl OutReader {
 
     /// Reads `out` to its end as bytes, handing each line to `on_line`, which
     /// says whether to go on; the last one too, should it come with no line end.
-    fn read_lines(&self, out: impl std::io::Read, mut on_line: impl FnMut(&[u8]) -> bool) {
-        self.read_bounded_lines(out, || usize::MAX, |line| line.is_none_or(&mut on_line));
+    /// One over `max` is left out, as the log says, and read past: a pipe
+    /// nobody drains blocks the CLI.
+    fn read_lines(&self, out: impl std::io::Read, max: usize, mut on_line: impl FnMut(&[u8]) -> bool) {
+        self.read_bounded_lines(
+            out,
+            || max,
+            |line| {
+                if line.is_none() {
+                    crate::log::warn("background", &format!("a line of over {} KB on a helper's stderr was left out", max / 1024));
+                }
+                line.is_none_or(&mut on_line)
+            },
+        );
     }
 
+    /// Hands over each line, or None for one longer than `max`, of which no more
+    /// is held; `on_line` says whether to go on past it.
     fn read_bounded_lines(&self, mut out: impl std::io::Read, max: impl Fn() -> usize, mut on_line: impl FnMut(Option<&[u8]>) -> bool) {
         let reading = || self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = vec![0u8; 64 * 1024];
         let mut line = Vec::new();
+        let mut passing_over = false;
         loop {
             {
                 // The clock under the lock: a wait for it is no time in the read.
@@ -303,16 +331,29 @@ impl OutReader {
                 break;
             }
             for chunk in buf[..n].split_inclusive(|b| *b == b'\n') {
+                let ends = chunk.last() == Some(&b'\n');
+                if passing_over {
+                    passing_over = !ends;
+                    continue;
+                }
                 if line.len().saturating_add(chunk.len()) > max() {
-                    on_line(None);
-                    return;
+                    line = Vec::new();
+                    if !on_line(None) {
+                        return;
+                    }
+                    passing_over = !ends;
+                    continue;
                 }
                 line.extend_from_slice(chunk);
-                if chunk.last() == Some(&b'\n') {
+                if ends {
                     if !on_line(Some(&line)) {
                         return;
                     }
                     line.clear();
+                    // One long line is no reason to hold its room for the run.
+                    if line.capacity() > crate::pty::BUFFER_KEPT {
+                        line = Vec::new();
+                    }
                 }
             }
         }
@@ -359,6 +400,26 @@ fn take_event(id: &str, provider: Provider, reader: &OutReader, v: &Value) -> bo
     take_frame(id, provider, reader, Ok(v), std::time::Instant::now(), None).0
 }
 
+/// Takes a turn off whose CLI Luna can read no further, for `why`: it ends as
+/// one that failed, what is queued behind it going on to the next turn. What
+/// its CLI had not said it took in goes back to who sent it, as one it may have
+/// got: the word on that would have come after. Returns the process to end.
+fn give_up_on(e: &mut Entry, why: &str) -> Option<TurnProcess> {
+    note(e, &format!("error: {}", one_line(why)));
+    // A turn Luna stopped already ends on its stop.
+    if !stopped(e) {
+        e.error = Some(why.to_string());
+    }
+    let given = [std::mem::take(&mut e.in_flight), std::mem::take(&mut e.fed)].concat();
+    e.undelivered.extend(given.into_iter().map(|q| Queued { maybe_reached: true, ..q }));
+    e.held.clear();
+    let run = e.run.as_mut()?;
+    run.feed = None;
+    run.luna_stopped = true;
+    let pid = run.pid?;
+    Some(TurnProcess::of(e, pid))
+}
+
 fn take_frame(
     id: &str,
     provider: Provider,
@@ -389,6 +450,21 @@ fn take_frame(
             (heard.landed, heard)
         }
     };
+    // Nothing more is read of this process: it is ended, and its turn with it.
+    if let (Provider::Claude, Err(why)) = (provider, frame) {
+        let Some(e) = r.entries.get_mut(id) else { return (false, false) };
+        let process = give_up_on(e, why);
+        drop(r);
+        crate::log::warn("background", &format!("{}: {why}", crate::agents::label(id)));
+        // Luna's doing, not its CLI version's.
+        crate::cli::session_stopped(id);
+        if let Some(process) = process {
+            process.end();
+        }
+        reg().1.notify_all();
+        changed();
+        return (false, false);
+    }
     // Under the lock that read it, so that the pid is still this turn's.
     let refused = match frame.ok().filter(|_| provider == Provider::Claude).and_then(mode_said) {
         Some((mode, opening)) => {
@@ -398,12 +474,14 @@ fn take_frame(
         None => heard.refused,
     };
     if let Some(Refused(pid)) = refused {
-        let _pin = pid.map(crate::procs::pin);
+        let process = r.entries.get(id).zip(pid).map(|(e, pid)| TurnProcess::of(e, pid));
         drop(r);
         crate::log::warn("background", &format!("{}: its CLI ran a turn unrestricted; ending it", crate::agents::label(id)));
         // Luna's doing, not its CLI version's.
         crate::cli::session_stopped(id);
-        crate::pty::kill_tree(pid);
+        if let Some(process) = process {
+            process.end();
+        }
         reg().1.notify_all();
         changed();
         return (true, heard.config_validated);
@@ -951,19 +1029,29 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
                     let read = std::thread::Builder::new().name(format!("luna-bg-err-{id}")).spawn(move || {
                         let _drained = err_drained;
                         let mut next_is_secret = false;
-                        on_it.read_lines(err, |line| take_turn_stderr(&helper, provider, &on_it, &kept, &mut next_is_secret, line));
+                        on_it.read_lines(err, STDERR_LINE_MAX, |line| {
+                            take_turn_stderr(&helper, provider, &on_it, &kept, &mut next_is_secret, line)
+                        });
                     });
                     if let Err(e) = read {
                         crate::log::warn("background", &format!("cannot read what {} says on stderr: {e}", crate::agents::label(&id)));
                     }
                 }
                 let pid = child.id();
-                let code = child.wait().ok().and_then(|s| s.code());
-                let standing =
-                    lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)).and_then(|run| {
+                crate::procs::await_exit(&mut child);
+                // Reaped under the lock that marks it: while a run is not
+                // marked, its pid is nobody else's (appserver.rs `end_server`).
+                let (code, standing) = {
+                    let mut r = lock();
+                    // Never a wait here: it has exited.
+                    let code = child.try_wait().ok().flatten().and_then(|s| s.code());
+                    let run = r.entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid));
+                    let standing = run.and_then(|run| {
                         run.exited = true;
                         run.standing.clone()
                     });
+                    (code, standing)
+                };
                 if let Some(standing) = standing {
                     crate::agents::turn_exited(&id, &standing);
                 }
@@ -1304,6 +1392,68 @@ mod tests {
                 assert!(seen[1].contains("exceeded 8 MiB"));
             }
         }
+    }
+
+    /// A line past the bound is let go as it comes, whoever sent it, and what
+    /// follows is read where the reader says to go on.
+    #[test]
+    fn a_line_too_long_is_not_held_and_the_next_is_read() {
+        let input = format!("one\n{}\ntwo\n{}", "x".repeat(200 * 1024), "y".repeat(70 * 1024));
+        let mut seen = Vec::new();
+        OutReader::default().read_bounded_lines(
+            input.as_bytes(),
+            || 64 * 1024,
+            |line| {
+                seen.push(line.map(|line| String::from_utf8_lossy(line).trim_end().to_string()));
+                true
+            },
+        );
+        assert_eq!(seen, [Some("one".into()), None, Some("two".into()), None]);
+        let mut lines = 0;
+        OutReader::default().read_bounded_lines(
+            input.as_bytes(),
+            || 64 * 1024,
+            |line| {
+                lines += 1;
+                line.is_some()
+            },
+        );
+        assert_eq!(lines, 2, "it stops where it is told to");
+    }
+
+    /// A Claude Code line too long to read ends its turn, its error for whoever
+    /// waits on it, and nothing more of the process is read. No text goes
+    /// unsaid: what the CLI had not said it took in is its sender's again, as
+    /// one it may have got, and what was queued starts the next turn.
+    #[test]
+    fn a_claude_line_too_long_ends_the_turn_saying_so() {
+        let id = "claude-long-line";
+        let mut e = entry(Provider::Claude);
+        let lines = feeding(&mut e);
+        e.in_flight = vec![pending("batch", "started on")];
+        e.fed = vec![pending("joined", "joined it")];
+        e.queue = vec!["for the next".into()];
+        lock().entries.insert(id.to_owned(), e);
+        let on = take_frame(id, Provider::Claude, &OutReader::default(), Err(TOO_LONG), std::time::Instant::now(), None);
+        assert_eq!(on, (false, false));
+        assert!(matches!(lines.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)), "its stdin is closed");
+        let told = undelivered_for(id, "x", false);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.iter().all(|text| text.contains("MAY have reached it")), "{told:?}");
+        assert!(told[0].ends_with("started on") && told[1].ends_with("joined it"), "{told:?}");
+        {
+            let r = lock();
+            let e = &r.entries[id];
+            assert!(e.error.as_deref().is_some_and(|why| why.contains("over 256 MB")), "{:?}", e.error);
+            assert!(e.run.as_ref().is_some_and(|run| run.luna_stopped));
+        }
+        let mut next = String::new();
+        turn_over_with(id, None, |_, text| {
+            next = text.into();
+            Ok(())
+        });
+        assert_eq!(next, "for the next");
+        assert_eq!(lock().entries.remove(id).unwrap().undelivered.len(), 2, "still its sender's");
     }
 
     #[test]

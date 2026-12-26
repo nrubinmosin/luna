@@ -1373,11 +1373,19 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private_as(path, bytes, ".tmp")
 }
 
+/// `write_private` of what `write` puts into the file, for one too large to
+/// hold.
+pub fn write_private_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    write_through(path, &path.with_file_name(format!("{name}.{}.tmp", random_hex(8))), write, false)
+}
+
 /// `write_private` with a temporary name that ends in `suffix`, for a folder
 /// whose reader knows its writer's temps by their end (library/files.rs).
 pub fn write_private_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<()> {
+    use std::io::Write;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), bytes, false)
+    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), |file| file.write_all(bytes), false)
 }
 
 /// `write_private`, on disk before it is in place: the new file is flushed
@@ -1391,8 +1399,9 @@ pub fn write_private_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// `write_private_synced` with `write_private_as`'s temporary name.
 pub fn write_private_synced_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<()> {
+    use std::io::Write;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), bytes, true)?;
+    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), |file| file.write_all(bytes), true)?;
     match path.parent() {
         Some(dir) => sync_dir(dir),
         None => Ok(()),
@@ -1419,10 +1428,9 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 /// `write_private` through `tmp`, flushed to disk before the rename where
 /// `sync` says so. What is left of a failed write is removed only once this
 /// call has made `tmp`: a file someone else has there is not ours to delete.
-fn write_through(path: &Path, tmp: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
-    use std::io::Write;
+fn write_through(path: &Path, tmp: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>, sync: bool) -> io::Result<()> {
     let mut file = create_private(tmp)?;
-    let wrote = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+    let wrote = write(&mut file).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     // Closed before the rename, which Windows refuses for a file held open.
     drop(file);
     let written = wrote.and_then(|()| std::fs::rename(tmp, path));
@@ -1513,7 +1521,7 @@ mod tests {
         // A temp name someone else holds: refused, and their file left alone.
         let theirs = dir.join("sub").join("core.json.planted.tmp");
         std::fs::write(&theirs, "theirs").unwrap();
-        assert!(write_through(&path, &theirs, b"three", false).is_err());
+        assert!(write_through(&path, &theirs, |_| Ok(()), false).is_err());
         assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);

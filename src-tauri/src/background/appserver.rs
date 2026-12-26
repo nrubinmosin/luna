@@ -1132,7 +1132,7 @@ fn end_server(id: &str, pid: u32) {
     }
     // No creation time to check it by here: the pid is still the server's
     // while its run names it and its exit thread has not reaped it
-    // (`Run::exited`, marked under this lock just after the reap).
+    // (`Run::exited`, marked under this lock as it is reaped).
     #[cfg(unix)]
     // SAFETY: a signal to one pid, no memory involved.
     unsafe {
@@ -1168,7 +1168,7 @@ pub(super) fn watch(id: &str, pid: u32) {
         if lock().entries.get(&id).and_then(|e| e.run.as_ref()).and_then(|run| run.rpc.as_ref()).is_some_and(|rpc| rpc.turn.is_some()) {
             return;
         }
-        let asked = {
+        let (asked, process) = {
             let mut r = lock();
             let Some(e) = r.entries.get_mut(&id).filter(|e| e.run.as_ref().is_some_and(|run| run.pid == Some(pid))) else { return };
             let Some(why) = stalled(e, crate::throttle::now_ms()) else { continue };
@@ -1181,10 +1181,10 @@ pub(super) fn watch(id: &str, pid: u32) {
                     rpc.broken = Some(why);
                 }
             }
-            ask_server_to_stop(e)
+            (ask_server_to_stop(e), TurnProcess::of(e, pid))
         };
         if !(asked && over_within(&id, pid, INTERRUPT_GRACE)) {
-            crate::pty::kill_tree(Some(pid));
+            process.end();
         }
         return;
     });

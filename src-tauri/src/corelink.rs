@@ -1471,9 +1471,23 @@ fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
 /// A process group of its own, so a signal to the window's group (a terminal
 /// closing) does not reach it.
 #[cfg(unix)]
-fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
+fn spawn_detached(cmd: std::process::Command) -> io::Result<()> {
+    spawn_reaped(cmd).map(drop)
+}
+
+/// The window stays the parent of what it starts: a core that ends while the
+/// window is open is a zombie until somebody waits for it. A thread does, for
+/// as long as that core runs. Its pid.
+#[cfg(unix)]
+fn spawn_reaped(mut cmd: std::process::Command) -> io::Result<u32> {
     use std::os::unix::process::CommandExt;
-    cmd.process_group(0).spawn().map(drop)
+    let mut child = cmd.process_group(0).spawn()?;
+    let pid = child.id();
+    let waiting = std::thread::Builder::new().name("core-reaper".into()).spawn(move || child.wait());
+    if let Err(e) = waiting {
+        crate::log::warn("core", &format!("nothing waits for the core started as pid {pid}: {e}"));
+    }
+    Ok(pid)
 }
 
 /// The exe the core runs from. On Windows a copy per build under
@@ -1854,6 +1868,20 @@ pub(crate) mod test_link {
 mod tests {
     use super::test_link::{core_id, TestLink};
     use super::*;
+
+    /// A core that ends while the window is open is waited for: a process
+    /// nobody has waited for still answers to its pid.
+    #[cfg(unix)]
+    #[test]
+    fn a_core_that_ends_leaves_no_zombie() {
+        let pid = spawn_reaped(std::process::Command::new("true")).unwrap() as libc::pid_t;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only asks whether the pid is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < deadline, "the core's process was left unreaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn a_native_read_before_startup_waits_for_the_first_connection() {

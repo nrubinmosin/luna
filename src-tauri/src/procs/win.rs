@@ -275,8 +275,10 @@ pub fn resume(pid: u32) -> bool {
 /// A process held open: its pid is not given to another process while
 /// this lives, however soon the process itself ends.
 pub struct Pin(Option<HANDLE>);
-// A process handle is a kernel object; any thread may close it.
+// SAFETY: a process handle is a kernel object: any thread may ask it or close
+// it, and nothing changes it before the drop.
 unsafe impl Send for Pin {}
+unsafe impl Sync for Pin {}
 
 impl Drop for Pin {
     fn drop(&mut self) {
@@ -287,6 +289,12 @@ impl Drop for Pin {
             }
         }
     }
+}
+
+/// Waits until `child` has exited. Its handle, open until it drops, keeps the
+/// pid its own.
+pub fn await_exit(child: &mut std::process::Child) {
+    let _ = child.wait();
 }
 
 /// Pins `pid` while it is still known to be the process meant: taken where

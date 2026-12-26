@@ -46,8 +46,8 @@ pub(crate) const DIR: &str = "window";
 const FILE: &str = "chats.json";
 /// The move of 0.20.0's Codex bypass chats was made (see the module's doc).
 const BYPASS_MOVED: &str = "codex-bypass-moved";
-/// The largest chat list read: far past any real one, short of a file that
-/// is not one being read whole.
+/// The largest chat list read, and so the largest written: far past any real
+/// one, short of a file that is not one being read whole.
 const MAX: u64 = 64 << 20;
 
 /// The chat list's file in the data dir `data`.
@@ -258,8 +258,15 @@ fn keep(dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// 0.20.0's Codex bypass chats was made is kept, the move's own file
 /// (synced too, so whole or not there). Failing to write that one fails no
 /// save: the window is then told what the list says, and the next save
-/// tries again.
+/// tries again. A list `read` would refuse is not written: the last good one
+/// stays, and the window says the list is not being saved.
 pub(super) fn write(data: &Path, text: &str) -> io::Result<()> {
+    if text.len() as u64 > MAX {
+        return Err(io::Error::other(format!(
+            "it has grown past the {} MB Luna can load again, so the last list saved is kept: delete chats or folders you no longer need",
+            MAX >> 20
+        )));
+    }
     let dir = data.join(DIR);
     make_dir(&dir)?;
     crate::secret::write_private_synced(&file(data), text.as_bytes())?;
@@ -307,6 +314,23 @@ mod tests {
 
     fn chats_of(answer: &Value) -> usize {
         WindowState::read(&answer["saved"]).unwrap().0.chats().count()
+    }
+
+    /// A list too large to load again never takes the place of one that can be:
+    /// the error is the save's, and the list saved before still loads.
+    #[test]
+    fn a_list_too_large_to_load_is_refused_before_the_good_one_is_replaced() {
+        let data = scratch("large");
+        write(&data, &list(2)).unwrap();
+        // JSON takes any space after it, so the size alone is at fault.
+        let sized = |len: u64| format!("{}{}", list(3), " ".repeat(len as usize - list(3).len()));
+        let why = write(&data, &sized(MAX + 1)).unwrap_err().to_string();
+        assert!(why.contains("64 MB") && why.contains("delete chats"), "{why}");
+        assert_eq!(chats_of(&load(&data, no_import)), 2, "the last good list is there");
+        assert_eq!(chats_of(&load_guest(&data)), 2);
+        write(&data, &sized(MAX)).unwrap();
+        assert_eq!(chats_of(&load(&data, no_import)), 3, "all that is written loads");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// The place's writer and the chat list's never take each other's file,

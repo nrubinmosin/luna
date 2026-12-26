@@ -11,7 +11,7 @@ use crate::agents::notifier::lines::{news_for_parent, real_turn_past, verdict, V
 use crate::agents::owed::{background_stopped_note, hand_over_scope, last_shown, looked, AnswerScope, Owed, QUEUED_GRACE_MS};
 use crate::agents::read::{failure_of, transcript_found, transcript_path};
 use crate::agents::registry::{authorize_view, in_scope, is_dev, reg, waits_on_helpers};
-use crate::agents::said::{answer_text, replies_since, said_since, Said};
+use crate::agents::said::{answer_file_of, answer_text, replies_since, said_since, Said};
 use crate::provider::Provider;
 use crate::throttle::now_ms;
 use serde::Serialize;
@@ -124,6 +124,9 @@ pub struct Waited {
     /// See `undelivered_note`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undelivered: Option<String>,
+    /// See `Reading::passed_over`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed_over: Option<String>,
     /// See `background_stopped_note`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_stopped: Option<String>,
@@ -162,6 +165,7 @@ impl Waited {
             transcript_missing: false,
             screen: None,
             undelivered: None,
+            passed_over: None,
             background_stopped: None,
             said: Vec::new(),
             job_debt: None,
@@ -264,6 +268,7 @@ fn wait_for(
                     transcript_missing: false,
                     screen,
                     undelivered: None,
+                    passed_over: None,
                     background_stopped: None,
                     said: Vec::new(),
                     job_debt: None,
@@ -483,6 +488,7 @@ fn wait_for(
                     transcript_missing,
                     screen,
                     undelivered,
+                    passed_over: words.passed_over_line(),
                     background_stopped,
                     said,
                     job_debt,
@@ -512,6 +518,7 @@ fn wait_for(
                     transcript_missing: false,
                     screen,
                     undelivered: None,
+                    passed_over: None,
                     background_stopped: None,
                     said: Vec::new(),
                     job_debt: None,
@@ -685,6 +692,7 @@ pub fn wait_many(
                         transcript_missing: false,
                         screen: None,
                         undelivered: None,
+                        passed_over: None,
                         background_stopped: None,
                         said: Vec::new(),
                         job_debt: None,
@@ -809,8 +817,8 @@ pub fn report_reply(w: &mut Waited) {
 fn reply_with_report(caller: Reader, id: &str, replies: &Said) -> Option<(String, ReportPart)> {
     let text = reply_text(replies)?;
     let report = crate::agents::said::report_text(replies)?;
-    let rest = replies.len().saturating_sub(1);
-    let file = (rest > 0).then(|| crate::agents::said::note_file(caller, id, &answer_text(replies))).flatten();
+    let rest = replies.total().saturating_sub(1);
+    let file = (rest > 0).then(|| answer_file_of(caller, id, replies, "")).flatten();
     let guessed = rest > 0 && crate::agents::said::report_guessed(replies);
     Some((text, ReportPart { text: report, rest, guessed, file: file.map(|p| p.to_string_lossy().into_owned()) }))
 }

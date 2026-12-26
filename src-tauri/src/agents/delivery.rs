@@ -662,7 +662,10 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
         use crate::background::{Placed, PublishingRequest, Queued};
         let q = Queued::new(Some(caller.into()), text.clone());
         let publishing = PublishingRequest::begin(&q);
-        let (placed, interrupted, qid) = if interrupt {
+        let place = || {
+            if !interrupt {
+                return crate::background::send_tracked(id, q).map(|(placed, qid)| (placed, false, qid));
+            }
             let i = crate::background::interrupt(id, q)?;
             let placed = if i.waits {
                 Placed::Waits
@@ -671,11 +674,17 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             } else {
                 Placed::Started
             };
-            (placed, i.stopped, i.id)
-        } else {
-            let (placed, qid) = crate::background::send_tracked(id, q)?;
-            (placed, false, qid)
+            Ok((placed, i.stopped, i.id))
         };
+        #[cfg(test)]
+        super::test_support::reached("send cleared", caller);
+        let placed = place();
+        // Deleted since this send began: `forget` may have looked for its text
+        // before this was there.
+        if !super::registry::is_known(caller) {
+            crate::background::sender_gone(caller);
+        }
+        let (placed, interrupted, qid) = placed?;
         #[cfg(test)]
         super::test_support::reached("send placed", caller);
         let (queued, joined) = (placed != Placed::Started, placed == Placed::Joined);

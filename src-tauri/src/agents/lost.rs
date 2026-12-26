@@ -85,11 +85,26 @@ pub(super) fn undelivered_line(lost: &[String], after_answer: bool, file: Option
     if lost.is_empty() {
         return String::new();
     }
-    let what = count_of(lost);
-    match file {
-        Some(_) if after_answer => format!(" Not delivered: {what} queued for it, at the end of that file; send again what still matters."),
-        Some(path) => format!(" Not delivered: {what} queued for it, in {}; send again what still matters.", path.display()),
-        None => format!(" Not delivered: {what} queued for it; luna_message_list gives them, send again what still matters."),
+    let at = match file {
+        Some(_) if after_answer => ", at the end of that file; ".to_string(),
+        Some(path) => format!(", in {}; ", path.display()),
+        None => "; luna_message_list gives them, ".to_string(),
+    };
+    format!("{}.", undelivered_said(lost, &at))
+}
+
+/// What a line says of `lost`, which is `at`: what never arrived is to be sent
+/// again, and what may have arrived only once that is looked into.
+fn undelivered_said(lost: &[String], at: &str) -> String {
+    let maybe = lost.iter().filter(|told| crate::background::may_have_reached(told)).count();
+    match (lost.len() - maybe, maybe) {
+        (_, 0) => format!(" Not delivered: {} queued for it{at}send again what still matters", count_of(lost)),
+        (0, _) => format!(" It MAY have got {} before its turn was cut off{at}check what it did before sending again", count_of(lost)),
+        (_, n) => format!(
+            " Not delivered for certain: {} sent to it{at}send again what still matters, but it MAY have got {n} of them, marked so: \
+             check what it did before sending those again",
+            count_of(lost)
+        ),
     }
 }
 
@@ -106,7 +121,7 @@ pub(super) fn undelivered_inline(lost: &[String]) -> String {
         let cut = if shown.len() < flat.len() { "… (cut)" } else { "" };
         format!("\"{shown}{cut}\"")
     });
-    format!(" Not delivered: {} queued for it; send again what still matters: {}", count_of(lost), said.collect::<Vec<_>>().join(", "))
+    format!("{}: {}", undelivered_said(lost, "; "), said.collect::<Vec<_>>().join(", "))
 }
 
 /// The same for a tool result: where they are, or them, cut as any words are
@@ -146,13 +161,15 @@ pub(super) fn never_started_what(lost: &[String], file: Option<&std::path::Path>
 
 /// A helper leaves with text that never reached it and nobody told: somebody's
 /// words all the same, so to a file the log names, in no session's folder.
-pub fn undelivered_left(id: &str, lost: &[crate::background::Queued]) {
+/// Whether the file was written.
+pub fn undelivered_left(id: &str, lost: &[crate::background::Queued]) -> bool {
     if lost.is_empty() {
-        return;
+        return true;
     }
-    let lost: Vec<String> = lost.iter().map(|q| q.text.clone()).collect();
+    let lost: Vec<String> = lost.iter().map(crate::background::Queued::told).collect();
     let lost = lost.as_slice();
     let file = note_file(Reader::NOBODY, id, &undelivered_text(lost));
+    let written = file.is_some();
     crate::log::warn(
         "agents",
         &format!(
@@ -162,17 +179,52 @@ pub fn undelivered_left(id: &str, lost: &[crate::background::Queued]) {
             file.map_or("not written".into(), |p| p.display().to_string())
         ),
     );
+    written
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::delivery::notes_of;
+    use crate::agents::delivery::{notes_of, with_notes_at};
     use crate::agents::owed::{hand_over, owe_from};
     use crate::agents::registry::{reg, register};
     use crate::agents::teardown::forget;
     use crate::agents::test_support::notice_for;
     use crate::provider::Provider;
+
+    /// Text that may have arrived is told as such wherever it is told: in the
+    /// notice's line, with a file or without, and in the file left for nobody.
+    #[test]
+    fn text_that_may_have_arrived_is_never_said_to_be_undelivered() {
+        use crate::background::Queued;
+        let sure = Queued::new(None, "for certain".into());
+        let maybe = Queued { maybe_reached: true, ..Queued::new(None, "perhaps".into()) };
+        let path = std::path::Path::new("f.md");
+        let lines = |lost: &[&Queued]| {
+            let lost: Vec<String> = lost.iter().map(|q| q.told()).collect();
+            let line = |file, after| undelivered_line(&lost, after, file);
+            [line(Some(path), false), line(Some(path), true), line(None, false), undelivered_inline(&lost)]
+        };
+        for line in lines(&[&maybe]) {
+            assert!(line.contains("MAY have got 1 message") && line.contains("check what it did before sending again"), "{line}");
+            assert!(!line.contains("Not delivered") && !line.contains("send again what"), "{line}");
+        }
+        for line in lines(&[&sure, &maybe]) {
+            assert!(line.contains("2 messages") && line.contains("MAY have got 1 of them"), "{line}");
+        }
+        for line in lines(&[&sure]) {
+            assert!(line.contains("Not delivered: 1 message") && !line.contains("MAY"), "{line}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let left = with_notes_at(tmp.path(), || {
+            assert!(undelivered_left("mr-helper", &[sure, maybe]));
+            let file = std::fs::read_dir(notes_of("")).unwrap().next().unwrap().unwrap().path();
+            std::fs::read_to_string(file).unwrap()
+        });
+        let (first, second) = left.split_once("--- message 2 of 2 ---").unwrap();
+        assert!(!first.contains("MAY have reached it") && second.contains("MAY have reached it"), "{left}");
+    }
 
     #[test]
     fn what_never_reached_a_helper_goes_only_to_its_sender_and_a_cancel_brings_it_back() {

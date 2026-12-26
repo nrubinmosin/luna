@@ -388,6 +388,8 @@ pub fn forget(id: &str) {
     if spawned {
         crate::agentlog::ended(id, if auto.is_some_and(|a| a.deleting) { "auto-deleted" } else { "deleted" });
     }
+    // What it sent that never reached a helper has nobody left to hear of it.
+    crate::background::sender_gone(id);
     let handed = !moved.is_empty();
     // Off the registry's lock. A later pass-up may already have updated the helper.
     for (helper, parent) in moved {

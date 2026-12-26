@@ -56,6 +56,7 @@ mod mcp;
 mod media;
 mod native;
 mod paths;
+mod patience;
 mod peer;
 mod power;
 mod procs;

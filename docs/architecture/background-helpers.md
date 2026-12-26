@@ -126,6 +126,12 @@ and live checks remain the oracle for those behaviors.
   Luna's end would break the pipe under the job, whose next write could kill
   it, and one shared drain for all of them would put every helper's job behind
   one thread to save an idle one each.
+- One line of a turn's stdout is held up to 256 MB (`run.rs` `LINE_MAX`; 8 MiB
+  while a Codex server starts up), for either CLI: a resumed Codex thread can
+  come back whole in one. A longer one ends the turn with an error that says
+  so, as any failed turn ends: what is queued starts the next, and what Claude
+  Code had not said it took in goes back to its senders, marked as text it may
+  have got (`give_up_on`). A line of stderr past 1 MiB is left out, as the log says.
 - A turn about to start takes the helper's run under the same lock that found
   it free (`claim`), so text arriving before the process is up queues. In that
   hold it passes its line's places ([agents: places](agents-and-tools.md#spawning),
@@ -610,8 +616,15 @@ must not undo (a spawn, a conversation named, a delete, a question, a
 handover, a stop mid-turn), the registry is written to `<data>/helpers.json` when changed, one
 save at a time. It holds the spec without its token, the session id, the
 turn count, queued text with each sender (`Queued`; a `send` or
-`interrupt` past 16 MB waiting for the helper, queued or joined on its stdin
-and not yet taken in, is refused, saying why, `room_for`), and the
+`interrupt` past 16 MB waiting for the helper is refused, saying why and what
+makes room, `room_for`: what is queued, on its way in a batch, joined on its
+stdin and not yet taken in, or undelivered and not yet collected by its
+sender; Luna's own notices have 1 MiB more, so that a lead whose queue is
+full still hears of its helpers. A deleted sender's text still goes to the
+helper; what turns out undelivered, then or later, goes to a file the log
+names, but not while a turn a core cut short may go on with it: `sender_gone`,
+`keep_for_deleted`; a send under way as its sender is deleted looks once more
+itself, `agents/delivery.rs` `send`), and the
 agent ties (`agents::Ties`: parent, name, settings, debts, counts shown, all
 helpers' read in one hold of the agent registry, `ties_of_each`); the
 conversation itself stays in the CLI's transcript ([what Luna keeps of
@@ -629,7 +642,9 @@ has read the file, so an empty registry never overwrites it.
   (`owed_stands`).
 - Text queued behind a stopped turn stays, never run; only its sender hears of
   it (`Entry::undelivered`, `undelivered_text`), and `read` / `wait` name it as
-  `undelivered`. `luna_session_stop` drops the queue. Text that waited
+  `undelivered`. Text that may have arrived (`Queued::maybe_reached`) is told
+  as that wherever it is told (`Queued::told`, `undelivered_said`): to be
+  looked into, not sent again unseen. `luna_session_stop` drops the queue. Text that waited
   through a hold (`go_on`: an opening as a chat or a delete)
   or through a stop ending what its turns left (`kill`), and whose turn
   then cannot start, is kept the same way (`run_waited`).
@@ -749,7 +764,7 @@ Luna does not mirror a CLI's transcript, but it does keep text of its own:
 | `<data>/helpers.json` (`background/persist.rs`) | a helper's opening prompt (while no turn has named its conversation), and text queued, in flight or undelivered, word for word with its sender | the text is delivered or handed back |
 | `<data>/chat-ties.json` (`agents/persist.rs`) | sends Luna holds for a draft (`Held`), a spawn under way with its request and prompt (`SpawnTaken`), lines still to be told (`news`) | the send goes in / the spawn settles / the line is told |
 | `<data>/agents.jsonl` (`agentlog.rs`) | the first 300 characters of each spawn's prompt; on its end the last message, up to 3,000 (`luna_run_list` shows 240) | at 2,000 lines, cut to the newest 1,000 before the next line |
-| `<data>/agents/<reader>/<id>-<hash>.md` (`agents/said.rs`, `agents/delivery.rs`) | a notice's or cut `wait`'s full answer (every message since the question), long prompts and messages sent as files, undelivered text named to its sender: a folder to each session they are for (`notes_of`) | swept after a week, a folder with its last file |
+| `<data>/agents/<reader>/<id>-<hash>.md` (`agents/said.rs`, `agents/delivery.rs`) | a notice's or cut `wait`'s full answer (every message since the question), long prompts and messages sent as files, undelivered text named to its sender: a folder to each session they are for (`notes_of`) | swept after a week, a folder with its last file. Copies of what the conversation holds too (`copy_file`, named `….copy.md`: an answer, or a message or reply of its own cut in a tool's result) may take 1 GiB together (`agents/keep.rs`): past it the oldest are emptied down to 768 MiB, a line in each naming the session and the tools that read it. A file that may be all there is of a text (sent, a sent one cut in a result, undelivered, an answer with such a text behind it, any other tool result) goes only with the week |
 
 What is never kept: the CLIs' own transcripts and rollouts (Luna reads them in
 place), and chat text in `luna.log`, which names sessions. A helper's turn that

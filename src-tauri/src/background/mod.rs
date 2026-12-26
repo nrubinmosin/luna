@@ -676,10 +676,10 @@ pub fn stop_turns(close: bool) -> usize {
 /// turn it stopped, by helper and claim (`Run::claim`): a turn started after
 /// it is another's.
 fn stop_turns_of(close: bool, of: &dyn Fn(&str, &Entry) -> bool) -> Vec<(String, u64)> {
-    let (pids, stopped, ids): (Vec<(u32, crate::procs::Pin)>, Vec<(String, u64)>, Vec<String>) = {
+    let (processes, stopped, ids): (Vec<TurnProcess>, Vec<(String, u64)>, Vec<String>) = {
         let mut r = lock();
         r.closed |= close;
-        let mut pids = Vec::new();
+        let mut processes = Vec::new();
         let mut stopped = Vec::new();
         let mut ids = Vec::new();
         for (id, e) in r.entries.iter_mut().filter(|(id, e)| of(id, e)) {
@@ -688,21 +688,57 @@ fn stop_turns_of(close: bool, of: &dyn Fn(&str, &Entry) -> bool) -> Vec<(String,
                 stopped.push((id.clone(), run.claim));
             }
             if let Some(pid) = pid {
-                pids.push((pid, crate::procs::pin(pid)));
+                processes.push(TurnProcess::of(e, pid));
                 ids.push(id.clone());
             }
         }
-        (pids, stopped, ids)
+        (processes, stopped, ids)
     };
     reg().1.notify_all();
     // Their turns' exits are Luna's doing, not their CLI versions'.
     for id in &ids {
         crate::cli::session_stopped(id);
     }
-    for (pid, _pin) in pids {
-        crate::pty::kill_tree(Some(pid));
+    for process in processes {
+        process.end();
     }
     stopped
+}
+
+/// A turn's process to end once the registry's lock is let go, named under it
+/// while the run still has it: what goes is that process and no other the pid
+/// has gone to since.
+struct TurnProcess {
+    pid: u32,
+    /// Held, the pid is given to nobody else.
+    #[cfg(windows)]
+    _pin: crate::procs::Pin,
+    /// Off Windows nothing holds a pid once the process is reaped: another
+    /// one's is told by when it started.
+    #[cfg(not(windows))]
+    started: Option<u64>,
+}
+
+impl TurnProcess {
+    fn of(e: &Entry, pid: u32) -> TurnProcess {
+        #[cfg(windows)]
+        let _ = e;
+        TurnProcess {
+            pid,
+            #[cfg(windows)]
+            _pin: crate::procs::pin(pid),
+            #[cfg(not(windows))]
+            started: e.cli.filter(|(of, _)| *of == pid).map(|(_, started)| started),
+        }
+    }
+
+    /// Ends it with its tree.
+    fn end(&self) {
+        #[cfg(windows)]
+        crate::pty::kill_tree(Some(self.pid));
+        #[cfg(not(windows))]
+        crate::keeper::end_tree(self.pid, self.started);
+    }
 }
 
 /// `stop`, for Luna's sake and not the agent's: not ended, as its caller hears,

@@ -195,7 +195,7 @@ fn tell(id: &str, taken: &TakenOver, unsent: Vec<crate::background::Queued>) {
         // of, as what never reached it from nobody in particular; a notice no one.
         let from = q.from.clone().or_else(|| taken.parent.clone().filter(|_| !q.text.starts_with(crate::agents::NOTICE_TAG)));
         match from {
-            Some(from) => by_sender.entry(from).or_default().push(q.text),
+            Some(from) => by_sender.entry(from).or_default().push(q.told()),
             None => nobodys.push(q),
         }
     }
@@ -250,9 +250,14 @@ fn dropped_line(caller: Reader, id: &str, dropped: &[crate::background::Queued])
     }
     let texts: Vec<String> = dropped.iter().map(|q| q.text.clone()).collect();
     let n = if texts.len() == 1 { "1 message".to_string() } else { format!("{} messages", texts.len()) };
+    let never = if texts.iter().any(|told| crate::background::may_have_reached(told)) {
+        "Not delivered for certain, and not to be sent again by Luna"
+    } else {
+        "Never delivered, and it will not be"
+    };
     match note_file(caller, id, &undelivered_text(&texts)) {
-        Some(path) => format!(" Never delivered, and it will not be: {n} you had queued for it, word for word in {}", path.display()),
-        None => format!(" Never delivered, and it will not be: {n} you had queued for it."),
+        Some(path) => format!(" {never}: {n} you had queued for it, word for word in {}", path.display()),
+        None => format!(" {never}: {n} you had queued for it."),
     }
 }
 

@@ -24,6 +24,11 @@ fn is_handle(s: &str) -> bool {
     s.contains('-') && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Whether a line may carry a title, or the handle that rules one out.
+fn of_titles(line: &str) -> bool {
+    line.contains("-title\"") || line.contains("\"agent-name\"")
+}
+
 pub(super) fn titles_in(text: &str) -> Titles {
     let mut t = Titles::default();
     // The `agent-name` follows its `ai-title`, so reading backwards it is
@@ -33,7 +38,7 @@ pub(super) fn titles_in(text: &str) -> Titles {
         if t.custom.is_some() && t.ai.is_some() {
             break;
         }
-        if !line.contains("-title\"") && !line.contains("\"agent-name\"") {
+        if !of_titles(line) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -62,9 +67,33 @@ fn title_cache() -> &'static Mutex<HashMap<String, Titles>> {
 /// What the tail says is kept until the transcript changes (`tail_titles`).
 pub(super) fn titles_of(session_id: &str, path: &Path) -> Titles {
     let first_look = !title_cache().lock().unwrap().contains_key(session_id);
-    let seen = if first_look { std::fs::read_to_string(path).ok().map(|s| titles_in(&s)) } else { tail_titles(path) };
+    let seen = if first_look { all_titles(path) } else { tail_titles(path) };
     remembered_titles(session_id, seen.unwrap_or_default())
 }
+
+/// The titles in the whole of a transcript, of which only the few lines that
+/// carry one are held.
+fn all_titles(path: &Path) -> Option<Titles> {
+    let mut held: Vec<String> = Vec::new();
+    let mut weight = 0;
+    for line in crate::pty::read_lossy_lines(std::io::BufReader::new(std::fs::File::open(path).ok()?)) {
+        if !of_titles(&line) || line.len() > TITLES_HELD {
+            continue;
+        }
+        weight += line.len();
+        held.push(line);
+        // The last of each is the one that counts: what they come to is
+        // enough of the lines before.
+        if weight > TITLES_HELD {
+            held.drain(..held.len() / 2);
+            weight = held.iter().map(String::len).sum();
+        }
+    }
+    Some(titles_in(&held.join("\n")))
+}
+
+/// The most the lines of `all_titles` come to: a title line is some 200 bytes.
+const TITLES_HELD: usize = 1024 * 1024;
 
 /// The titles in the last 128 KB of a transcript, read again only once the
 /// file has changed.
@@ -99,7 +128,7 @@ pub fn saved_title(account_path: &str, session_id: &str) -> Option<CliTitle> {
     if t.custom.is_none() && t.ai.is_none() {
         // Asked once per chat per run, so the whole file is affordable when
         // a session ended with its last title further back than the tail.
-        t = titles_in(&std::fs::read_to_string(&path).ok()?);
+        t = all_titles(&path)?;
     }
     match (t.custom, t.ai) {
         (Some(title), _) => Some(CliTitle { title, renamed: true }),

@@ -644,6 +644,13 @@ mod tests {
         // `/resume` back to the first, which gets a turn more.
         std::fs::write(&fa, meta + &turn(t0 + 2_000) + &turn(t0 + 3_000) + &turn(t0 + 9_000)).unwrap();
         assert_eq!(count(on(&a)), Some(4), "its earlier turns not counted again");
+        // Left and come back to again, each is as its file says it is.
+        append(fb.clone(), turn_event("task_started", t0 + 10_000));
+        let back = tracked_at(&live, on(&b).unwrap()).unwrap();
+        assert_eq!((back.completed, back.working), (4, Some(true)));
+        append(fb, turn_event("task_complete", t0 + 11_000));
+        assert_eq!(count(on(&b)), Some(5));
+        assert_eq!(count(on(&a)), Some(5));
         release(&chat);
         let _ = std::fs::remove_dir_all(&root);
     }

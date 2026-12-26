@@ -141,7 +141,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - Wait takes up to 16 ids. Use `turnsEnded` for `afterTurn`. For a helper, exit means deletion.
   `outcome` is `turn_done`, `waiting`, `exit`, `job_done` (background ended), or `timeout`.
   With multiple ids, `finished` lists completed ids; `pending` leaves that answer owed.
-  `failed` is a turn error; `stopped` is a Luna stop; `transcriptMissing` means reply unknown.
+  `failed` is a turn error; `stopped` is a Luna stop; `transcriptMissing` means reply unknown;
+  `passedOver`, part of the transcript was too long to read.
   `reportGuessed` marks a report picked without the CLI's final-answer marker.
   Cancellation leaves the answer owed. Read HTML-escaped Claude wait code via `luna_message_list`.
 - A completed wait, `luna_report_get` with `ack: true`, or a read of all of it collects the

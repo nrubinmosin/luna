@@ -30,6 +30,7 @@ mod delivery;
 pub(crate) mod escalate;
 mod handover;
 mod held;
+mod keep;
 mod list;
 mod lost;
 mod notifier;
@@ -47,6 +48,7 @@ pub(crate) fn known_account_paths() -> Vec<std::path::PathBuf> {
 }
 mod said;
 pub(crate) mod spawn;
+mod stretch;
 mod teardown;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -73,6 +75,7 @@ pub use held::held_count;
 pub(crate) fn caller_worktree_for_test(caller: &str) -> Option<String> {
     spawn::folder::caller_worktree(caller)
 }
+pub(crate) use keep::hold as hold_notes;
 pub use list::{account_get, account_list, session_get, session_list, SessionQuery};
 pub(crate) use list::{resolve_session, session_properties, SessionTarget};
 pub use lost::undelivered_left;
@@ -106,11 +109,12 @@ pub(crate) use registry::{
     carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
 };
 pub use registry::{helpers_owing, key_generation, ownership_of};
-pub(crate) use said::note_file;
+pub(crate) use said::{copy_file, note_file};
 pub use spawn::account::account_usage;
 #[cfg(any(test, luna_test))]
 pub use spawn::spawn;
 pub use spawn::{spawn_asking, Constraint, SpawnParams};
+pub(crate) use stretch::{Most, Stretch, Taken};
 #[cfg(test)]
 pub use teardown::news_for;
 pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_began, turn_folder_skills, AtStake};
