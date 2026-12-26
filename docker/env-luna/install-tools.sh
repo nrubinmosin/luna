@@ -17,15 +17,15 @@ fetch() {
     esac
 }
 
-node=v26.15.0
+node=v26.15.1
 fetch "https://nodejs.org/dist/$node/node-$node-linux-x64.tar.xz" node.tar.xz \
-    8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
+    382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
 mkdir -p /opt/node
 tar -xJf node.tar.xz --no-same-owner --strip-components=1 -C /opt/node
 
-pnpm=12.29.0
+pnpm=12.31.0
 fetch "https://github.com/pnpm/pnpm/releases/download/v$pnpm/pnpm-linux-x64.tar.gz" pnpm.tar.gz \
-    a53b536f534d100d1b1d7e7409495910bd52b2014a73156ae1dd463db8b61eaf
+    d944b01e5fd762fef32b70e8ffcfbf52ff59d3c4d68f3c0b0122a4d24ca07c6a
 mkdir -p /opt/pnpm
 tar -xzf pnpm.tar.gz --no-same-owner -C /opt/pnpm
 fetch "https://raw.githubusercontent.com/pnpm/pnpm/v$pnpm/LICENSE" pnpm-LICENSE \
@@ -62,16 +62,16 @@ rust_component cargo f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed83
 rust_component rustfmt 26c96dbf9253c9be9c340233d91ca9e385095335fd8a97a2698373e188620461
 rust_component clippy b52b5e99cefde12a46f861c39f335a4fc441e5c56bddf1f4884536ebf29a6fd7
 
-gh=2.107.0
+gh=2.108.0
 fetch "https://github.com/cli/cli/releases/download/v$gh/gh_${gh}_linux_amd64.tar.gz" gh.tar.gz \
-    3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270
+    09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
 tar -xzf gh.tar.gz --no-same-owner
 install -m 755 "gh_${gh}_linux_amd64/bin/gh" /usr/local/bin/
 install -D -m 644 "gh_${gh}_linux_amd64/LICENSE" /usr/local/share/doc/gh/LICENSE
 
-uv=0.13.16
+uv=0.14.0
 fetch "https://github.com/astral-sh/uv/releases/download/$uv/uv-x86_64-unknown-linux-gnu.tar.gz" uv.tar.gz \
-    26978cb79bfc8ce241cbe9d991003bd83a261c4e585d54c8a02901ee4783f806
+    5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
 tar -xzf uv.tar.gz --no-same-owner
 mkdir -p /opt/uv/bin
 install -m 755 uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx /opt/uv/bin/
@@ -82,9 +82,9 @@ fetch "https://raw.githubusercontent.com/astral-sh/uv/$uv/LICENSE-MIT" LICENSE-M
 mkdir -p /usr/local/share/doc/uv
 install -m 644 LICENSE-APACHE LICENSE-MIT /usr/local/share/doc/uv/
 
-mise=v2026.12.10
+mise=v2026.12.18
 fetch "https://github.com/jdx/mise/releases/download/$mise/mise-$mise-linux-x64.tar.xz" mise.tar.xz \
-    94728d42b194c504cb8e2fe613ad352bc8478404a67ea4bd1a2eefc734153402
+    b0b559cf0ec80c693c1d6b40475e0f21c5fdf48cca40c92fc2a47a90870cff38
 tar -xJf mise.tar.xz --no-same-owner
 install -m 755 mise/bin/mise /usr/local/bin/
 install -D -m 644 mise/LICENSE /usr/local/share/doc/mise/LICENSE

@@ -143,9 +143,9 @@ document carries `Version`, `Os`, `Arch` and the two API versions and nothing
 else of the engine's. The Docker CLI builds its Engine section from these when
 there are no `Components`, and leaves the Go version, commit and build time
 blank. Compose reads `ApiVersion`, and buildx tells the BuildKit version from
-`Version`. 1.45 is the
-first Subpath version and the common version of Docker CLI 26.1.5 and
-Compose 2.26.1 in the guest. The Python SDK can negotiate down. Require
+`Version`. 1.45 is the first Subpath version and the newest that the guest's
+Docker CLI, Debian's 26.1.5, speaks. The guest's Compose 5.8.1 and the Python
+SDK can negotiate down. Require
 `/v1.45` for ordinary routes. The two BuildKit upgrade routes
 also accept unversioned paths. Reject unknown routes, options, case changes to
 field names, duplicate JSON keys, folded headers, bare LF, repeated length,

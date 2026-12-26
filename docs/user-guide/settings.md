@@ -288,7 +288,9 @@ When a cloned project's `mise.toml` needs trust, for example because it sets
 environment variables, a noninteractive shell using a mise shim exits with
 an error saying the config is untrusted. Review the file, then run
 `mise trust mise.toml` in the project and retry the command. A file that
-only pins ordinary tool versions can work without a trust step.
+only pins ordinary tool versions can work without a trust step, but one that
+pins an `npm:`, `pypi:` or `pipx:` tool to a git commit needs it in images
+with mise 2026.12.17 or later, and `CI=false` does not skip it there.
 
 ## CLI sandboxes in an environment
 

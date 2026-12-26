@@ -1,8 +1,8 @@
 #Requires -Version 7.4
 # A second label scopes cleanup to this invocation.
 . "$PSScriptRoot/lib.ps1"
-# docker:cli with buildx 0.39.1 and Compose 5.8.1.
-$client = 'docker@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08'
+# The environment image's plugins source, with buildx 0.39.1 and Compose 5.8.1.
+$client = 'docker:29.10.2-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439'
 $run = 'w13a2-' + [guid]::NewGuid().ToString('N')
 $labels = @('--label', 'luna.test=w13a2', '--label', "luna.test.run=$run")
 $filter = @('--filter', 'label=luna.test=w13a2', '--filter', "label=luna.test.run=$run")
