@@ -1,11 +1,17 @@
 # The fuzz targets (src-tauri/fuzz, scripts/fuzz.ps1) for a few minutes each,
 # weekly and by hand: too slow for every push, and what they find is a new
-# input rather than a regression a change made. Each run starts from the seed
-# fixtures; only what it finds (a crash, a timeout, an out-of-memory input) is
-# kept, as an artifact, to reproduce with `scripts/fuzz.ps1 -Reproduce`.
+# input rather than a regression a change made. A push that changes the
+# lockfile runs them for a minute each, as a moved crate can break their build;
+# no branch requires it. Each run starts from the seed fixtures; only what it
+# finds (a crash, a timeout, an out-of-memory input) is kept, as an artifact, to
+# reproduce with `scripts/fuzz.ps1 -Reproduce`.
 name: Fuzz
 
 on:
+  # Branches alone: a path filter does not hold back a tag's push.
+  push:
+    branches: ['**']
+    paths: [src-tauri/Cargo.lock]
   schedule:
     - cron: '17 3 * * 1' # Mondays, 03:17 UTC
   workflow_dispatch:
@@ -18,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz
+  group: fuzz-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -40,7 +46,7 @@ jobs:
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
-          SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
+          SECONDS_PER_TARGET: ${{ inputs.seconds || (github.event_name == 'push' && '60') || '300' }}
         run: ./scripts/fuzz.ps1 -Target $env:TARGET -Seconds $env:SECONDS_PER_TARGET
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

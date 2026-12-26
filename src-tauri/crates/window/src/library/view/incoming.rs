@@ -9,6 +9,21 @@ use crate::kit::End;
 /// it would run (library/exchange/batch.rs `STALE`).
 const STALE: &str = "Review changed. Refresh the list before accepting.";
 
+/// A page number or a count in a reply. One past anything there can be refuses
+/// the reply, so that `page + 1` and the sums of these cannot overflow.
+fn count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    bounded(serde::Deserialize::deserialize(d)?)
+}
+
+fn counts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[usize; 3], D::Error> {
+    let [a, b, c] = serde::Deserialize::deserialize(d)?;
+    Ok([bounded(a)?, bounded(b)?, bounded(c)?])
+}
+
+fn bounded<E: serde::de::Error>(n: usize) -> Result<usize, E> {
+    u32::try_from(n).map(|_| n).map_err(|_| E::custom(format!("{n} is no count of anything")))
+}
+
 #[derive(Clone, serde::Deserialize)]
 struct Author {
     session: String,
@@ -31,9 +46,9 @@ struct Edit {
     within: Option<String>,
     #[serde(default)]
     load: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "count")]
     page: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "count")]
     pages: usize,
     #[serde(default)]
     binary: Vec<String>,
@@ -49,7 +64,7 @@ struct Edit {
     why: Option<String>,
     #[serde(default)]
     authors: Vec<Author>,
-    #[serde(default, rename = "moreAuthors")]
+    #[serde(default, rename = "moreAuthors", deserialize_with = "count")]
     more_authors: usize,
     #[serde(default, rename = "directEdits")]
     direct_edits: bool,
@@ -220,7 +235,7 @@ struct Unit {
     paths: Vec<(String, String)>,
     /// The files past `paths`: how many are added, updated and deleted. The
     /// core lists more of them on request (`more_files`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "counts")]
     more: [usize; 3],
     #[serde(default)]
     reason: Option<String>,
@@ -238,7 +253,7 @@ struct Plan {
     accept: Vec<Unit>,
     hold: Vec<Unit>,
     /// The edits that stay in Review past those `hold` names.
-    #[serde(default, rename = "heldMore")]
+    #[serde(default, rename = "heldMore", deserialize_with = "count")]
     held_more: usize,
 }
 
@@ -246,6 +261,7 @@ struct Plan {
 #[derive(serde::Deserialize)]
 struct Files {
     paths: Vec<(String, String)>,
+    #[serde(deserialize_with = "counts")]
     more: [usize; 3],
 }
 
@@ -1518,6 +1534,32 @@ mod tests {
             assert_eq!(edit.asked().as_deref(), Some(said));
             assert_eq!(edit.source_summary(), format!("Made in work. {said}"));
         }
+    }
+
+    /// A number no count can be refuses the reply, and the largest that pass
+    /// add up: these tests run with overflow checks.
+    #[test]
+    fn a_reply_with_a_number_that_is_no_count_is_refused() {
+        let edit = |more: Value| {
+            let mut row = json!({ "id": "a", "item": "file", "target": "work", "view": "v" });
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<Edit>(row)
+        };
+        let unit = |n: u64| json!({ "id": "a", "item": "file", "target": "work", "more": [n, n, n] });
+        let plan =
+            |held: u64, n: u64| serde_json::from_value::<Plan>(json!({ "token": "t", "accept": [unit(n)], "hold": [], "heldMore": held }));
+        let (most, past) = (u64::from(u32::MAX), u64::from(u32::MAX) + 1);
+        for n in [past, u64::MAX] {
+            for field in ["page", "pages", "moreAuthors"] {
+                assert!(edit(json!({ field: n })).is_err(), "{field} {n}");
+            }
+            assert!(plan(n, 0).is_err() && plan(0, n).is_err(), "{n}");
+            assert!(serde_json::from_value::<Files>(json!({ "paths": [], "more": [0, 0, n] })).is_err(), "{n}");
+        }
+        let edit = edit(json!({ "page": most, "pages": most, "moreAuthors": most })).unwrap();
+        assert!(edit.read_to_end() && edit.waits().is_none() && !edit.source_summary().is_empty());
+        let plan = plan(most, most).unwrap();
+        assert!(!plan.covers(1) && !summary(&plan).0.is_empty());
     }
 
     /// Every state in which Accept or Reject is dim has its reason, and one

@@ -152,7 +152,10 @@ impl CliStatus {
             _ if self.version.is_none() => "No working copy yet. Sessions can start once Luna has one.".into(),
             _ => match (&self.note, self.checked_at_ms) {
                 (Some(n), _) => n.clone(),
-                (None, Some(at)) => format!("Checked at {}", crate::panels::local_time(at as i64)),
+                (None, Some(at)) => match crate::panels::millis(at).and_then(crate::panels::local_time) {
+                    Some(at) => format!("Checked at {at}"),
+                    None => "Checked since Luna started.".into(),
+                },
                 (None, None) => "Not checked since Luna started.".into(),
             },
         }

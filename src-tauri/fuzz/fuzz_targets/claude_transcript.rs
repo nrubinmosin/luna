@@ -69,6 +69,11 @@ fuzz_target!(|data: &[u8]| {
 
 fn assert_said(m: &Message, strings: &[String], extra: impl Fn(&str) -> bool) {
     assert!(m.role == "user" || m.role == "assistant", "{:?}", m.role);
-    assert!(!m.text.starts_with("<local-command") && !m.text.starts_with("<command-name"), "{:?}", m.text);
+    // Claude Code's records of its own commands are not what a person said. A
+    // whole tag makes one: an answer, or a prompt with a broken tag, may show.
+    if m.role == "user" {
+        let tags = ["<command-name>", "<command-message>", "<command-args>", "<local-command-stdout>", "<local-command-stderr>"];
+        assert!(!tags.iter().any(|tag| m.text.starts_with(tag)), "a command's record: {:?}", m.text);
+    }
     assert_text_from_input(&m.text, strings, extra);
 }

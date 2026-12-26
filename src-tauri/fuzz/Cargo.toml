@@ -24,8 +24,8 @@ serde_json = "1"
 # them. jobserver is libfuzzer-sys's build script's (through cc), named here
 # only for the pin.
 libfuzzer-sys = "=0.4.13"
-arbitrary = "=1.4.2"
-jobserver = "=0.1.35"
+arbitrary = "=1.5.0"
+jobserver = "=0.1.36"
 
 [[bin]]
 name = "claude_transcript"
@@ -47,3 +47,10 @@ bench = false
 [profile.release]
 debug = 1
 overflow-checks = true
+
+# scripts/fuzz.ps1 builds with --debug-assertions, which cargo fuzz hands only
+# to what is built for the target. Proc macros follow this instead, and they
+# must agree: gpui-pre, linked in with the app, derives through a macro that
+# gpui-pre-macros has only with debug assertions on.
+[profile.release.build-override]
+debug-assertions = true

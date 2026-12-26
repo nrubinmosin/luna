@@ -680,6 +680,19 @@ fn a_refused_restart_says_why_with_a_core_of_this_build(cx: &mut TestAppContext)
     assert!(said.ends_with("Restart it to run them as usual."), "{said}");
 }
 
+/// A core whose start is no instant is named without one.
+#[gpui::test]
+fn a_core_with_no_start_time_is_named_without_one(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let s = on(&mut f, Page::Updates);
+    let mut core = serde_json::to_value(crate::demo::core()).unwrap();
+    for (revision, started) in [(2, u64::MAX), (3, i64::MAX as u64)] {
+        core["started"] = json!(started);
+        tell(&mut f, crate::event::CORE_STATE, json!({ "state": "up", "core": core, "revision": revision }));
+        assert_eq!(s.read_with(f.cx, |v, cx| v.core_words(cx).1), "Luna's core 0.20.0.", "{started}");
+    }
+}
+
 /// Luna's settings file that does not read opens from Settings and from
 /// Accounts, which say so where it does not; there is none to open once it is
 /// gone.

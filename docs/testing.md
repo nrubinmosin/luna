@@ -383,7 +383,10 @@ ways of reading to one golden per file in `src-tauri/fixtures/transcripts/`
 checkout; review the diff).
 
 `src-tauri/fuzz` is a cargo-fuzz crate, a workspace of its own on a nightly
-pinned for it alone, with one target per provider, `claude_transcript` and
+pinned for it alone. It links the whole app library, the native window and GPUI
+with it, so its profile gives proc macros the debug assertions the targets are
+built with (`build-override` in `fuzz/Cargo.toml`): GPUI does not compile where
+the two differ. It has one target per provider, `claude_transcript` and
 `codex_rollout`: each corpus is seeded from its provider's fixtures, and each
 has a dictionary of the keys and values its readers match on
 (`src-tauri/fuzz/*.dict`). Beyond not panicking, with overflow checks on, a
@@ -395,6 +398,8 @@ target checks that:
 - every message, title, model, question, failure and timestamp it hands over
   is part of a string in the input (or a line the reader writes itself, such
   as `[tool: Name]`), and messages are trimmed and never empty;
+- what a CLI writes in the person's place does not show as theirs: Claude
+  Code's records of its own commands, a context block Codex injects;
 - the moment a process was spawned bears on which Codex turn ends count, and
   on nothing else;
 - a line's length and depth cost no more than its bytes: the input is also read
@@ -421,8 +426,10 @@ crashed (`crash-*`), ran out of time (`timeout-*`) or memory (`oom-*`); and
 the target on that one input, with its panic and stack.
 
 `.github/workflows/fuzz.yml` runs each target for five minutes on Mondays and
-by hand (`seconds` sets the time), from the seeds alone, and uploads only what
-it finds, as `fuzz-<target>-findings`; download it and reproduce from there.
+by hand (`seconds` sets the time), and for one minute on a push that changes
+`src-tauri/Cargo.lock`, where a moved crate would break the fuzz build. It
+starts from the seeds alone and uploads only what it finds, as
+`fuzz-<target>-findings`; download it and reproduce from there.
 
 A finding becomes a regression test before it is fixed: the input, cut to what
 still fails, goes into a unit test beside the reader it broke, as a literal fed

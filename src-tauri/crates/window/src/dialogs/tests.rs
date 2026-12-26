@@ -3507,6 +3507,21 @@ fn the_helpers_popover_lists_a_chats_helpers_and_nothing_else(cx: &mut TestAppCo
     assert_eq!(d.name(), None);
 }
 
+/// A core's count of the messages it left out stops at its end, however many
+/// the window drops besides.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_helpers_count_of_what_is_left_out_does_not_overflow(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let many = vec![json!({ "role": "user", "text": "x" }); super::helpers::VIEW_KEEP + 1];
+    d.host.answer(cmd::BACKGROUND_TRANSCRIPT, json!({ "messages": many, "leftOut": u64::MAX }));
+    d.cx.update(|window, cx| super::open_helpers(Some("c-parser"), window, cx));
+    d.settle();
+    d.drive("helpers", "watch h-review");
+    assert!(!d.calls(cmd::BACKGROUND_TRANSCRIPT).is_empty());
+    assert_eq!(d.name(), Some("helpers"));
+}
+
 /// A pane's badge hangs the popover just under itself, an edge on its own;
 /// the status bar's count stands it over itself; a click on a card stays in
 /// it, one past it closes it and reaches nothing under the scrim.

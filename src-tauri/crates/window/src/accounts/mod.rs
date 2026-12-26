@@ -144,8 +144,8 @@ pub struct UsageWindow {
 impl UsageWindow {
     /// Whether it started over since it was read, so that `used` is of before.
     fn started_over(&self, now_ms: u64) -> bool {
-        let at = self.resets_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
-        at.is_some_and(|at| at.timestamp_millis() <= now_ms as i64)
+        let at = self.resets_at.as_deref().and_then(|at| at.parse::<jiff::Timestamp>().ok());
+        at.is_some_and(|at| at.as_millisecond() <= now_ms as i64)
     }
 }
 

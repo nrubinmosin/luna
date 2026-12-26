@@ -5,7 +5,7 @@
 # Usage:  see scripts/linux-check.ps1
 # Rust is pinned here and in src-tauri/rust-toolchain.toml; the gate checks that
 # they agree (scripts/gate.ps1). The digest holds the tag to one build of it.
-FROM rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
 
 # What the crate links on Linux: webkit2gtk brings GTK and libsoup along, tao
 # needs libdbus. The fake CLI smoke runs the production curl status hooks.

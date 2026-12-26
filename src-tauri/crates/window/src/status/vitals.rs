@@ -960,7 +960,8 @@ impl Vitals {
                 } else {
                     Vec::new()
                 };
-                let taken = a.fetched_at_ms.filter(|_| a.have_usage).map(|ms| usage::iso(ms as i64));
+                let taken = a.fetched_at_ms.filter(|_| a.have_usage).and_then(crate::panels::millis);
+                let taken = taken.and_then(crate::panels::instant).map(|at| usage::iso(at.as_millisecond()));
                 (
                     format!("{}/{}", provider_key(a.provider), a.name),
                     json!({ "signedIn": a.signed_in, "plan": a.plan.clone().unwrap_or_else(|| "—".into()), "limits": limits, "takenAt": taken, "made": a.made }),

@@ -194,7 +194,7 @@ pub fn state_label(state: &str) -> &str {
 
 /// How long since `at`: "40s", "4m", "1h 12m".
 pub fn since(at: i64, now: i64) -> String {
-    let s = ((now - at).max(0) as f64 / 1000.0).round() as i64;
+    let s = (now.saturating_sub(at).max(0) as f64 / 1000.0).round() as i64;
     if s < 60 {
         return format!("{s}s");
     }

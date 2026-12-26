@@ -208,7 +208,10 @@ impl SettingsPanel {
         let (about, offer) = match vitals.phase() {
             _ if vitals.checking() => ("Looking for a new version…".into(), None),
             Update::Idle => match vitals.current_at() {
-                Some(at) => (format!("The newest. Checked at {}.", local_time(at as i64)), None),
+                Some(at) => match i64::try_from(at).ok().and_then(local_time) {
+                    Some(at) => (format!("The newest. Checked at {at}."), None),
+                    None => ("The newest.".into(), None),
+                },
                 None => ("Not checked since Luna started.".into(), None),
             },
             Update::Available(offer) => (format!("{} is ready to download.", offer.version), Some("Update…")),
@@ -238,15 +241,16 @@ impl SettingsPanel {
     pub(crate) fn core_words(&self, cx: &App) -> (Option<Tone>, String) {
         let link = self.models.core.read(cx).link();
         let core = link.core.as_ref();
-        let since = core.map(|core| format!("running since {}", local_time(core.started as i64))).unwrap_or_default();
+        let started = core.and_then(|core| i64::try_from(core.started).ok()).and_then(local_time);
+        let since = started.map(|at| format!(", running since {at}")).unwrap_or_default();
         // Why the core here did not stop for a restart.
         let refused = link.error.as_ref().map(|why| format!(" It did not restart: {}.", why.trim_end_matches('.'))).unwrap_or_default();
         match (link.state, core) {
             (LinkState::Up, Some(core)) => match (self.old_core(cx), &self.version) {
                 (Some(old), Some(new)) => {
-                    (Some(Tone::Attention), format!("Still Luna {old}, {since}. Restart it to use {new} everywhere.{refused}"))
+                    (Some(Tone::Attention), format!("Still Luna {old}{since}. Restart it to use {new} everywhere.{refused}"))
                 }
-                _ => ((!refused.is_empty()).then_some(Tone::Attention), format!("Luna's core {}, {since}.{refused}", core.version)),
+                _ => ((!refused.is_empty()).then_some(Tone::Attention), format!("Luna's core {}{since}.{refused}", core.version)),
             },
             (LinkState::Up, None) => (None, "Running.".into()),
             (LinkState::Starting, _) => (None, "Starting…".into()),

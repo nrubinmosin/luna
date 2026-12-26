@@ -556,7 +556,8 @@ zed-font-kit present), the window crate's tests, the app's unit tests
 macOS is built and tested there only ([ADR-0030](adr/0030-scope-of-0-20.md)).
 
 `.github/workflows/fuzz.yml` runs each fuzz target for five minutes on Mondays
-and by hand, keeping only what one finds as an artifact (see
+and by hand, and for one on a push that changes `src-tauri/Cargo.lock` (not a
+required check), keeping only what one finds as an artifact (see
 [testing.md](testing.md#fuzzing)).
 
 `.github/workflows/stale-slices.yml` fails weekly if an origin `slice/*` tip
@@ -634,7 +635,7 @@ so they can be checked against what is there:
 | Check | What fails it |
 | --- | --- |
 | `tests` | the tests of the checks themselves (`scripts/supply-chain-lib.test.ps1`): the ignore rules, `deny.toml` read as TOML, gitleaks' output kept free of secrets |
-| `deny` | cargo-deny 0.20.2 (release binary, SHA-256 pinned in the script) with `src-tauri/deny.toml`: a RustSec advisory anywhere in the tree (vulnerable, unmaintained, unsound), a license outside the allowlist, a wildcard requirement, a crate from anywhere but crates.io. Duplicate versions and yanked crates are warnings |
+| `deny` | cargo-deny 0.22.3 (release binary, SHA-256 pinned in the script) with `src-tauri/deny.toml`: a RustSec advisory anywhere in the tree (vulnerable, unmaintained, unsound), a license outside the allowlist, a wildcard requirement, a crate from anywhere but crates.io. Duplicate versions and yanked crates are warnings |
 | `secrets` | gitleaks 8.30.1 (image by digest) over the history reachable from `HEAD`, or `-Range <base>..<head>`, passing over the findings `.gitleaksignore` lists, compared field by field. A finding prints its rule, file, line and commit and its fingerprint, never the text it matched: gitleaks' own redaction covers each finding's secret, not the rest of its line |
 
 ```powershell

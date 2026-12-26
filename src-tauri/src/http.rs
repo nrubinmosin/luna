@@ -57,6 +57,10 @@ fn client(t: Timeouts, follow: bool) -> Result<reqwest::Client, String> {
     // reqwest is built without a crypto provider of its own and takes the
     // process's default. The updater installs ring the same way, only where
     // none is installed yet, so whichever comes first, it is ring.
+    #[expect(
+        deprecated,
+        reason = "rustls deprecates ring for lacking post-quantum key exchange; the replacement is aws-lc-rs, another crypto library"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let redirects = if follow { reqwest::redirect::Policy::default() } else { reqwest::redirect::Policy::none() };
     let mut builder = reqwest::Client::builder()

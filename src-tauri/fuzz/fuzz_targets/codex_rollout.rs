@@ -14,8 +14,18 @@ fuzz_target!(|data: &[u8]| {
     let strings = strings_in(data);
     for m in &read.messages {
         assert!(m.role == "user" || m.role == "assistant", "{:?}", m.role);
+        // A block Codex injects never shows as a message by itself. A prompt may
+        // open with `<` (`<task>`), and a block with a broken tag is the person's.
+        // This looks at two kinds alone, the environment's and `AGENTS.md`'s:
+        // it misses the other tags (`<skill>` and the rest) and an injected
+        // block left in beside the person's words. Two blocks of theirs, an
+        // opening and a closing tag, fail it too where an unrelated string of
+        // the input reads the same as both joined. To do better is to say the
+        // reader's own rule again, block by block; its tests hold that.
         if m.role == "user" {
-            assert!(!m.text.starts_with('<') && !m.text.starts_with("# AGENTS.md"), "context Codex injects: {:?}", m.text);
+            let wrapped = m.text.starts_with("<environment_context>") && m.text.ends_with("</environment_context>");
+            let injected = wrapped || m.text.starts_with("# AGENTS.md instructions");
+            assert!(!(injected && strings.iter().any(|s| s.trim() == m.text)), "context Codex injects: {:?}", m.text);
         }
         assert_text_from_input(&m.text, &strings, |_| false);
     }

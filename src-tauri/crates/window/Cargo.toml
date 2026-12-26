@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/nrubinmosin/luna"
 edition = "2024"
 # The toolchain in ../../rust-toolchain.toml, as the app's.
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 publish = false
 
 [lib]
@@ -45,7 +45,7 @@ gpui-component = { version = "=0.10.0", features = ["tree-sitter-markdown", "tre
 gpui-base = "=0.10.0"
 # The clock times the panels say (a limit's reset, a check's), on the local
 # zone; the version the app already links.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = "1"
 # The host's channels and the calls' answers.
 futures = "0.3"
 # What goes wrong is logged as gpui logs its own; the host takes the lines.
@@ -72,13 +72,14 @@ libc = "0.2"
 
 # The virtual screen and the primary display's DPI, for off-screen bounds
 # (src/offscreen.rs), which key is down for Ctrl+digit by the physical key
-# (src/keys.rs), and when a key went down (src/diagnostics/keys.rs). The version the app already links, with features of its
+# (src/keys.rs), when a key went down (src/diagnostics/keys.rs), and the local
+# time of an instant (src/panels/mod.rs). The version the app already links, with features of its
 # own.
 [target.'cfg(windows)'.dependencies]
 # The patched platform crate itself, for its switch for unattended windows
 # (vendor/PATCHES.md, patch 2): gpui reaches it through gpui_platform.
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.12" }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

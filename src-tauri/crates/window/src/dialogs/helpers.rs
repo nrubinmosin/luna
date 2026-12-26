@@ -371,9 +371,9 @@ impl HelpersView {
                                     w.scroll.set_offset(point(w.scroll.offset().x, gpui::px(y)));
                                 }
                                 w.messages.drain(..cut);
-                                w.left_out += cut as u64;
+                                w.left_out = w.left_out.saturating_add(cut as u64);
                             }
-                            w.left_out += t.left_out;
+                            w.left_out = w.left_out.saturating_add(t.left_out);
                             w.passed_over |= t.passed_over;
                             w.running = t.running;
                             w.loading = false;

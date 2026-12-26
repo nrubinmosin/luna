@@ -7,8 +7,8 @@
 # cargo-deny's release binary, checked against the SHA-256 pinned here before
 # it runs: built from its own lockfile by its maintainers, where a `cargo
 # install` here would compile it and its whole tree on every CI run.
-$CargoDeny = '0.20.2'
-$CargoDenySha256 = '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f'
+$CargoDeny = '0.22.3'
+$CargoDenySha256 = 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c'
 # gitleaks' official image, by tag for people and digest for the image itself.
 $Gitleaks = 'ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
 
