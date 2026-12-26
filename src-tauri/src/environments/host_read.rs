@@ -1,10 +1,10 @@
 use super::{
     driver::sidecar::{bind_inventory, BindContainer},
-    store::{BindReservation, BindReservations, Entry, Grants, Store},
+    store::{BindReservation, BindReservations, Entry, Grants, Store, FULL},
     EnvironmentId,
 };
 use crate::{desktop::volume, held::Dir};
-use luna_docker_proxy::host_bind::{self, Action, Bind, Probe, Resolved, Source};
+use luna_docker_proxy::host_bind::{self, Action, Bind, Full, Probe, Resolved, Source};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -23,16 +23,25 @@ const UNVERIFIED: &str = "Luna could not verify the Windows path.";
 const DRIVE_ROOT: &str = "Luna refuses a whole Windows drive because it can contain private files and credentials.";
 const TOO_LARGE: &str = "Luna could not check all entries in the Windows folder.";
 
+/// How much of the registry one environment's bind reservations may take. All
+/// environments keep them there, beside the journals of updates and removals.
+const OWN_ROWS: usize = 512;
+const OWN_BYTES: usize = 256 * 1024;
+/// How much those of all environments may take, which leaves a quarter of the
+/// registry to everything else in it.
+const ALL_BYTES: usize = 768 * 1024;
+
 static ADMISSION: Mutex<()> = Mutex::new(());
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct ProbeFailure {
     pub blocked_by: Option<String>,
+    pub full: Option<Full>,
 }
 
 impl From<String> for ProbeFailure {
-    fn from(_: String) -> Self {
-        Self { blocked_by: None }
+    fn from(why: String) -> Self {
+        Self { full: (why == FULL).then_some(Full::Shared), ..Default::default() }
     }
 }
 
@@ -60,17 +69,57 @@ pub(super) fn probe(entry: &Entry, probe: &Probe) -> Result<Vec<Resolved>, Probe
     };
     let mut policy = Policy::current()?;
     let result = policy.resolve_probe_binds(&probe.binds, &identities)?;
-    if probe.action == Action::Reserve {
-        let _admission = ADMISSION.lock().unwrap();
-        let inventory = bind_inventory(entry)?;
+    if matches!(probe.action, Action::Check | Action::Reserve) && !result.is_empty() {
         let sources = result.iter().map(|bind| bind.source.clone()).collect::<Vec<_>>();
-        let mut rows = Store::bind_reservations(&root)?;
-        let entries = Store::snapshot(&root)?;
-        let removed = |id: &str| !entries.iter().any(|entry| entry.record.id.as_str() == id);
-        reserve(&mut rows, entry, &probe.id, sources, &inventory, removed, now())?;
-        Store::write_bind_reservations(&root, rows)?;
+        let keep = probe.action == Action::Reserve;
+        // A check comes before the person is asked. Docker says which rows no
+        // longer count, which matters only where they leave no room.
+        if keep || room(&Store::bind_reservations(&root)?, &probe.id, &reservation(entry, sources.clone(), now())).is_err() {
+            let _admission = ADMISSION.lock().unwrap();
+            admit(&root, entry, &probe.id, sources, keep, &bind_inventory(entry)?, now())?;
+        }
     }
     Ok(result)
+}
+
+/// Whether the registry takes a reservation, and with `keep` puts it there.
+/// Rows found to be over are taken out whatever the answer.
+fn admit(
+    root: &Path,
+    entry: &Entry,
+    id: &str,
+    sources: Vec<Source>,
+    keep: bool,
+    inventory: &[BindContainer],
+    time: u64,
+) -> Result<(), ProbeFailure> {
+    let entries = Store::snapshot(root)?;
+    let removed = |id: &str| !entries.iter().any(|entry| entry.record.id.as_str() == id);
+    let mut rows = Store::bind_reservations(root)?;
+    let before = rows.len();
+    let answer = if keep {
+        reserve(&mut rows, entry, id, sources, inventory, removed, time)
+    } else {
+        retire(&mut rows, &entry.record.engine_id, inventory, removed, time);
+        room(&rows, id, &reservation(entry, sources, time))
+    };
+    if answer.is_ok() && keep {
+        Store::write_bind_reservations(root, rows)?;
+    } else if rows.len() < before {
+        // The answer stands without this.
+        let _ = Store::write_bind_reservations(root, rows);
+    }
+    answer
+}
+
+fn reservation(entry: &Entry, sources: Vec<Source>, created: u64) -> BindReservation {
+    BindReservation {
+        engine: entry.record.engine_id.clone(),
+        environment: entry.record.id.as_str().into(),
+        observed: false,
+        created,
+        sources,
+    }
 }
 
 fn owns_reservation(entry: &Entry, row: &BindReservation) -> bool {
@@ -131,6 +180,53 @@ fn retire_missing(rows: &mut BindReservations, entry: &Entry, time: u64, absent:
     rows.len() != before
 }
 
+/// What a row takes of the registry's JSON.
+fn row_bytes(id: &str, row: &BindReservation) -> Result<usize, String> {
+    // Two quotes, a colon and a comma.
+    Ok(serde_json::to_vec(row).map_err(|why| why.to_string())?.len() + id.len() + 4)
+}
+
+/// Whether one more row fits. Rows already there stay, however many they are:
+/// only a new reservation is held to the limits.
+fn room(rows: &BindReservations, id: &str, new: &BindReservation) -> Result<(), ProbeFailure> {
+    let (mut count, mut own, mut all) = (1, row_bytes(id, new)?, row_bytes(id, new)?);
+    for (id, row) in rows {
+        let bytes = row_bytes(id, row)?;
+        all += bytes;
+        if row.environment == new.environment {
+            count += 1;
+            own += bytes;
+        }
+    }
+    let full = if count > OWN_ROWS || own > OWN_BYTES {
+        Full::Environment
+    } else if all > ALL_BYTES {
+        Full::Shared
+    } else {
+        return Ok(());
+    };
+    Err(ProbeFailure { full: Some(full), ..Default::default() })
+}
+
+/// Drops the rows whose container is gone.
+fn retire(rows: &mut BindReservations, engine: &str, inventory: &[BindContainer], removed: impl Fn(&str) -> bool, time: u64) {
+    rows.retain(|id, row| {
+        // Removing the environment can destroy the sidecar's release queue.
+        let expired = expired(row, time) && removed(&row.environment);
+        if row.engine != engine {
+            // A former engine cannot be asked. Should it return, `reserve`
+            // checks the mounts of its containers that have no row.
+            return !expired;
+        }
+        let present = in_inventory(id, row, inventory);
+        if !present && (row.observed || expired) {
+            return false;
+        }
+        row.observed |= present;
+        true
+    });
+}
+
 fn reserve(
     rows: &mut BindReservations,
     entry: &Entry,
@@ -141,19 +237,8 @@ fn reserve(
     time: u64,
 ) -> Result<(), ProbeFailure> {
     let engine = &entry.record.engine_id;
-    rows.retain(|id, row| {
-        if &row.engine == engine {
-            let present = in_inventory(id, row, inventory);
-            // Removing the environment can destroy the sidecar's release queue.
-            let expired = expired(row, time) && removed(&row.environment);
-            if !present && (row.observed || expired) {
-                return false;
-            }
-            row.observed |= present;
-        }
-        true
-    });
-    let refused = || ProbeFailure { blocked_by: None };
+    retire(rows, engine, inventory, removed, time);
+    let refused = ProbeFailure::default;
     for (i, source) in sources.iter().enumerate() {
         let existing = rows.values().filter(|row| &row.engine == engine).flat_map(|row| &row.sources);
         if sources[..i].iter().chain(existing).any(|old| host_bind::overlaps(source, old)) {
@@ -168,7 +253,7 @@ fn reserve(
         {
             continue;
         }
-        let blocked = || ProbeFailure { blocked_by: Some(container.id.clone()) };
+        let blocked = || ProbeFailure { blocked_by: Some(container.id.clone()), ..Default::default() };
         for mount in container.mounts.as_array().ok_or_else(blocked)?.iter().filter(|mount| mount["Type"] == "bind") {
             let read_only = !mount["RW"].as_bool().ok_or_else(blocked)?;
             if read_only && sources.iter().all(|source| source.read_only) {
@@ -186,10 +271,9 @@ fn reserve(
     if rows.contains_key(id) {
         return Err(refused());
     }
-    rows.insert(
-        id.into(),
-        BindReservation { engine: engine.clone(), environment: entry.record.id.as_str().into(), observed: false, created: time, sources },
-    );
+    let row = reservation(entry, sources, time);
+    room(rows, id, &row)?;
+    rows.insert(id.into(), row);
     Ok(())
 }
 
@@ -743,6 +827,156 @@ mod tests {
             reserve(&mut rows, &b, "second", vec![second], &[], |_| false, 3).unwrap();
             assert!(!rows.contains_key("first"));
         }
+    }
+
+    /// A read-only source whose row takes about `bytes` of the registry.
+    fn sized(bytes: usize) -> Vec<Source> {
+        vec![Source { path: format!(r"E:\{}", "f".repeat(bytes)), identity: "folder".into(), parents: vec![], read_only: true }]
+    }
+
+    /// Reserves for `entry` until it is refused, and says why and how many
+    /// rows it got.
+    fn fill(rows: &mut BindReservations, entry: &Entry, bytes: usize) -> (Option<Full>, usize) {
+        for i in 0.. {
+            let id = format!("{}-{i}", entry.record.id.as_str());
+            if let Err(why) = reserve(rows, entry, &id, sized(bytes), &[], |_| false, 1) {
+                assert!(why.blocked_by.is_none());
+                return (why.full, i);
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn host_read_reservations_of_one_environment_are_limited_and_leave_the_others_theirs() {
+        let a = super::super::driver::test_creation_entry("first");
+        let b = super::super::driver::test_creation_entry("second");
+        for bytes in [1, 4000] {
+            let mut rows = BindReservations::new();
+            let (why, count) = fill(&mut rows, &a, bytes);
+            assert_eq!(why, Some(Full::Environment));
+            assert_eq!(count == OWN_ROWS, bytes == 1);
+            assert!(serde_json::to_vec(&rows).unwrap().len() <= OWN_BYTES + 2);
+            // A refusal keeps every row, and the other has its whole share.
+            assert_eq!(rows.len(), count);
+            assert_eq!(fill(&mut rows, &b, bytes), (Some(Full::Environment), count));
+            // One container less is room for one more.
+            let id = format!("{}-0", a.record.id.as_str());
+            rows.get_mut(&id).unwrap().observed = true;
+            reserve(&mut rows, &a, "next", sized(bytes), &[], |_| false, 1).unwrap();
+            assert!(!rows.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn host_read_reservations_of_all_environments_leave_room_for_updates_and_removals() {
+        use super::super::store::Target;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entries = (0..24).map(|i| super::super::driver::test_creation_entry(&format!("env-{i}"))).collect::<Vec<_>>();
+        for entry in &entries {
+            drop(Target::insert(root, entry.clone()).unwrap());
+        }
+        let mut rows = BindReservations::new();
+        let why = entries.iter().map(|entry| fill(&mut rows, entry, 4000).0).find(|why| *why != Some(Full::Environment));
+        assert_eq!(why, Some(Some(Full::Shared)));
+        assert!(serde_json::to_vec(&rows).unwrap().len() <= ALL_BYTES + 2);
+        Store::write_bind_reservations(root, rows).unwrap();
+        for entry in &entries {
+            let mut target = Target::open(root, &entry.record.id).unwrap();
+            target.entry.core_hash = "e".repeat(64);
+            target.save().unwrap();
+        }
+        Target::open(root, &entries[0].record.id).unwrap().remove().unwrap();
+        drop(Target::insert(root, super::super::driver::test_creation_entry("late")).unwrap());
+    }
+
+    #[test]
+    fn host_read_a_registry_past_the_limits_loads_whole_and_only_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = super::super::driver::test_creation_entry("first");
+        let b = super::super::driver::test_creation_entry("second");
+        let row = |entry: &Entry| BindReservation {
+            engine: entry.record.engine_id.clone(),
+            environment: entry.record.id.as_str().into(),
+            observed: false,
+            created: 1,
+            sources: sized(200),
+        };
+        let mut old = BindReservations::new();
+        for i in 0..OWN_ROWS + 100 {
+            old.insert(format!("{i:032x}"), row(&a));
+        }
+        Store::write_bind_reservations(root, old).unwrap();
+        let mut rows = Store::bind_reservations(root).unwrap();
+        assert_eq!(rows.len(), OWN_ROWS + 100);
+        assert_eq!(reserve(&mut rows, &a, "own", sized(1), &[], |_| false, 1).unwrap_err().full, Some(Full::Environment));
+        reserve(&mut rows, &b, "other", sized(1), &[], |_| false, 1).unwrap();
+        rows.remove(&format!("{:032x}", 0));
+        Store::write_bind_reservations(root, rows).unwrap();
+        assert_eq!(Store::bind_reservations(root).unwrap().len(), OWN_ROWS + 100);
+    }
+
+    #[test]
+    fn host_read_rows_of_a_former_engine_go_with_their_environment() {
+        let mut old = super::super::driver::test_creation_entry("old");
+        old.record.engine_id = "former".into();
+        let mut kept = super::super::driver::test_creation_entry("kept");
+        kept.record.engine_id = "former".into();
+        let new = super::super::driver::test_creation_entry("new");
+        let removed = |id: &str| id == old.record.id.as_str();
+        let grace = host_bind::RESERVATION_GRACE_SECS;
+        let write = Source { path: r"E:\data".into(), identity: "data".into(), parents: vec![], read_only: false };
+        let mut rows = BindReservations::new();
+        rows.insert("gone".into(), reservation(&old, vec![write.clone()], 1));
+        rows.get_mut("gone").unwrap().observed = true;
+        rows.insert("kept".into(), reservation(&kept, sized(1), 1));
+        reserve(&mut rows, &new, "early", sized(1), &[], removed, grace).unwrap();
+        assert!(rows.contains_key("gone"));
+        reserve(&mut rows, &new, "late", sized(1), &[], removed, grace + 1).unwrap();
+        assert_eq!(rows.keys().map(String::as_str).collect::<Vec<_>>(), ["early", "kept", "late"]);
+
+        // The former engine is back, with the container and without its row.
+        let dir = tempfile::tempdir().unwrap();
+        let path = final_path(&open(dir.path()).unwrap().file).unwrap();
+        let container = [BindContainer {
+            id: "c".repeat(64),
+            labels: serde_json::json!({(host_bind::STAMP):"gone",(host_bind::WORKLOAD):old.record.id}),
+            mounts: serde_json::json!([{"Type":"bind","Source":path.to_str().unwrap(),"RW":true}]),
+        }];
+        let read = identity(&path, &open(&path).unwrap(), true).unwrap();
+        let why = reserve(&mut rows, &kept, "again", vec![read], &container, removed, grace + 1).unwrap_err();
+        assert!(why.full.is_none() && why.blocked_by.is_none() && !rows.contains_key("again"));
+    }
+
+    #[test]
+    fn host_read_a_full_environment_is_told_at_the_check_and_rows_that_are_over_leave_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = super::super::driver::test_creation_entry("first");
+        drop(super::super::store::Target::insert(root, a.clone()).unwrap());
+        let mut rows = BindReservations::new();
+        let (_, count) = fill(&mut rows, &a, 1);
+        let count_now = || Store::bind_reservations(root).unwrap().len();
+        Store::write_bind_reservations(root, rows).unwrap();
+        for keep in [false, true] {
+            assert_eq!(admit(root, &a, "new", sized(1), keep, &[], 1).unwrap_err().full, Some(Full::Environment));
+            assert_eq!(count_now(), count);
+        }
+        // One container is gone. A check takes its row out and adds none.
+        let mut rows = Store::bind_reservations(root).unwrap();
+        rows.values_mut().next().unwrap().observed = true;
+        Store::write_bind_reservations(root, rows).unwrap();
+        admit(root, &a, "new", sized(1), false, &[], 1).unwrap();
+        assert_eq!(count_now(), count - 1);
+        // So does a refused reservation.
+        let mut rows = Store::bind_reservations(root).unwrap();
+        rows.values_mut().next().unwrap().observed = true;
+        Store::write_bind_reservations(root, rows).unwrap();
+        let twice = vec![Source { read_only: false, ..sized(1).remove(0) }; 2];
+        assert!(admit(root, &a, "new", twice, true, &[], 1).is_err());
+        assert_eq!(count_now(), count - 2);
     }
 
     #[test]

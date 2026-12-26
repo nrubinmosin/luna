@@ -3,10 +3,32 @@
 use serde::{Deserialize, Serialize};
 
 pub const DESCRIPTION_PREFIX: &str = "Windows path ";
-pub const CONTROL_REVISION: u32 = 6;
+pub const CONTROL_REVISION: u32 = 7;
 pub const WORKLOAD: &str = "io.github.nrubinmosin.luna.workload";
 pub const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
 pub const RESERVATION_GRACE_SECS: u64 = 600;
+
+pub const OWN_LIMIT: &str = "this environment already has as many Windows folder mounts as Luna records for one";
+pub const SHARED_LIMIT: &str = "Luna has no room to record another Windows folder mount";
+
+/// Which limit on recorded binds a reservation met.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Full {
+    /// What one environment may have.
+    Environment,
+    /// What all of them may have together.
+    Shared,
+}
+
+impl Full {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Environment => OWN_LIMIT,
+            Self::Shared => SHARED_LIMIT,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

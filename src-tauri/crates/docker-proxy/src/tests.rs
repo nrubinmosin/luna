@@ -2040,6 +2040,44 @@ fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
 }
 
 #[test]
+fn host_bind_refusal_names_the_limit_it_met() {
+    use super::host_bind::{Action, Bind, OWN_LIMIT, SHARED_LIMIT};
+    use std::time::{Duration, Instant};
+    for (action, full, said) in [
+        (Action::Reserve, "environment", OWN_LIMIT),
+        (Action::Reserve, "shared", SHARED_LIMIT),
+        // Before the person is asked.
+        (Action::Check, "environment", OWN_LIMIT),
+        (Action::Verify, "environment", "Windows host bind could not be verified"),
+    ] {
+        let control = super::control::Control::default();
+        let refused = thread::scope(|scope| {
+            let (link, sidecar) = UnixStream::pair().unwrap();
+            // SAFETY: geteuid has no preconditions or side effects.
+            scope.spawn(|| control.serve_with_receipts(sidecar, unsafe { libc::geteuid() }, Some));
+            let binds = vec![Bind { source: "E:/data".into(), read_only: true }];
+            let asked = scope.spawn(|| control.resolve_binds("guest", &"a".repeat(32), action, binds));
+            let mut link = BufReader::new(link);
+            let end = Instant::now() + Duration::from_secs(6);
+            let mut call = |command: Value| {
+                writeln!(link.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                link.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap_or_default()
+            };
+            while call(json!({"op":"bind_probe"}))["probe"].is_null() {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            }
+            call(json!({"op":"bind_result","id":"a".repeat(32),"full":full}));
+            drop(link);
+            asked.join().unwrap().unwrap_err()
+        });
+        assert!(matches!(refused, super::Error::Denied(why) if why == said), "{refused:?}");
+    }
+}
+
+#[test]
 fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
@@ -2416,6 +2454,28 @@ fn build_load_and_import_do_not_ask_and_load_rechecks_the_destination() {
     assert!(run(&p, "POST", "/images/load", &payload).contains("unexpected image"));
     assert_eq!(server.join().unwrap().len(), 4);
     assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
+fn a_refused_archive_is_told_what_is_wrong_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let payload = crate::archive::fixture(&[("manifest.json", "[{\"caf\u{e9}\":1}]")]);
+    let reply = run(&p, "POST", "/images/load", &payload);
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("not plain ASCII") && reply.contains("docker save"), "{reply}");
+}
+
+#[test]
+fn load_sends_the_archive_it_rebuilt() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let payload = crate::archive::fixture(&[("a-blob", "first"), ("manifest.json", "[]")]);
+    let sent = crate::archive::rebuild(&payload).unwrap();
+    assert_ne!(sent, payload);
+    let server = fake(root.path(), vec![(200, json!({"stream":"done"}))]);
+    assert!(run(&p, "POST", "/images/load", &payload).contains("done"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0].split_once("\r\n\r\n").unwrap().1, std::str::from_utf8(&sent).unwrap());
 }
 
 #[test]

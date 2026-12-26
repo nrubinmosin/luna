@@ -284,10 +284,11 @@ impl Manifest {
         self
     }
 
-    /// Only what runs in environments: an item for This PC alone leaves
-    /// neither its files nor its name in what they are sent. Nor is it one of
-    /// the skipped, whose copies an environment keeps: it takes its own copy
-    /// out, as of an item deleted here, and returns no deletion for it.
+    /// Only what runs in environments: this manifest holds neither the files
+    /// nor the name of an item for This PC alone. The settings an environment
+    /// is given do name it, with where it runs (`environments/seed.rs`). Nor is
+    /// it one of the skipped, whose copies an environment keeps: it takes its
+    /// own copy out, as of an item deleted here, and returns no deletion for it.
     fn for_environments(mut self, places: &RunPlaces) -> Self {
         let goes = |key: &String| runs_on(places, key).takes(RunPlace::Environments);
         self.hashes.retain(|key, _| goes(key));

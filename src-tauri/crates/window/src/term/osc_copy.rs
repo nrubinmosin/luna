@@ -205,7 +205,7 @@ fn decode(encoded: &[u8]) -> Option<String> {
     let text = String::from_utf8(bytes).ok()?.replace("\r\n", "\n");
     if text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\t' | '\n'))
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{feff}')
+            || matches!(c, '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{feff}')
     }) {
         return None;
     }
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn osc_copy_normalizes_line_endings_and_refuses_invisible_format_controls() {
         assert_eq!(decode(STANDARD.encode("first\r\nsecond\r\n\n").as_bytes()).as_deref(), Some("first\nsecond\n"));
-        for c in ['\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{feff}'] {
+        for c in ['\u{061c}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{feff}'] {
             assert!(decode(STANDARD.encode(format!("a{c}z")).as_bytes()).is_none());
         }
         assert_eq!(summary("a\tb\nnext"), "Copied 8 characters, 2 lines · a b");

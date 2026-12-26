@@ -384,6 +384,12 @@ bind is refused if the file has multiple hard links. A granted project
 folder can still expose credentials such as its `.env` file and the
 contents of existing hard links inside it. Removing a folder from the list
 affects new requests. Remove existing containers to end their access.
+One environment can have up to 512 containers with Windows binds, fewer if
+they have many binds or long paths. Past that Docker shows Luna's refusal
+until you remove some of them. All environments together have room for
+three full ones. When that is used up, no environment can add a container
+with Windows binds until some are removed. Existing containers, updates
+and removals go on working.
 
 An environment's container can join a user-defined This PC bridge when
 you select **Allow and save network access** in **Review held Docker

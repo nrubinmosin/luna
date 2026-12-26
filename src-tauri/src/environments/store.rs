@@ -17,7 +17,15 @@ const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// by such a program. No window waits here: each of its requests has a thread
 /// of its own in the core.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-const MAX: u64 = 1 << 20;
+/// What the registry may grow to, and what a Luna up to 0.32.0 reads of it.
+pub(super) const FULL_AT: u64 = 1 << 20;
+/// What new rights, reservations and environments leave free below that, for
+/// the journals of updates and removals.
+const SPARE: u64 = 64 * 1024;
+/// What is read. Only maintenance writes past `FULL_AT`, so that a registry
+/// filled to it can still be worked on and emptied.
+pub(super) const MAX: u64 = 2 << 20;
+pub(super) const FULL: &str = "Docker environment registry is full";
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
 const SCHEMA: u32 = 6;
@@ -569,7 +577,7 @@ impl Store {
             all.insert(id.as_str().into(), row);
         }
         store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
-        store.save()
+        store.save_maintenance()
     }
     /// The images updates replaced, and the environments removed.
     pub(super) fn leftovers(root: &Path) -> Result<(Vec<ReplacedImage>, Vec<Removed>), String> {
@@ -728,7 +736,19 @@ impl Store {
         Ok(Loaded::Current(registry))
     }
 
+    /// Saves something new, or something taken away: a registry past the limit
+    /// may stay so as long as it does not grow.
     pub fn save(&self) -> Result<(), String> {
+        self.write(FULL_AT - SPARE)
+    }
+
+    /// Saves what must not fail for want of room: the receipts and journals of
+    /// an environment already registered, and its removal.
+    pub(super) fn save_maintenance(&self) -> Result<(), String> {
+        self.write(MAX)
+    }
+
+    fn write(&self, limit: u64) -> Result<(), String> {
         let bytes = serde_json::to_vec(&Registry {
             schema: SCHEMA,
             flavor: FLAVOR.into(),
@@ -736,8 +756,13 @@ impl Store {
             extra: self.extra.clone(),
         })
         .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX {
-            return Err("Docker environment registry is full".into());
+        let size = bytes.len() as u64;
+        if size > limit {
+            let file = self.dir.open_file(REGISTRY).map_err(|e| e.to_string())?;
+            let before = file.map_or(Ok(0), |file| file.metadata().map(|meta| meta.len())).map_err(|e| e.to_string())?;
+            if size > before.min(MAX) {
+                return Err(FULL.into());
+            }
         }
         self.replace(REGISTRY, &bytes)
     }
@@ -861,7 +886,7 @@ impl Target {
             note(&mut store.extra, REPLACED, ReplacedImage { engine, id, digest })?;
         }
         store.entries[i] = self.entry.clone();
-        store.save()?;
+        store.save_maintenance()?;
         self.committed = serde_json::to_vec(&self.entry).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -886,13 +911,63 @@ impl Target {
             }
             None => {}
         }
-        store.save()
+        store.save_maintenance()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fills the registry to `size` bytes, as an older Luna may have left it.
+    fn filled(root: &Path, size: u64) {
+        let mut store = Store::open(root).unwrap();
+        store.extra.insert("filler".into(), "".into());
+        store.save().unwrap();
+        let now = std::fs::metadata(root.join(DIRECTORY).join(REGISTRY)).unwrap().len();
+        store.extra.insert("filler".into(), "x".repeat((size - now) as usize).into());
+        store.save_maintenance().unwrap();
+        assert_eq!(std::fs::metadata(root.join(DIRECTORY).join(REGISTRY)).unwrap().len(), size);
+    }
+
+    #[test]
+    fn a_full_registry_takes_maintenance_and_nothing_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        drop(Target::insert(root, entry).unwrap());
+        let grant = |path: &str| {
+            Store::edit_grants(
+                root,
+                &id,
+                |_| true,
+                |grants| {
+                    grants.host_read = vec![path.into()];
+                    Ok(())
+                },
+            )
+        };
+        grant(r"E:\fixtures\long").unwrap();
+        filled(root, FULL_AT);
+        let other = super::super::driver::test_creation_entry("other");
+        assert_eq!(Target::insert(root, other).err().unwrap(), FULL);
+        assert_eq!(grant(r"E:\fixtures\longer still").unwrap_err(), FULL);
+        // Taking away goes on, though the registry stays over what is new.
+        grant(r"E:\fixtures").unwrap();
+        let mut target = Target::open(root, &id).unwrap();
+        target.entry.extra.insert("journal".into(), "j".repeat(4000).into());
+        target.save().unwrap();
+        assert!(std::fs::metadata(root.join(DIRECTORY).join(REGISTRY)).unwrap().len() > FULL_AT);
+        drop(target);
+        Store::note_lifecycle(root, &id, true, Some("reason")).unwrap();
+        Target::open(root, &id).unwrap().remove().unwrap();
+        assert!(Store::snapshot(root).unwrap().is_empty());
+        assert!(std::fs::metadata(root.join(DIRECTORY).join(REGISTRY)).unwrap().len() < FULL_AT);
+        // What is read has an end too.
+        std::fs::write(root.join(DIRECTORY).join(REGISTRY), vec![b' '; MAX as usize + 1]).unwrap();
+        assert!(Store::snapshot(root).unwrap_err().contains("size limit"));
+    }
 
     #[test]
     fn host_read_corrupt_grants_do_not_hide_other_rows_or_block_removal() {

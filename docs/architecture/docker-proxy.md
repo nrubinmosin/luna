@@ -349,6 +349,19 @@ after the 600-second grace can complete after its unused stamp expires.
 If an existing bind cannot be verified, the proxy refuses the new bind
 and identifies the container to remove or recreate.
 
+Reservations live in the registry that all environments share
+([its size](docker-environments.md)). One environment can hold 512 of
+them and 256 KiB, and all together 768 KiB. `host_read.rs` looks at this
+at the first check, before the operator is asked, and again when it adds
+the reservation. It first drops the rows of containers that are gone and
+saves that even if it then refuses. The refusal tells the Docker client
+which limit it met. Rows of live containers are kept whatever their
+number, and can still be confirmed and released.
+A row of an engine that is no longer the current one goes once its
+environment has left the registry and the 600-second grace has passed.
+If that engine returns, its containers are still found by their label,
+and those without a row have their mounts checked for overlaps.
+
 The canonical source removes the original alias from the engine
 request. Docker still opens the path by name. A guest with an overlapping
 writable bind could swap a path component between create and start.
@@ -552,15 +565,33 @@ Another client can pin the image between the check and the deletion.
 An image ID or bare `sha256:` digest still names an owned tag's image as
 a tag source or deletion.
 For loads, accept uncompressed tar with at most 8,192 entries. Reject
-links, extended headers, ambiguous paths, duplicate metadata and
-`repositories` entries. Require `manifest.json` even with an OCI index.
+links, extended headers, ambiguous paths, folders with a size, duplicate
+metadata and `repositories` entries. The engine never receives the
+client's tar. `wire.rs` replaces the upload with one that `archive.rs`
+builds from the entries it read: `manifest.json` first, then the rest in
+their order, each under a new header with only its name, size and type.
+File contents go through unchanged, including the metadata, so image IDs
+stay the same. Names are read from the rebuilt tar. Object keys in the
+metadata must be ASCII and spelled as the engine spells them. Annotation
+names are free. A key outside ASCII and a folder with a size are refused
+with their own reason. Rebuilding rather than refusing keeps what tar writers
+put in the other header fields (owner, time, mode) loadable, without
+listing what each reader makes of them. It holds a second copy of an
+upload, up to 64 MiB, until the new one is complete.
+Require `manifest.json` even with an OCI index.
 This excludes OCI-only archives such as buildx `--output type=oci`
 with only `index.json` for names, even on the containerd store.
 [Moby 29.10.1](https://github.com/moby/moby/blob/54cd494d0b39/daemon/internal/image/tarexport/load.go)
 already rejects a missing manifest on its graph-driver path.
-Read Docker `manifest.json` RepoTags and OCI `index.json` descriptor
-annotations `io.containerd.image.name` and `org.opencontainers.image.ref.name`
-(up to 1 MiB per metadata file). Reserve their union or the named
+Read Docker `manifest.json` RepoTags and one name per descriptor of the
+OCI `index.json` (up to 1 MiB per metadata file). As in
+[containerd's import](https://github.com/containerd/containerd/blob/v2.4.2/client/import.go),
+that name is the annotation `io.containerd.image.name`, or
+`org.opencontainers.image.ref.name` where the first is missing, `null` or
+empty. Any other type of either is refused, and so is a first name that is
+not valid, without trying the second. Writers put the bare tag in the
+second one, often `latest`, so reserving both would make unrelated loads
+wait on one name. Reserve the union of RepoTags and these names, or the named
 import target, refusing foreign destinations before sending. Inspect tags
 afterward. A named import must match the returned image ID. A load can
 resolve a config digest or OCI descriptor, or leave an alternative name

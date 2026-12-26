@@ -10,6 +10,7 @@ $work = "$run-work"
 $ipc = "$run-ipc"
 $private = "$run-private"
 $proxy = "$run-proxy"
+$archives = "$run-archives"
 $out = Join-Path $RepoRoot 'test-build'
 $exe = Join-Path $out "$run-proxy"
 $network = "luna-env-$run"
@@ -227,6 +228,43 @@ for op in load import; do
 done
 '@
     Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" --entrypoint /bin/sh $client -c 'exec timeout 30 /bin/sh -c "$1"' test $uploads
+    # Archives as docker save and buildx write them, made on the engine itself,
+    # load through the proxy under their names and with their image IDs. The
+    # graph store's save adds the repositories file, which the proxy refuses.
+    if ($store -eq 'containerd') {
+        Invoke-Engine volume create @labels $archives | Out-Host
+        $make = ConvertTo-BashScript @'
+set -eu
+mkdir /tmp/context && cd /tmp/context
+echo kit >marker
+cat > Dockerfile <<EOF
+FROM scratch
+LABEL luna.test=w13a2 luna.test.run=$RUN
+COPY marker /marker
+EOF
+docker buildx build --output type=docker,dest=/archives/kit.tar -t "$RUN-kit:latest" .
+docker save -o /archives/app.tar "$RUN-app:latest"
+docker image inspect "$RUN-app:latest" --format '{{.Id}}' >/archives/app.id
+docker image rm "$RUN-app:latest"
+gzip -c /archives/app.tar >/archives/app.tar.gz
+for file in app kit; do tar tvf "/archives/$file.tar"; done
+'@
+        Invoke-Engine run --rm @labels --network none -v '/var/run/docker.sock:/var/run/docker.sock' -v "${archives}:/archives" `
+            -e "RUN=$run" --entrypoint /bin/sh $client -c 'exec timeout 60 /bin/sh -c "$1"' test $make
+        $load = ConvertTo-BashScript @'
+set -eu
+if docker load -i /archives/app.tar.gz >/tmp/reply 2>&1; then exit 1; fi
+grep -F 'invalid image archive' /tmp/reply
+for name in app kit; do
+    if docker image inspect "$RUN-$name:latest" >/dev/null 2>&1; then exit 1; fi
+    docker load -i "/archives/$name.tar" | grep -F "Loaded image: $RUN-$name:latest"
+done
+test "$(docker image inspect "$RUN-app:latest" --format '{{.Id}}')" = "$(cat /archives/app.id)"
+docker image inspect "$RUN-kit:latest" --format '{{index .Config.Labels "luna.test.run"}}' | grep -Fx "$RUN"
+'@
+        Invoke-Engine run --rm @labels --network none @connection -v "${archives}:/archives:ro" -e "RUN=$run" --entrypoint /bin/sh $client `
+            -c 'exec timeout 60 /bin/sh -c "$1"' test $load
+    } else { Write-Host 'Graph store: loads of saved archives skipped' }
     # Move a tag from outside the proxy. The event has no caller identity.
     Invoke-Engine image tag "$run-foreign:latest" "$run-app:latest"
     $notices = ConvertTo-BashScript @'

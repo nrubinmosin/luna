@@ -289,6 +289,16 @@ leaves the file untouched. The old core skips observation so it can exit
 or be replaced by a compatible build. An unreadable current registry or
 a flavor mismatch still holds automatic shutdown.
 
+The registry is written up to 1 MiB, which is also all that Luna up to
+0.32.0 reads. New environments, grants and bind reservations stop 64 KiB
+below that. A change that does not make the file larger is always saved.
+Receipts and journals of registered environments, their failures and their
+removal may pass 1 MiB, up to 2 MiB, which is what this version reads. So a
+registry that an older Luna filled can still be updated and emptied. After
+a downgrade while the file is past 1 MiB, the older Luna says that the
+registry exceeds its size limit. It lists and changes no environment,
+leaves the file as it is, and the newer version reads it again.
+
 `store::Target` holds the private per-ID maintenance lock through Docker
 operations. Each checkpoint briefly takes `registry.lock`, reloads all
 rows, checks the last committed receipt and changes only its own row.

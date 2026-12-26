@@ -223,13 +223,17 @@ impl Request {
         } else {
             None
         };
-        let body = if chunked {
+        let mut body = if chunked {
             archive(&mut request)?
         } else {
             let mut body = vec![0; size];
             request.read_exact(&mut body)?;
             body
         };
+        if path == "/images/load" && !body.is_empty() {
+            // What is checked and sent from here on is Luna's own copy.
+            body = crate::archive::rebuild(&body)?;
+        }
         request.input.get_ref().set_read_timeout(Some(TIMEOUT))?;
         let mut keys = std::collections::HashSet::new();
         let query = form_urlencoded::parse(query.as_bytes())
@@ -529,12 +533,22 @@ pub fn explain(reason: &str) -> String {
         "engine request failed" => {
             "Docker could not complete the request. Check Docker Desktop and the environment status in Luna before retrying."
         }
+        crate::host_bind::OWN_LIMIT => {
+            "Remove containers with Windows folder mounts that this environment no longer needs, then try again."
+        }
+        crate::host_bind::SHARED_LIMIT => {
+            "Remove containers with Windows folder mounts, or whole environments, that are no longer needed, then try again."
+        }
         "engine and runtime paths are private" | "drive roots are private" | "bind below writable host directory" => {
             "This mount could expose host data or the Docker engine. Use a folder inside this environment's project instead."
         }
         crate::images::INVALID_DIGEST => "Write a pinned image as name@sha256: followed by 64 lowercase hex digits.",
         crate::images::PINNED => "A pull this environment does not own keeps the image by digest. Remove the image from This PC.",
         crate::images::DIGEST_CONFLICT => "The request pins the image to two different digests. Send only one.",
+        crate::archive::METADATA_KEY => {
+            "Export the image again with docker save or docker buildx build --output type=docker, without custom metadata fields."
+        }
+        crate::archive::FOLDER_SIZE => "Export the image again with docker save, or pack the files again with tar.",
         "invalid image archive" => "Use an uncompressed Docker archive containing manifest.json and no legacy repositories file.",
         "invalid JSON or unsupported fields" | "noncanonical JSON object" => {
             "Use Docker API v1.45 with supported fields, each spelled exactly once."
