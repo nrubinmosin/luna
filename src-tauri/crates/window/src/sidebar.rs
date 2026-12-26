@@ -394,7 +394,7 @@ impl Sidebar {
 
     /// The menu's panes of the board on screen, each a button that sends the
     /// chat there, and "+", a pane more for it.
-    fn panes_line(&self, menu_at: &RowMenu, offers: Offers, cx: &mut Context<Self>) -> Line {
+    fn panes_line(&self, menu_at: &RowMenu, offers: Offers, cx: &Context<Self>) -> Line {
         let state = &self.workspace().read(cx).state;
         let actions = (0..offers.panes).map(RowAction::Pane).chain((offers.panes < 4).then_some(RowAction::AddPane));
         let picks = actions.map(|action| {

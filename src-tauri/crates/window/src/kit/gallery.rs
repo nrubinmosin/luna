@@ -211,8 +211,9 @@ fn states(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
         (
             "Window",
             Box::new(|id, _| {
-                let part =
-                    |key: &'static str, which, maximized| div().id(id_of(&format!("{id}-{key}"))).child(control(key, p, which, maximized));
+                let part = |key: &'static str, which, maximized| {
+                    div().id(id_of(&format!("{id}-{key}"))).child(control(key, p, which, maximized, None))
+                };
                 div()
                     .flex()
                     .h(u(24.))
