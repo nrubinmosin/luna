@@ -394,6 +394,74 @@ impl Endpoint {
     }
 }
 
+// The last 3 files of 10 MB, in the engine's decimal units.
+const LOG_SIZE: &str = "10m";
+const LOG_FILES: &str = "3";
+const LOG_BYTES: f64 = 30e6;
+// The engine renames every file at each rotation.
+const MAX_LOG_FILES: i64 = 10;
+const LOG_ALLOWED: &str =
+    " A container can set its log limit only with the json-file driver and its options max-size (such as 10m) and max-file (such as 3).";
+pub const LOG_LOWERED: &str =
+    "Luna: the log limit asked for is over 30 MB in all or over 10 files. This container keeps the last 3 files of 10 MB instead.";
+
+/// A `max-size` as the engine reads it. What it takes for no limit, or for
+/// less than a byte, is infinite.
+fn log_size(value: &str) -> Option<f64> {
+    if value.strip_prefix('-').is_some_and(|rest| rest.parse::<u64>().is_ok()) {
+        return Some(f64::INFINITY);
+    }
+    let (number, unit) = value.split_at(value.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(value.len()));
+    if !number.starts_with(|c: char| c.is_ascii_digit()) || !number.ends_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let power = match unit.strip_prefix(' ').unwrap_or(unit).to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 1,
+        "m" | "mb" | "mib" => 2,
+        "g" | "gb" | "gib" => 3,
+        "t" | "tb" | "tib" => 4,
+        _ => return None,
+    };
+    let bytes = number.parse::<f64>().ok()? * 1000_f64.powi(power);
+    Some(if bytes < 1.0 { f64::INFINITY } else { bytes })
+}
+
+impl Log {
+    /// The log settings the engine gets, and whether they keep less than was
+    /// asked for. None where the driver or an option is refused.
+    fn limited(asked: Option<&Self>) -> Option<(Self, bool)> {
+        let driver = asked.map_or("", |log| text(&log.Type));
+        let config = asked.and_then(|log| log.Config.as_ref()).filter(|config| !config.is_empty());
+        let keep = |driver: &str, size: &str, files: &str| Self {
+            Type: Some(driver.into()),
+            Config: Some([("max-size", size), ("max-file", files)].map(|(key, value)| (key.into(), value.into())).into()),
+        };
+        let Some(config) = config else {
+            return match driver {
+                "" | "json-file" => Some((keep("json-file", LOG_SIZE, LOG_FILES), false)),
+                "local" => Some((keep("local", LOG_SIZE, LOG_FILES), false)),
+                "none" => Some((Self { Type: Some("none".into()), Config: None }, false)),
+                _ => None,
+            };
+        };
+        if !matches!(driver, "" | "json-file") || config.keys().any(|key| !matches!(key.as_str(), "max-size" | "max-file")) {
+            return None;
+        }
+        // The engine keeps one file where only a size is given.
+        let size = config.get("max-size").map_or(LOG_SIZE, String::as_str);
+        let files = config.get("max-file").map_or("1", String::as_str);
+        let (bytes, count) = (log_size(size)?, files.parse::<i64>().ok()?);
+        if count < 1 {
+            return None;
+        }
+        if count <= MAX_LOG_FILES && bytes * count as f64 <= LOG_BYTES {
+            return Some((keep("json-file", size, files), false));
+        }
+        Some((keep("json-file", LOG_SIZE, LOG_FILES), true))
+    }
+}
+
 fn cap_is(cap: &str, expected: &str) -> bool {
     let upper = cap.to_ascii_uppercase();
     upper.strip_prefix("CAP_").unwrap_or(&upper) == expected
@@ -675,7 +743,7 @@ impl Host {
                 return deny(TMPFS_OPTION);
             }
         }
-        let log = |l: &Log| !matches!(text(&l.Type), "" | "json-file" | "local" | "none") || options(&l.Config);
+        let log = Log::limited(self.LogConfig.as_ref()).is_none();
         let settings = [
             ("MaskedPaths", self.MaskedPaths.is_some()),
             ("ReadonlyPaths", self.ReadonlyPaths.is_some()),
@@ -689,7 +757,7 @@ impl Host {
             ("ContainerIDFile", !text(&self.ContainerIDFile).is_empty()),
             ("Isolation", !matches!(text(&self.Isolation), "" | "default")),
             ("VolumeDriver", !matches!(text(&self.VolumeDriver), "" | "local")),
-            ("LogConfig", self.LogConfig.as_ref().is_some_and(log)),
+            ("LogConfig", log),
             ("BlkioWeightDevice", any(&self.BlkioWeightDevice)),
             ("BlkioDeviceReadBps", any(&self.BlkioDeviceReadBps)),
             ("BlkioDeviceWriteBps", any(&self.BlkioDeviceWriteBps)),
@@ -702,7 +770,8 @@ impl Host {
         .join(", ");
         if !settings.is_empty() {
             return Err(Error::Refusal(format!(
-                "Luna: unsupported host settings ({settings}). These options can change isolation or host resources. Remove them and use the environment defaults."
+                "Luna: unsupported host settings ({settings}). These options can change isolation or host resources. Remove them and use the environment defaults.{}",
+                if log { LOG_ALLOWED } else { "" }
             )));
         }
         let mut risks = Vec::new();
@@ -767,6 +836,11 @@ impl Create {
             endpoints.insert(id.clone(), Some(endpoint.foreign(id, prefix)?));
         }
         Ok(())
+    }
+
+    /// Whether `prepare` keeps less of the logs than this request asks for.
+    pub fn lowers_logs(&self) -> bool {
+        Log::limited(self.HostConfig.as_ref().and_then(|host| host.LogConfig.as_ref())).is_some_and(|(_, lowered)| lowered)
     }
 
     pub fn publish_all_ports(&mut self, image_ports: &Value) -> Result<()> {
@@ -835,6 +909,7 @@ impl Create {
             }
         }
         let mut risks = host.risks()?;
+        host.LogConfig = Log::limited(host.LogConfig.as_ref()).map(|(log, _)| log);
         host.prepare_ports(&mut risks);
         let mut mounts = host.Mounts.take().unwrap_or_default();
         for bind in host.Binds.take().unwrap_or_default() {

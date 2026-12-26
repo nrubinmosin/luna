@@ -15,6 +15,9 @@ use std::os::unix::{
 use std::path::Path;
 use std::thread;
 
+mod logs;
+mod sweep;
+
 fn proxy(root: &Path) -> Proxy {
     let config=strict(br#"{"environment":"guest","environment_name":"work","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/guest/work","work_volume":"work","socket_volume":"ipc","private_volumes":["management","exe","state"]}"#).unwrap();
     Proxy::new(config, root.join("engine"), root.into(), root.join("work")).unwrap()
@@ -446,7 +449,7 @@ fn a_refusal_names_only_the_settings_behind_it() {
         ("Isolation", json!("x")),
         ("VolumeDriver", json!("other")),
         ("LogConfig", json!({"Type":"syslog"})),
-        ("LogConfig", json!({"Type":"json-file","Config":{"max-size":"1m"}})),
+        ("LogConfig", json!({"Type":"json-file","Config":{"max-size":"1m","tag":"x"}})),
         ("BlkioWeightDevice", json!([{}])),
         ("BlkioDeviceReadBps", json!([{}])),
         ("BlkioDeviceWriteBps", json!([{}])),
@@ -709,15 +712,28 @@ fn drain_survives_control_disconnect_and_fails_readiness() {
 }
 
 #[test]
-fn version_response_and_ping_advertise_only_145() {
+fn version_tells_what_the_clients_need_and_nothing_else_of_the_engine() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
-    let version = json!({"ApiVersion":"1.57","Components":[{"Name":"Engine","Details":{"ApiVersion":"1.57","MinAPIVersion":"1.40"}}]});
-    let engine = fake(root.path(), vec![(200, version); 2]);
+    let version = json!({
+        "Platform":{"Name":"Docker Desktop 4.103.0 (249122)"},
+        "Components":[
+            {"Name":"Engine","Version":"29.10.2","Details":{"ApiVersion":"1.57","MinAPIVersion":"1.40","KernelVersion":"7.0.14-linuxkit"}},
+            {"Name":"containerd","Version":"v2.4.2","Details":{"GitCommit":"b7a2526"}},
+        ],
+        "Version":"29.10.2", "ApiVersion":"1.57", "MinAPIVersion":"1.40", "Os":"linux", "Arch":"amd64", "GitCommit":"d47b472",
+        "GoVersion":"go1.27.5", "KernelVersion":"7.0.14-linuxkit", "BuildTime":"2026-12-10T20:26:38Z", "Added later":"private",
+    });
+    let engine =
+        fake(root.path(), vec![(200, version.clone()), (200, version), (200, json!({"Version":{"Name":"private"}})), (500, json!({}))]);
     assert!(run(&p, "HEAD", "/_ping", &[]).contains("API-Version: 1.45\r\n"));
-    let v = run(&p, "GET", "/version", &[]);
-    assert!(v.contains(r#""ApiVersion":"1.45""#) && v.contains(r#""MinAPIVersion":"1.45""#));
-    assert!(!v.contains("1.57") && !v.contains("1.40"));
+    let told = |reply: String| serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        told(run(&p, "GET", "/version", &[])),
+        json!({"Version":"29.10.2","ApiVersion":"1.45","MinAPIVersion":"1.45","Os":"linux","Arch":"amd64"})
+    );
+    assert_eq!(told(run(&p, "GET", "/version", &[]))["Version"], Value::Null);
+    assert!(run(&p, "GET", "/version", &[]).starts_with("HTTP/1.1 502 "));
     engine.join().unwrap();
 }
 
@@ -856,7 +872,7 @@ fn published_ports_hold_until_approved() {
             let stamp = actual["Labels"]["io.github.nrubinmosin.luna.receipt"].as_str().unwrap();
             assert_eq!(stamp.len(), 32);
             let expected = json!({"Image":"i","Cmd":["true"],"Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":stamp},
-                "HostConfig":{"NetworkMode":"guest-net",
+                "HostConfig":{"NetworkMode":"guest-net","LogConfig":{"Type":"json-file","Config":{"max-size":"10m","max-file":"3"}},
                 "PortBindings":{"80/tcp":[{"HostIp":"192.0.2.1","HostPort":"8080"},{"HostIp":"127.0.0.1","HostPort":"8081"},
                     {"HostIp":"[]","HostPort":"8082"}]},"Mounts":[
                 {"Type":"volume","Source":"work","Target":"/mnt","ReadOnly":true,"VolumeOptions":{"NoCopy":true,"Subpath":"x"}},

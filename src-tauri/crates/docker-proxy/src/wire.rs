@@ -363,7 +363,13 @@ impl Response {
     }
     fn read(stream: UnixStream, end: Instant, upgrade: bool) -> Result<Self> {
         let mut input = BufReader::new(stream);
-        let raw = head(&mut Deadline { input: &mut input, end })?;
+        let raw = match head(&mut Deadline { input: &mut input, end }) {
+            // The engine hung up instead of answering, which is no bad answer.
+            Err(Error::Denied(_)) if (Deadline { input: &mut input, end }).fill_buf()?.is_empty() => {
+                return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+            }
+            raw => raw?,
+        };
         let mut headers = [httparse::EMPTY_HEADER; 128];
         let mut msg = httparse::Response::new(&mut headers);
         if !matches!(msg.parse(&raw), Ok(httparse::Status::Complete(_))) {

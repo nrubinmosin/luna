@@ -209,10 +209,12 @@ pub fn run() -> io::Result<()> {
     std::thread::Builder::new().spawn(move || accept(control, worker, true))?;
     let worker = proxy.clone();
     std::thread::Builder::new().spawn(move || {
-        loop {
+        let _ = worker.images.learn_store();
+        for minute in 0..=u64::MAX {
             std::thread::sleep(Duration::from_secs(60));
             let _ = worker.reconcile();
             worker.release_expired_binds();
+            worker.sweep(minute);
         }
     })?;
     accept(socket, proxy, false);

@@ -64,6 +64,8 @@ mod server;
 #[cfg(target_os = "linux")]
 mod solve;
 #[cfg(target_os = "linux")]
+mod sweep;
+#[cfg(target_os = "linux")]
 mod wire;
 #[cfg(target_os = "linux")]
 use server::{Error, Result, deny, strict};

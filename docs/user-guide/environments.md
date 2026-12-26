@@ -62,6 +62,17 @@ review. Use
 [Copy from another account in Accounts](accounts.md#copy-settings-from-another-account) for
 a one-time copy of Claude Code or Codex settings.
 
+A container that a chat starts in an environment keeps the last 3 files of
+10 MB of its output, so older lines of `docker logs` are gone after about
+30 MB. A container or a Compose file can ask for less with the `json-file`
+driver and its options `max-size` (such as `10m`) and `max-file` (such as `3`).
+Other log options, and drivers that send the output elsewhere, such as `syslog`,
+are refused. If it asks for more than 30 MB in all, for
+more than 10 files or for no limit, it gets the 3 files of 10 MB, and Docker
+prints a warning that says so. Write output you want to keep to a file in
+`~/projects`. Containers made before this limit keep the settings they have
+until you create them again.
+
 **Folders of This PC it may read** and **Docker networks it may join** list
 what you allowed it. You can take that back however the environment stands,
 also when it cannot be used or removed. See [Docker commands in an

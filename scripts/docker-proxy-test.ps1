@@ -114,6 +114,7 @@ else:
         Invoke-Engine logs $caller
         throw 'Approved create failed'
     }
+    $engine = Invoke-Engine version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
     $case = ConvertTo-BashScript @'
 set -euo pipefail
 cd /work
@@ -126,7 +127,18 @@ for route in json logs exec; do
 done
 docker version | tee /tmp/version
 grep -F '1.45 (minimum version 1.45)' /tmp/version
+test "$(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')" = "$ENGINE"
+# The engine's other details stay behind the proxy.
+if grep -E 'Desktop|containerd|runc' /tmp/version; then exit 1; fi
 docker compose version
+docker buildx version
+export BUILDX_CONFIG=/tmp/buildx
+docker buildx inspect default | grep -E '^BuildKit version: +v'
+mkdir /tmp/context
+echo built >/tmp/context/marker
+printf 'FROM scratch\nCOPY marker /marker\n' >/tmp/context/Dockerfile
+docker buildx build --output type=local,dest=/tmp/output /tmp/context
+grep -Fx built /tmp/output/marker
 labels=(--label luna.test=w13a --label luna.test.run="$RUN")
 if docker create "${labels[@]}" --pull=never "$RESERVED" /bin/true >/tmp/error 2>&1; then exit 1; fi
 grep -F 'reserved image label' /tmp/error
@@ -143,16 +155,39 @@ for i in {1..30}; do
 done
 timeout 3 docker logs "$RUN-app" | grep launched
 test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$RUN-app")" = "luna-env-$RUN"
+limit='{"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}'
+test "$(docker inspect -f '{{json .HostConfig.LogConfig}}' "$RUN-app")" = "$limit"
 docker exec "$RUN-app" echo executed | grep executed
 docker rm -f "$RUN-app"
+# Past the limit the oldest lines go and the newest stay.
+docker create --name "$RUN-logs" "${labels[@]}" --log-opt max-size=-1 "${base[@]}" -c 'seq -f "line %.0f" 1 1000000' 2>/tmp/warning
+grep -F 'WARNING: Luna: the log limit asked for' /tmp/warning
+docker start "$RUN-logs"
+test "$(docker wait "$RUN-logs")" = 0
+docker logs "$RUN-logs" >/tmp/logs
+if grep -qFx 'line 1' /tmp/logs; then exit 1; fi
+tail -n 1 /tmp/logs | grep -Fx 'line 1000000'
+docker rm "$RUN-logs"
+docker create --name "$RUN-logs" "${labels[@]}" --log-opt max-size=200k --log-opt max-file=10 "${base[@]}" -c true 2>/tmp/warning
+if test -s /tmp/warning; then cat /tmp/warning; exit 1; fi
+docker inspect -f '{{json .HostConfig.LogConfig.Config}}' "$RUN-logs" | grep -Fx '{"max-file":"10","max-size":"200k"}'
+docker rm "$RUN-logs"
+if docker create "${labels[@]}" --log-driver syslog "${base[@]}" >/tmp/error 2>&1; then exit 1; fi
+grep -F '(LogConfig)' /tmp/error
 cat > compose.yaml <<EOF
 services:
-  app:
+  logs:
     image: $IMAGE
-    entrypoint: ["/bin/sh", "-ec", "echo shared >/mnt/check; sleep 180"]
+    entrypoint: ["/bin/sleep", "180"]
+    stop_grace_period: 1s
+    logging: {driver: json-file, options: {max-size: "50m", max-file: "5"}}
     labels: &labels
       luna.test: w13a
       luna.test.run: $RUN
+  app:
+    image: $IMAGE
+    entrypoint: ["/bin/sh", "-ec", "echo shared >/mnt/check; sleep 180"]
+    labels: *labels
     volumes:
       - /work/missing:/mnt
       - data:/data
@@ -163,7 +198,14 @@ networks:
   default:
     labels: *labels
 EOF
+docker compose -p "$RUN" up -d --pull never 2>&1 | tee /tmp/up
+grep -F 'Luna: the log limit asked for' /tmp/up
+# The settings the proxy put in do not make Compose recreate a container.
+before=$(docker compose -p "$RUN" ps -q | sort)
+for id in $before; do test "$(docker inspect -f '{{json .HostConfig.LogConfig}}' "$id")" = "$limit"; done
 docker compose -p "$RUN" up -d --pull never
+test "$(docker compose -p "$RUN" ps -q | sort)" = "$before"
+test "$(echo "$before" | wc -l)" = 2
 for i in {1..50}; do
     if grep -qx shared /work/missing/check 2>/dev/null; then break; fi
     sleep .2
@@ -206,8 +248,8 @@ grep -F 'volume name is taken' /tmp/error
 if timeout 2 docker run --volume=/outside:/outside "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 125; fi
 if timeout 2 docker run --privileged "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 124; fi
 '@
-    Invoke-Engine run --rm @labels --network $network --user 1000:1000 -e "RUN=$run" -e "IMAGE=$toolchain" -e "RYUK=$ryuk" -e "RESERVED=$client" `
-        @connection -v "${work}:/work" --entrypoint /usr/bin/timeout $client 180 /bin/bash -c $case
+    Invoke-Engine run --rm @labels --network $network --user 1000:1000 -e "RUN=$run" -e "IMAGE=$toolchain" -e "RYUK=$ryuk" -e "RESERVED=$client" -e "ENGINE=$engine" `
+        @connection -v "${work}:/work" --entrypoint /usr/bin/timeout $client 240 /bin/bash -c $case
     $compose = ConvertTo-BashScript (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'env-compose.test.sh') -Raw)
     Invoke-Engine run --rm @labels --network $network --user 1000:1000 @connection --entrypoint /usr/bin/timeout $client 240 `
         /bin/bash -c $compose compose $toolchain $run 'luna.test=w13a' "luna.test.run=$run"
