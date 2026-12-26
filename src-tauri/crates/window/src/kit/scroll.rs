@@ -163,14 +163,6 @@ struct Lane {
     pose: Option<crate::glow::Pose>,
 }
 
-impl IntoElement for Lane {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 /// Where a bar's drag stands: the pointer's distance below the thumb's top.
 #[derive(Default)]
 struct Drag(Rc<Cell<Option<Pixels>>>);

@@ -444,6 +444,21 @@ function Assert-ToolchainPins {
             $problems += "$($base.File) has $($base.Line), not rust:$rust-* (rust-toolchain.toml)"
         }
     }
+    # The environment image's recipe is no *.Dockerfile of docker/, and the
+    # proxy's build test takes buildx and Compose from the image the recipe
+    # copies them from.
+    $recipe = 'docker/env-luna/Dockerfile'
+    $plugins = $null
+    foreach ($from in Select-String -LiteralPath (Join-Path $RepoRoot $recipe) -Pattern '^FROM\s+(\S+)(?:\s+AS\s+(\S+))?') {
+        $ref, $stage = $from.Matches[0].Groups[1, 2].Value
+        if ($ref -cnotmatch '@sha256:[0-9a-f]{64}$') { $problems += "$recipe has $($from.Line), with no @sha256: digest" }
+        if ($stage -ceq 'plugins') { $plugins = $ref }
+    }
+    $test = 'scripts/docker-proxy-build-test.ps1'
+    $client = (Select-String -LiteralPath (Join-Path $RepoRoot $test) -Pattern "^\`$client = '([^']+)'").Matches
+    if (!$plugins -or !$client -or $client[0].Groups[1].Value -cne $plugins) {
+        $problems += "$test `$client is not the plugins image of $recipe ($plugins)"
+    }
     if ($problems) {
         throw "the toolchain pins disagree: $($problems -join '; ')"
     }

@@ -157,6 +157,9 @@ not know) is used for what can be read, and the file as it was is kept
 beside it as `chats.kept-<time>.json`; a file that is not a list at all is
 put aside as `chats.unreadable-<time>.json`. A line names the file either
 way. If a save fails, a line says so and Luna keeps trying until it works.
+A list grown past 64 MB, which Luna could not load again, is not saved
+either: the line says so, and deleting chats or folders you no longer need
+makes room.
 Luna does not quit while the list is not saved: Quit (from the tray, an
 update, or closing the window where there is no tray) waits for the save,
 and where it fails the window comes up with a line saying so, **Retry** and

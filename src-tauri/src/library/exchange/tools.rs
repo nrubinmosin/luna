@@ -275,13 +275,24 @@ impl Change {
     }
 }
 
-pub(crate) fn propose(caller: &str, args: &Value) -> std::result::Result<Value, String> {
+/// What a proposal asks of its arguments alone, before the Library is read: a
+/// failure here is the caller's own mistake.
+pub(crate) fn proposal_fits(args: &Value) -> std::result::Result<(), String> {
+    proposed(args).map(drop)
+}
+
+fn proposed(args: &Value) -> std::result::Result<(Change, &str), String> {
     let change = Change::parse(args).map_err(|e| e.to_string())?;
     let why = args["why"].as_str().ok_or("why is required")?;
     if why.chars().count() > 500 {
         return Err("`why` takes at most 500 characters".into());
     }
-    let proposal = Proposal { session: caller.into(), label: crate::agents::label(caller).chars().take(120).collect(), why: why.into() };
+    Ok((change, why))
+}
+
+pub(crate) fn propose(caller: &str, args: &Value) -> std::result::Result<Value, String> {
+    let (change, why) = proposed(args)?;
+    let proposal = Proposal { session: caller.into(), label: crate::agents::shown(caller).chars().take(120).collect(), why: why.into() };
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
         let result = {

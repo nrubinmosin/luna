@@ -612,6 +612,87 @@ fn a_core_replaced_since_the_question_is_not_restarted(cx: &mut TestAppContext) 
     assert_eq!(restarts(&f), [json!({ "revision": 2 })]);
 }
 
+/// Before the restart, the question says that an armed rule ends; with none,
+/// nothing of it, and where that is not known, that one may.
+#[gpui::test]
+fn the_restart_question_says_that_an_armed_rule_ends(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let s = on(&mut f, Page::Updates);
+    for (revision, action, said) in [
+        (1, None, None),
+        (2, Some("shutdown"), Some("The armed shutdown is canceled by this. Arm it again afterwards.")),
+        (3, Some("restart"), Some("The armed restart of the PC is canceled by this. Arm it again afterwards.")),
+    ] {
+        let armed = action.map(|action| json!({ "action": action, "quietS": 300 }));
+        tell(&mut f, status_event::POWER_STATE, json!({ "keepAwake": true, "armed": armed, "revision": revision }));
+        hit(&mut f, "settings-core-restart");
+        let (_, body) = asked(&mut f, &s).unwrap();
+        assert_eq!(body.contains("armed"), said.is_some(), "{body}");
+        assert!(said.is_none_or(|said| body.contains(said)), "{body}");
+        hit(&mut f, "settings-ask-no");
+    }
+    // No word from a core: one there may hold a rule all the same, whether it
+    // is to be restarted or, the link to it lost, started.
+    let core = serde_json::to_value(crate::demo::core()).unwrap();
+    for (revision, state, core, title) in
+        [(2, "mismatch", core, "Restart what runs your sessions?"), (3, "down", Value::Null, "Start what runs your sessions?")]
+    {
+        tell(&mut f, crate::event::CORE_STATE, json!({ "state": state, "core": core, "revision": revision }));
+        hit(&mut f, "settings-core-restart");
+        let (asked, body) = asked(&mut f, &s).unwrap();
+        assert_eq!(asked, title);
+        assert!(body.contains("Luna cannot tell whether a shutdown or sleep of the PC is armed. If one is, this cancels it"), "{body}");
+        assert!(f.host.calls_of(crate::host::cmd::CORE_RESTART).is_empty());
+        hit(&mut f, "settings-ask-no");
+    }
+    hit(&mut f, "settings-core-restart");
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!(f.host.calls_of(crate::host::cmd::CORE_RESTART), [json!({ "revision": 3 })]);
+    // The last core has exited for certain: a rule in it went with it.
+    tell(&mut f, crate::event::CORE_STATE, json!({ "state": "down", "gone": true, "revision": 4 }));
+    hit(&mut f, "settings-core-restart");
+    assert!(asked(&mut f, &s).is_none());
+    assert_eq!(f.host.calls_of(crate::host::cmd::CORE_RESTART).last(), Some(&json!({ "revision": 4 })));
+}
+
+/// A core of this build that refused the restart is still up: its row says
+/// why, until the link says otherwise.
+#[gpui::test]
+fn a_refused_restart_says_why_with_a_core_of_this_build(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let s = on(&mut f, Page::Updates);
+    let core = serde_json::to_value(crate::demo::core()).unwrap();
+    let row = |f: &mut Fixture<'_>| s.read_with(f.cx, |v, cx| v.core_words(cx).1);
+    let up = |error: Value, revision: u64| json!({ "state": "up", "core": core, "error": error, "revision": revision });
+    tell(&mut f, crate::event::CORE_STATE, up(json!("An operation is in progress."), 2));
+    let said = row(&mut f);
+    assert!(said.starts_with("Luna's core 0.20.0") && said.ends_with(" It did not restart: An operation is in progress."), "{said}");
+    tell(&mut f, crate::event::CORE_STATE, up(Value::Null, 3));
+    let said = row(&mut f);
+    assert!(said.starts_with("Luna's core 0.20.0") && !said.contains("restart"), "{said}");
+    // One started as administrator says it as well.
+    let elevated = |error: Value, revision: u64| json!({ "state": "elevated", "core": core, "error": error, "revision": revision });
+    tell(&mut f, crate::event::CORE_STATE, elevated(json!("An operation is in progress."), 4));
+    let said = row(&mut f);
+    assert!(said.contains("started as administrator") && said.ends_with(" It did not restart: An operation is in progress."), "{said}");
+    tell(&mut f, crate::event::CORE_STATE, elevated(Value::Null, 5));
+    let said = row(&mut f);
+    assert!(said.ends_with("Restart it to run them as usual."), "{said}");
+}
+
+/// A core whose start is no instant is named without one.
+#[gpui::test]
+fn a_core_with_no_start_time_is_named_without_one(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let s = on(&mut f, Page::Updates);
+    let mut core = serde_json::to_value(crate::demo::core()).unwrap();
+    for (revision, started) in [(2, u64::MAX), (3, i64::MAX as u64)] {
+        core["started"] = json!(started);
+        tell(&mut f, crate::event::CORE_STATE, json!({ "state": "up", "core": core, "revision": revision }));
+        assert_eq!(s.read_with(f.cx, |v, cx| v.core_words(cx).1), "Luna's core 0.20.0.", "{started}");
+    }
+}
+
 /// Luna's settings file that does not read opens from Settings and from
 /// Accounts, which say so where it does not; there is none to open once it is
 /// gone.

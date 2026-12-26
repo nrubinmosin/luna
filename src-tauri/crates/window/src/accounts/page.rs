@@ -277,7 +277,8 @@ impl AccountsPanel {
             let button = Button::new("accounts-signin", *what);
             // Where nothing says that it is signed out, it is no main button.
             let button = if is.marked { button.gel() } else { button };
-            let seen = a.blocked.as_ref().map(|block| format!(" Last refused {}.", panels::local_time(block.last_seen_at_ms)));
+            let seen = a.blocked.as_ref().and_then(|block| panels::local_time(block.last_seen_at_ms));
+            let seen = seen.map(|at| format!(" Last refused {at}."));
             let hint = d.hint(format!("{hint}{}", seen.unwrap_or_default())).flex_1().min_w(u(200.));
             return Some(row.child(d.button(button, place.can_sign_in(), sign_in)).child(hint).children(env));
         }
@@ -387,7 +388,8 @@ impl AccountsPanel {
             }
         });
         let button = Button::new("accounts-refresh", if refreshing { "Refreshing…" } else { "Refresh" }).small();
-        let read = got.and_then(|l| l.fetched_at_ms).map(|at| d.hint(format!("read {}", panels::local_time(at as i64))));
+        let read = got.and_then(|l| l.fetched_at_ms).and_then(panels::millis).and_then(panels::local_time);
+        let read = read.map(|at| d.hint(format!("read {at}")));
         let end = div()
             .flex()
             .flex_none()

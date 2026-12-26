@@ -335,6 +335,16 @@ pub(crate) fn idle_for_test(id: &str, provider: Provider, turns_ended: u32, left
     lock().entries.insert(id.to_string(), e);
 }
 
+/// A test helper whose last turn failed, as its CLI `said`; `kind` as the log
+/// has it.
+#[cfg(test)]
+pub(crate) fn failed_for_test(id: &str, said: &str, kind: &str) {
+    let mut e = entry(Provider::Claude);
+    e.turns_ended = 1;
+    cli_failed(&mut e, said.into(), kind.into());
+    lock().entries.insert(id.to_string(), e);
+}
+
 #[cfg(all(test, windows))]
 pub(crate) fn with_job_for_test(id: &str, job: std::sync::Arc<crate::procs::Job>) {
     let mut e = entry(Provider::Claude);
@@ -549,6 +559,7 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
         held: VecDeque::new(),
         calls: VecDeque::new(),
         error: None,
+        cli_error: None,
         cut_short: false,
         interruption_warned: false,
         resume_waits: false,
@@ -638,6 +649,7 @@ pub(super) fn entry(provider: Provider) -> Entry {
         held: VecDeque::new(),
         calls: VecDeque::new(),
         error: None,
+        cli_error: None,
         cut_short: false,
         interruption_warned: false,
         resume_waits: false,

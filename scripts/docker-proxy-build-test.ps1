@@ -1,8 +1,8 @@
 #Requires -Version 7.4
 # A second label scopes cleanup to this invocation.
 . "$PSScriptRoot/lib.ps1"
-# docker:cli with buildx 0.39.1 and Compose 5.8.1.
-$client = 'docker@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08'
+# The environment image's plugins source, with buildx 0.39.1 and Compose 5.8.1.
+$client = 'docker:29.10.2-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439'
 $run = 'w13a2-' + [guid]::NewGuid().ToString('N')
 $labels = @('--label', 'luna.test=w13a2', '--label', "luna.test.run=$run")
 $filter = @('--filter', 'label=luna.test=w13a2', '--filter', "label=luna.test.run=$run")
@@ -10,6 +10,7 @@ $work = "$run-work"
 $ipc = "$run-ipc"
 $private = "$run-private"
 $proxy = "$run-proxy"
+$archives = "$run-archives"
 $out = Join-Path $RepoRoot 'test-build'
 $exe = Join-Path $out "$run-proxy"
 $network = "luna-env-$run"
@@ -210,6 +211,12 @@ refused 'image name unavailable' docker build -t "$RUN-foreign:latest" .
 refused 'entitlements refused' docker build --network host -t "$RUN-host:latest" .
 refused 'BuildKit method refused' docker buildx history ls
 docker image rm "$compose"
+# For the harness to move and to remove from outside the proxy, and to leave.
+docker image tag "$app" "$RUN-kept:latest"
+docker image tag "$app" "$RUN-moved:latest"
+docker image tag "$app" "$RUN-removed:latest"
+docker network create --label luna.test=w13a2 --label luna.test.run="$RUN" "$RUN-removed"
+docker volume create --label luna.test=w13a2 --label luna.test.run="$RUN" "$RUN-removed"
 '@
     Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" -e "PULL_IMAGE=$source" -e "STORE=$store" -e DOCKER_BUILDKIT=1 --entrypoint /bin/sh $client -c 'exec timeout 240 /bin/sh -c "$1"' test $case
     # Both uploads reject a foreign destination immediately, without a
@@ -227,8 +234,46 @@ for op in load import; do
 done
 '@
     Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" --entrypoint /bin/sh $client -c 'exec timeout 30 /bin/sh -c "$1"' test $uploads
+    # Archives as docker save and buildx write them, made on the engine itself,
+    # load through the proxy under their names and with their image IDs. The
+    # graph store's save adds the repositories file, which the proxy refuses.
+    if ($store -eq 'containerd') {
+        Invoke-Engine volume create @labels $archives | Out-Host
+        $make = ConvertTo-BashScript @'
+set -eu
+mkdir /tmp/context && cd /tmp/context
+echo kit >marker
+cat > Dockerfile <<EOF
+FROM scratch
+LABEL luna.test=w13a2 luna.test.run=$RUN
+COPY marker /marker
+EOF
+docker buildx build --output type=docker,dest=/archives/kit.tar -t "$RUN-kit:latest" .
+docker save -o /archives/app.tar "$RUN-app:latest"
+docker image inspect "$RUN-app:latest" --format '{{.Id}}' >/archives/app.id
+docker image rm "$RUN-app:latest"
+gzip -c /archives/app.tar >/archives/app.tar.gz
+for file in app kit; do tar tvf "/archives/$file.tar"; done
+'@
+        Invoke-Engine run --rm @labels --network none -v '/var/run/docker.sock:/var/run/docker.sock' -v "${archives}:/archives" `
+            -e "RUN=$run" --entrypoint /bin/sh $client -c 'exec timeout 60 /bin/sh -c "$1"' test $make
+        $load = ConvertTo-BashScript @'
+set -eu
+if docker load -i /archives/app.tar.gz >/tmp/reply 2>&1; then exit 1; fi
+grep -F 'invalid image archive' /tmp/reply
+for name in app kit; do
+    if docker image inspect "$RUN-$name:latest" >/dev/null 2>&1; then exit 1; fi
+    docker load -i "/archives/$name.tar" | grep -F "Loaded image: $RUN-$name:latest"
+done
+test "$(docker image inspect "$RUN-app:latest" --format '{{.Id}}')" = "$(cat /archives/app.id)"
+docker image inspect "$RUN-kit:latest" --format '{{index .Config.Labels "luna.test.run"}}' | grep -Fx "$RUN"
+'@
+        Invoke-Engine run --rm @labels --network none @connection -v "${archives}:/archives:ro" -e "RUN=$run" --entrypoint /bin/sh $client `
+            -c 'exec timeout 60 /bin/sh -c "$1"' test $load
+    } else { Write-Host 'Graph store: loads of saved archives skipped' }
     # Move a tag from outside the proxy. The event has no caller identity.
-    Invoke-Engine image tag "$run-foreign:latest" "$run-app:latest"
+    # The tag serves nothing else: a pass over the receipts ends the notices.
+    Invoke-Engine image tag "$run-foreign:latest" "$run-moved:latest"
     $notices = ConvertTo-BashScript @'
 import json,socket,sys,time
 s=socket.socket(socket.AF_UNIX)
@@ -238,8 +283,8 @@ reader=s.makefile("rb")
 for _ in range(30):
     s.sendall(b'{"version":1,"command":{"op":"notices"}}\n')
     messages=json.loads(reader.readline(16384))["notices"]
-    if messages:
-        assert all(sys.argv[1]+"-app:latest" in m for m in messages), messages
+    assert all(sys.argv[1] in m for m in messages), messages
+    if any(sys.argv[1]+"-moved:latest" in m for m in messages):
         break
     time.sleep(.1)
 else:
@@ -249,6 +294,30 @@ else:
     if ((Invoke-Engine image inspect "$run-foreign:latest" --format '{{.Id}}') -ne $foreign) {
         throw 'Foreign tag changed'
     }
+    # What another client removed loses its receipt, a volume only after ten
+    # minutes. A tag it moved is no longer ours either. Tags have their turn a
+    # minute after the proxy's start and then every ten, so start it again.
+    foreach ($kind in 'image', 'network', 'volume') { Invoke-Engine $kind rm "$run-removed" | Out-Host }
+    Invoke-Engine restart -t 2 $proxy | Out-Host
+    $receipts = ConvertTo-BashScript @'
+import json,sys,time
+run=sys.argv[1]
+def read(name):
+    with open(f"/private/{name}.json") as f:
+        return json.load(f)
+left=None
+for _ in range(150):
+    tags=[t for t in read("images")["tags"] if t.endswith((f"/{run}-removed:latest",f"/{run}-moved:latest"))]
+    left=tags+read("receipts")["networks"]
+    if not left:
+        break
+    time.sleep(1)
+else:
+    raise RuntimeError(f"stale receipts: {left}")
+assert f"{run}-removed" in read("receipts")["volumes"], "volume receipt gone too early"
+assert any(t.endswith(f"/{run}-kept:latest") for t in read("images")["tags"]), "receipt of a present tag gone"
+'@
+    Invoke-Engine exec $proxy python3 -c $receipts $run
 } finally {
     $ids = @(Invoke-Engine ps -aq --no-trunc @filter)
     if ($ids.Count) {

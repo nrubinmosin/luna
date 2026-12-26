@@ -1336,16 +1336,42 @@ fn lifecycle_status_checks_the_same_resources_as_removal() {
 }
 
 #[test]
+fn lifecycle_updates_and_removals_go_on_with_a_registry_that_is_full() {
+    use crate::environments::store::FULL_AT;
+    let full = || {
+        let f = Fixture::new(Fault::None);
+        let registry = f.driver.root.join(DIRECTORY).join("registry.json");
+        let mut store = Store::open(&f.driver.root).unwrap();
+        let mut filler = entry("other");
+        filler.record.engine_id = "x".repeat(1 << 19);
+        store.entries.push(filler);
+        store.save().unwrap();
+        let size = std::fs::metadata(&registry).unwrap().len();
+        store.entries[1].record.engine_id.push_str(&"x".repeat((FULL_AT - size) as usize));
+        store.save_maintenance().unwrap();
+        (f, registry)
+    };
+    let (f, _) = full();
+    f.run().unwrap();
+    assert_eq!(f.saved().record.image_digest, f.image.digest);
+    let (f, registry) = full();
+    f.runtime.lock().unwrap().old = Some(false);
+    f.act(Action::Remove).unwrap();
+    assert_eq!(Store::snapshot(&f.driver.root).unwrap().len(), 1);
+    assert!(std::fs::metadata(&registry).unwrap().len() < FULL_AT);
+}
+
+#[test]
 fn lifecycle_failed_journal_save_never_deletes_resources() {
     let f = Fixture::new(Fault::None);
     let mut store = Store::open(&f.driver.root).unwrap();
     let mut filler = entry("other");
     filler.record.engine_id = "x".repeat(1 << 19);
     store.entries.push(filler);
-    store.save().unwrap();
+    store.save_maintenance().unwrap();
     let size = std::fs::metadata(f.driver.root.join(DIRECTORY).join("registry.json")).unwrap().len() as usize;
-    store.entries[1].record.engine_id.push_str(&"x".repeat((1 << 20) - size));
-    store.save().unwrap();
+    store.entries[1].record.engine_id.push_str(&"x".repeat(crate::environments::store::MAX as usize - size));
+    store.save_maintenance().unwrap();
     drop(store);
     f.runtime.lock().unwrap().old = Some(false);
     assert!(f.act(Action::Remove).unwrap_err().contains("registry is full"));

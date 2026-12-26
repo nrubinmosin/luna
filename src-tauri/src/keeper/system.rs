@@ -7,6 +7,7 @@ use super::*;
 #[cfg(target_os = "linux")]
 pub(super) mod os {
     use super::Proc;
+    use crate::procs::pidfd;
     use std::io;
 
     pub fn pids() -> Option<Vec<i32>> {
@@ -15,47 +16,72 @@ pub(super) mod os {
     }
 
     pub fn read(pid: i32) -> Option<Proc> {
-        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-        parse_stat(pid, &String::from_utf8_lossy(&stat))
+        look(pid).ok().flatten()
     }
 
-    pub fn parse_stat(pid: i32, stat: &str) -> Option<Proc> {
-        parse_state(pid, stat).flatten()
-    }
-
-    /// An invalid stat is not evidence that the process is gone.
     pub fn inspect_start(pid: i32) -> io::Result<Option<u64>> {
-        let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
-        parse_state(pid, &String::from_utf8_lossy(&stat))
-            .map(|state| state.map(|proc| proc.started))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))
+        Ok(look(pid)?.map(|proc| proc.started))
     }
 
-    fn parse_state(pid: i32, stat: &str) -> Option<Option<Proc>> {
+    /// The process, None where it has ended and is only not reaped. An error,
+    /// an invalid stat's too, is no evidence that it has.
+    fn look(pid: i32) -> io::Result<Option<Proc>> {
+        let (proc, over) = stat(pid)?;
+        if !over {
+            return Ok(Some(proc));
+        }
+        // Its first thread is over. The others may work on, which a pidfd tells.
+        let process = match pidfd::open(pid as u32) {
+            Ok(process) => process,
+            // A kernel before 5.3 does not say. Most such are over.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOSYS)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // Read again with the pidfd held: a process that has not ended after it
+        // had the pid all along, so it is the one read.
+        let (proc, _) = stat(pid)?;
+        Ok((!pidfd::ended(&process, std::time::Duration::ZERO)).then_some(proc))
+    }
+
+    fn stat(pid: i32) -> io::Result<(Proc, bool)> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+        parse_stat(pid, &String::from_utf8_lossy(&stat)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))
+    }
+
+    /// The process, and whether its first thread is over.
+    pub fn parse_stat(pid: i32, stat: &str) -> Option<(Proc, bool)> {
         // The name is in parentheses and may hold anything, those included.
         let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
         let mut fields = rest.split_ascii_whitespace();
-        if matches!(fields.next()?, "Z" | "X" | "x") {
-            return Some(None);
-        }
+        let over = matches!(fields.next()?, "Z" | "X" | "x");
         let parent = fields.next()?.parse().ok()?;
         let group = fields.next()?.parse().ok()?;
         let session = fields.next()?.parse().ok()?;
         // Field 22 of proc(5); those were 3 to 6.
         let started = fields.nth(15)?.parse().ok()?;
-        Some(Some(Proc { pid, parent, group, session, started, name: name.to_string() }))
+        Some((Proc { pid, parent, group, session, started, name: name.to_string() }, over))
     }
 
-    /// One the same user may read, which leaves out whatever changed user.
+    /// One the same user may read, which leaves out whatever changed user. It
+    /// goes with the first thread, while the others still show it.
     pub fn environment(pid: i32) -> Option<Vec<u8>> {
-        std::fs::read(format!("/proc/{pid}/environ")).ok()
+        let first = std::fs::read(format!("/proc/{pid}/environ"));
+        let lost = match &first {
+            Ok(env) => env.is_empty(),
+            Err(e) => e.raw_os_error() == Some(libc::ESRCH),
+        };
+        let others = || {
+            let threads = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+            threads.flatten().find_map(|thread| std::fs::read(thread.path().join("environ")).ok().filter(|env| !env.is_empty()))
+        };
+        lost.then(others).flatten().or(first.ok())
     }
 
     /// Whether it has exited or its pid is another's. Only on the word of the
     /// system: a look that fails otherwise (out of descriptors) is no death.
     pub fn gone(pid: i32, started: u64) -> bool {
-        match std::fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => parse_stat(pid, &String::from_utf8_lossy(&stat)).is_none_or(|p| p.started != started),
+        match look(pid) {
+            Ok(proc) => proc.is_none_or(|p| p.started != started),
             Err(e) => matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
         }
     }
@@ -311,9 +337,24 @@ mod tests {
         let stat = "123 (a) b (c)) S 45 67 68 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 8910 1000 1 2";
         assert_eq!(
             os::parse_stat(123, stat),
-            Some(Proc { pid: 123, parent: 45, group: 67, session: 68, started: 8910, name: "a) b (c)".into() })
+            Some((Proc { pid: 123, parent: 45, group: 67, session: 68, started: 8910, name: "a) b (c)".into() }, false))
         );
-        assert_eq!(os::parse_stat(123, &stat.replace(" S ", " Z ")), None, "exited, nothing to end");
+        assert!(os::parse_stat(123, &stat.replace(" S ", " Z ")).unwrap().1, "its first thread is over");
+        assert_eq!(os::parse_stat(123, "123 (a) S 45"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_only_waits_to_be_reaped_is_gone() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let now = os::read(child.id() as i32).unwrap();
+        assert!(!os::gone(now.pid, now.started));
+        child.kill().unwrap();
+        assert!(within(3000, || os::read(now.pid).is_none()));
+        assert!(os::gone(now.pid, now.started));
+        assert_eq!(inspect_start(now.pid).unwrap(), None);
+        assert!(PathBuf::from(format!("/proc/{}", now.pid)).exists(), "not reaped yet");
+        child.wait().unwrap();
     }
 
     #[test]

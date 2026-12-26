@@ -342,6 +342,160 @@ fn rename_in(root: &Path, from: &Path, to: &str, id: &str) -> Result<PathBuf, St
     Ok(from.with_file_name(to))
 }
 
+/// An account's folder as the native window's Delete... question names it:
+/// its path, held to `boundary::account_in`, and the folder's identity on
+/// its drive (`held::Dir::id`, reached as the deletion reaches it), to which
+/// the answer is bound (`delete_account_checked`).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountIdentity {
+    pub path: String,
+    pub id: String,
+}
+
+pub fn account_identity(provider: Provider, name: String) -> Result<AccountIdentity, String> {
+    validate_name(&name)?;
+    let root = accounts_root()?;
+    let dir = root.join(provider.accounts_dir()).join(&name);
+    crate::boundary::account_in(&dir.to_string_lossy(), &root)?;
+    Ok(AccountIdentity { path: dir.to_string_lossy().into_owned(), id: identity_in(&root, &dir)? })
+}
+
+/// The identity of the account folder `dir` under `root`, reached through
+/// handles from the root down as `remove_held` reaches it.
+fn identity_in(root: &Path, dir: &Path) -> Result<String, String> {
+    held_account(root, dir)?.id().map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn held_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
+    held_account_at(root, dir, crate::held::Dir::open_followed(root))
+}
+
+/// The editor alone requires a local root. The held walk starts at the same
+/// root handle on which the volume was checked.
+pub(crate) fn held_local_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
+    let held = held_account_at(root, dir, crate::held::Dir::open_local_root(root))?;
+    #[cfg(windows)]
+    if dir.file_name().and_then(|name| name.to_str())
+        != Some(held.local_opened_name().map_err(|e| format!("{}: {e}", dir.display()))?.as_str())
+    {
+        return Err("Not an account folder of Luna's (another spelling of it)".into());
+    }
+    Ok(held)
+}
+
+fn held_account_at(root: &Path, dir: &Path, opened: std::io::Result<crate::held::Dir>) -> Result<crate::held::Dir, String> {
+    let (provider, name) = held_parent_at(root, dir, opened)?;
+    let provider = provider.ok_or_else(|| format!("{} is not there", dir.display()))?;
+    let account = provider
+        .child_dir(name, false)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .ok_or_else(|| format!("{} is not there", dir.display()))?;
+    if !provider.same_mount(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
+        return Err(format!("{} is another drive mounted in the accounts folder", dir.display()));
+    }
+    Ok(account)
+}
+
+/// Deletes the account only if its folder is still the one the question
+/// named: the same path under the accounts root in use, and the same folder
+/// on its drive (`id`), held to it through the handle its contents are
+/// removed by (`remove_held`), under the library's lock. A folder already
+/// gone only has its Luna settings cleaned up.
+pub fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
+    let _editing = crate::account_settings::editing()?;
+    validate_name(&name)?;
+    let root = accounts_root()?;
+    let dir = root.join(provider.accounts_dir()).join(&name);
+    if Path::new(&path) != dir {
+        return Err(format!("The accounts folder is not where it was asked about ({path}); nothing was deleted."));
+    }
+    // A folder gone already still has what Luna keeps of it cleaned up: a
+    // deletion that failed after the folder went is finished by another.
+    crate::library::delete_account_held(
+        provider,
+        &dir,
+        &name,
+        // The root sampled above, looked at again under the lock the deletion
+        // goes under: Settings may have moved it meanwhile.
+        || remove_under_root(accounts_root()?, &root, &dir, Some(&id)),
+        |library| {
+            crate::settings::update(|s| {
+                if crate::core_volume::root().is_none() {
+                    library(&mut s.library);
+                }
+                s.provider_account_health.remove(&id);
+                s.settings_parents.follow(provider, &name, None);
+            })
+        },
+    )
+}
+
+/// `remove_account_dir`, where `now` (the accounts root as it is looked up
+/// under the lock) is still the `root` the question was asked under; else
+/// nothing is deleted.
+fn remove_under_root(now: PathBuf, root: &Path, dir: &Path, id: Option<&str>) -> Result<(), String> {
+    if now != root {
+        return Err("The accounts folder was changed in Settings meanwhile; nothing was deleted.".into());
+    }
+    #[cfg(target_os = "linux")]
+    guest_sync::invalidate(root);
+    remove_account_dir(dir, root, id)
+}
+
+/// The provider's folder of the account folder `dir` under `root`, held:
+/// the root opened as it leads (a link of the person's choosing), the
+/// provider's folder in it as itself (a link, a junction or any other
+/// reparse point there refused) and, on Unix, on the root's device. None
+/// where it is not there; with the account's name.
+fn held_parent<'a>(root: &Path, dir: &'a Path) -> Result<(Option<crate::held::Dir>, &'a str), String> {
+    held_parent_at(root, dir, crate::held::Dir::open_followed(root))
+}
+
+fn held_parent_at<'a>(
+    root: &Path,
+    dir: &'a Path,
+    opened: std::io::Result<crate::held::Dir>,
+) -> Result<(Option<crate::held::Dir>, &'a str), String> {
+    let refuse = || format!("{} is not an account folder of Luna's", dir.display());
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(refuse)?;
+    let provider = dir.parent().ok_or_else(refuse)?;
+    if provider.parent() != Some(root) {
+        return Err(refuse());
+    }
+    let provider_name = provider.file_name().and_then(|n| n.to_str()).ok_or_else(refuse)?;
+    let root_dir = match opened {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, name)),
+        Err(e) => return Err(format!("{}: {e}", root.display())),
+    };
+    let held = root_dir.child_dir(provider_name, false).map_err(|e| format!("{}: {e}", provider.display()))?;
+    if let Some(held) = &held {
+        if !root_dir.same_mount(held).map_err(|e| format!("{}: {e}", provider.display()))? {
+            return Err(format!("{} is another drive mounted in the accounts folder — Luna deletes nothing there", provider.display()));
+        }
+    }
+    Ok((held, name))
+}
+
+/// An account's folder removed, checked first as an account folder of Luna's
+/// (`boundary::account_in`): neither the provider's folder nor the account's
+/// a link or a junction, and the folder inside the accounts root once both
+/// are resolved. Then removed through handles (`held::Dir::remove_tree`):
+/// the provider's folder and the account's opened as themselves (any
+/// reparse point refused), the account's held to `id` where one is given
+/// and on the provider's device, and emptied relative to its own handle, a
+/// link inside removed as itself and a mount inside refused before anything
+/// goes. Nothing at the name is nothing to remove.
+fn remove_account_dir(dir: &Path, root: &Path, id: Option<&str>) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_ok() {
+        crate::boundary::account_in(&dir.to_string_lossy(), root)?;
+    }
+    let (provider, name) = held_parent(root, dir)?;
+    let Some(provider) = provider else { return Ok(()) };
+    provider.remove_tree(name, id).map(|_| ()).map_err(|e| format!("{}: {e}. Nothing more was deleted.", dir.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,158 +739,4 @@ mod tests {
         fs::remove_dir(root).unwrap();
         fs::remove_dir_all(base).unwrap();
     }
-}
-
-/// An account's folder as the native window's Delete... question names it:
-/// its path, held to `boundary::account_in`, and the folder's identity on
-/// its drive (`held::Dir::id`, reached as the deletion reaches it), to which
-/// the answer is bound (`delete_account_checked`).
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountIdentity {
-    pub path: String,
-    pub id: String,
-}
-
-pub fn account_identity(provider: Provider, name: String) -> Result<AccountIdentity, String> {
-    validate_name(&name)?;
-    let root = accounts_root()?;
-    let dir = root.join(provider.accounts_dir()).join(&name);
-    crate::boundary::account_in(&dir.to_string_lossy(), &root)?;
-    Ok(AccountIdentity { path: dir.to_string_lossy().into_owned(), id: identity_in(&root, &dir)? })
-}
-
-/// The identity of the account folder `dir` under `root`, reached through
-/// handles from the root down as `remove_held` reaches it.
-fn identity_in(root: &Path, dir: &Path) -> Result<String, String> {
-    held_account(root, dir)?.id().map_err(|e| format!("{}: {e}", dir.display()))
-}
-
-fn held_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
-    held_account_at(root, dir, crate::held::Dir::open_followed(root))
-}
-
-/// The editor alone requires a local root. The held walk starts at the same
-/// root handle on which the volume was checked.
-pub(crate) fn held_local_account(root: &Path, dir: &Path) -> Result<crate::held::Dir, String> {
-    let held = held_account_at(root, dir, crate::held::Dir::open_local_root(root))?;
-    #[cfg(windows)]
-    if dir.file_name().and_then(|name| name.to_str())
-        != Some(held.local_opened_name().map_err(|e| format!("{}: {e}", dir.display()))?.as_str())
-    {
-        return Err("Not an account folder of Luna's (another spelling of it)".into());
-    }
-    Ok(held)
-}
-
-fn held_account_at(root: &Path, dir: &Path, opened: std::io::Result<crate::held::Dir>) -> Result<crate::held::Dir, String> {
-    let (provider, name) = held_parent_at(root, dir, opened)?;
-    let provider = provider.ok_or_else(|| format!("{} is not there", dir.display()))?;
-    let account = provider
-        .child_dir(name, false)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .ok_or_else(|| format!("{} is not there", dir.display()))?;
-    if !provider.same_mount(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
-        return Err(format!("{} is another drive mounted in the accounts folder", dir.display()));
-    }
-    Ok(account)
-}
-
-/// Deletes the account only if its folder is still the one the question
-/// named: the same path under the accounts root in use, and the same folder
-/// on its drive (`id`), held to it through the handle its contents are
-/// removed by (`remove_held`), under the library's lock. A folder already
-/// gone only has its Luna settings cleaned up.
-pub fn delete_account_checked(provider: Provider, name: String, path: String, id: String) -> Result<(), String> {
-    let _editing = crate::account_settings::editing()?;
-    validate_name(&name)?;
-    let root = accounts_root()?;
-    let dir = root.join(provider.accounts_dir()).join(&name);
-    if Path::new(&path) != dir {
-        return Err(format!("The accounts folder is not where it was asked about ({path}); nothing was deleted."));
-    }
-    // A folder gone already still has what Luna keeps of it cleaned up: a
-    // deletion that failed after the folder went is finished by another.
-    crate::library::delete_account_held(
-        provider,
-        &dir,
-        &name,
-        // The root sampled above, looked at again under the lock the deletion
-        // goes under: Settings may have moved it meanwhile.
-        || remove_under_root(accounts_root()?, &root, &dir, Some(&id)),
-        |library| {
-            crate::settings::update(|s| {
-                if crate::core_volume::root().is_none() {
-                    library(&mut s.library);
-                }
-                s.provider_account_health.remove(&id);
-                s.settings_parents.follow(provider, &name, None);
-            })
-        },
-    )
-}
-
-/// `remove_account_dir`, where `now` (the accounts root as it is looked up
-/// under the lock) is still the `root` the question was asked under; else
-/// nothing is deleted.
-fn remove_under_root(now: PathBuf, root: &Path, dir: &Path, id: Option<&str>) -> Result<(), String> {
-    if now != root {
-        return Err("The accounts folder was changed in Settings meanwhile; nothing was deleted.".into());
-    }
-    #[cfg(target_os = "linux")]
-    guest_sync::invalidate(root);
-    remove_account_dir(dir, root, id)
-}
-
-/// The provider's folder of the account folder `dir` under `root`, held:
-/// the root opened as it leads (a link of the person's choosing), the
-/// provider's folder in it as itself (a link, a junction or any other
-/// reparse point there refused) and, on Unix, on the root's device. None
-/// where it is not there; with the account's name.
-fn held_parent<'a>(root: &Path, dir: &'a Path) -> Result<(Option<crate::held::Dir>, &'a str), String> {
-    held_parent_at(root, dir, crate::held::Dir::open_followed(root))
-}
-
-fn held_parent_at<'a>(
-    root: &Path,
-    dir: &'a Path,
-    opened: std::io::Result<crate::held::Dir>,
-) -> Result<(Option<crate::held::Dir>, &'a str), String> {
-    let refuse = || format!("{} is not an account folder of Luna's", dir.display());
-    let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(refuse)?;
-    let provider = dir.parent().ok_or_else(refuse)?;
-    if provider.parent() != Some(root) {
-        return Err(refuse());
-    }
-    let provider_name = provider.file_name().and_then(|n| n.to_str()).ok_or_else(refuse)?;
-    let root_dir = match opened {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, name)),
-        Err(e) => return Err(format!("{}: {e}", root.display())),
-    };
-    let held = root_dir.child_dir(provider_name, false).map_err(|e| format!("{}: {e}", provider.display()))?;
-    if let Some(held) = &held {
-        if !root_dir.same_mount(held).map_err(|e| format!("{}: {e}", provider.display()))? {
-            return Err(format!("{} is another drive mounted in the accounts folder — Luna deletes nothing there", provider.display()));
-        }
-    }
-    Ok((held, name))
-}
-
-/// An account's folder removed, checked first as an account folder of Luna's
-/// (`boundary::account_in`): neither the provider's folder nor the account's
-/// a link or a junction, and the folder inside the accounts root once both
-/// are resolved. Then removed through handles (`held::Dir::remove_tree`):
-/// the provider's folder and the account's opened as themselves (any
-/// reparse point refused), the account's held to `id` where one is given
-/// and on the provider's device, and emptied relative to its own handle, a
-/// link inside removed as itself and a mount inside refused before anything
-/// goes. Nothing at the name is nothing to remove.
-fn remove_account_dir(dir: &Path, root: &Path, id: Option<&str>) -> Result<(), String> {
-    if fs::symlink_metadata(dir).is_ok() {
-        crate::boundary::account_in(&dir.to_string_lossy(), root)?;
-    }
-    let (provider, name) = held_parent(root, dir)?;
-    let Some(provider) = provider else { return Ok(()) };
-    provider.remove_tree(name, id).map(|_| ()).map_err(|e| format!("{}: {e}. Nothing more was deleted.", dir.display()))
 }

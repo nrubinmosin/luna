@@ -42,8 +42,8 @@ pub(crate) use menu::{PANE_MENU_ROW_H, flat_key_target, key_target, menu_with_sc
 pub(crate) use paint::mix;
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use paint::{
-    Gel, H, H_PILL, R, R_CARD, R_FRAME, R_WELL, Ringed, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep,
-    under_bar,
+    Gel, H, H_PILL, R, R_CARD, R_FRAME, R_WELL, Ringed, bar, board_shade, card_shadow, cast, fade, head, scrim, selected_text, sunk,
+    sunk_deep, under_bar,
 };
 #[cfg(test)]
 pub(crate) use paint::{H_SMALL, soft_text};

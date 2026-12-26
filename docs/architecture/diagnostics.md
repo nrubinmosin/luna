@@ -1,8 +1,8 @@
 # Incident diagnostics
 
 The window and core each offer records to a bounded writer queue. The writer
-appends `DIAG` records to the existing private `luna.log`, using its shared
-rotation and lock. A record carries the time it was offered, the process ID,
+appends `DIAG` records to the existing private `luna.log`, through the log's
+own [queue](power-and-lifecycle.md#logging). A record carries the time it was offered, the process ID,
 an activity, and a measurement. The value is milliseconds for delays, bytes
 for terminal output, KiB for input pressure, and a local connection number
 for a link ending or reattaching. Other records count occurrences.
@@ -20,6 +20,19 @@ longest completed activity since its last check. A block that crosses
 500 ms between two polls may have only an end line. Breadcrumbs can still
 be generic inside an uninstrumented call. Native move, size and menu loops,
 file pickers, system resume and idle hidden windows suppress probes.
+Over a hidden window whose thread has done nothing for a second, with
+nothing left to report, the watchdog sleeps up to 2 s at a time; work
+starting on that thread, or the window showing, wakes it at once.
+
+On Windows a frame the GPU has no room for is put off, and the window goes on
+([native-window.md](native-window.md)), so no freeze record names that wait.
+`frame-put-off-started` says that a window's frame has been put off for
+500 ms, and `frame-put-off-ended` that the window shows a frame again, with
+the whole time. Both have the activity `gpu-present`. A shorter wait leaves no
+record. The time counts tries, each gap between two for at most 400 ms, so a
+window hidden meanwhile does not add its hidden time. The records say that
+DXGI reported the GPU as busy, not what kept it busy. Key timing ends at the
+paint, before the present, so a frame put off is not in `key-to-paint`.
 
 Key timing follows short terminal input through the shared Claude Code and
 Codex PTY path. Clipboard and published attachment pastes retain the usual
@@ -152,7 +165,8 @@ until it connects again, across successive Attach attempts. Terminal
 failures warn immediately. Retried failures warn on the
 first failed retry at least 15 seconds after that reason first appeared.
 A failed hello can take the first warning to about 46 seconds from the
-first attempt.
+first attempt. A guest core that differs from the recorded environment in
+its build alone, as after an update of Luna, is an INFO record instead.
 Guest control also checks its 15-second grace on retry. With exponential
 backoff the warning can first appear around 30 seconds. Maintenance and
 the 60-second settling period quiet control admission contention. Malformed
@@ -161,8 +175,19 @@ warn. Engine outages clear the first-contact timer. A disconnected guest's accou
 resumes when its link comes up.
 
 The Windows log bridge omits GPUI's access-denied cursor lookup on an
-inaccessible input desktop. Failed drawing and device loss retain their
-original detail.
+inaccessible input desktop. "No monitor detected!", when a window's display
+changes while it is on no monitor, is one warning until a change finds it one
+again (vendor/PATCHES.md, patch 9). Failed drawing and device loss retain
+their original detail.
+
+A warning is for something a person or a developer should look into. A
+refusal the person was shown (work holds an environment, a folder Luna
+protects, a confirmation that no longer covers what runs;
+`panels::refusal`) and a caller's own mistake in an MCP call are not
+failures: they are written at INFO. The window knows a refusal by the whole
+message its producer sends, so a failure that quotes one still warns. Its
+bridge passes the INFO of Luna's own window code, and that of GPUI and the
+crates under it stays out (`native.rs` `bridged`).
 
 The watchdog and the core's existing activity tick take cumulative CPU
 readings. On an incident, the writer compares a fresh reading with a baseline

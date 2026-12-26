@@ -38,6 +38,7 @@ How a session is started, what it is started with, and how its terminal is run.
 | `pty/screen.rs` | the screen drawn (`vt100`) and kept per session (`Drawn`), composer and draft, terminal modes and title, Codex key events on Windows; `SessionMeta` |
 | `pty/probe.rs` | `ActivityProbe::working_dir()`, `sessions_meta` (every chat's look, one call a tick) by provider, tails, sweep of hook and MCP files |
 | `stamped.rs` | what is read off a file, kept while its length and change time stand (`ByStamp`) |
+| `patience.rs` | work on a disk that may not answer, waited for only so long, on 4 threads at most for each kind and account folder: with all of a folder's stuck there is no answer from it either, and the others go on |
 | `claude/launch.rs` | Claude Code's arguments and environment (`chat_args`), the settings file's hooks and `tui`, the helper's settings (`HelperSettings`; the helper's command itself is built in `background/command.rs` `command_and_open`) |
 | `codex/launch.rs` | Codex's arguments and environment, approval, reviewer and sandbox overrides, the profile for `read-only` with its network, `TUI_NOTIFICATIONS`, `copy_on_select_override`, Luna's MCP server |
 | `applied.rs` | the items Luna may apply, each with its class and why |
@@ -595,7 +596,8 @@ configuration writes.
   a session out of the map (a delete, a kill, a start over a session that
   exited by itself) waits under the gate, up to 5 s (`READER_WAIT`), for its
   reader thread to have said it exited (`ReaderEnd`). Each start gives the
-  chat a new number before its launch (`next_generation`); the reader says
+  chat a new number before its launch (`next_generation`), and one that
+  comes to no session takes it back (`Numbered`); the reader says
   the registry's exit and the `pty://exit` event under that number's lock
   and only while its number is the chat's, taking it away as it does, so
   one already saying it when the wait ran out is through before the start

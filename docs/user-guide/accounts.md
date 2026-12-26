@@ -134,6 +134,11 @@ Limits cost no tokens.
   opens and on Refresh, and one whose reset has passed since says "started over"
   in place of its share; what a Refresh or a sign-in reads shows in the status
   bar, and reaches agents' `luna_account_list`, at once.
+- When Anthropic or OpenAI refuses to report an account's usage (a 403), the
+  status bar, New chat and the account's page say so, and any figures still
+  shown are marked old, for agents too. Luna asks again after 30 minutes,
+  after a new sign-in, or at once on **Refresh**. If a Refresh is refused too, sign in to the account again, or
+  check the account on the provider's website.
 - A Claude Code access token lasts about eight hours; for an account nobody has
   opened since, Luna renews it the way the CLI does, under the CLI's own lock, so
   a session running beside it picks up the new token.

@@ -14,7 +14,9 @@
 # (oom-*); and run.log. A run that finds one fails, naming the file.
 #
 # The checkout goes in read-only: the crate is built from a copy of src-tauri/
-# in the container, whose Cargo.lock starts as the app's own. The build holds
+# in the container, whose Cargo.lock starts as the app's own, in the release
+# flavor, as what ships reads a transcript: the test build's own code includes
+# files from outside src-tauri/. The build holds
 # the machine's build lock (Use-BuildLock) and the target volume's, and under
 # them copies the targets to test-build/fuzz/run-<pid>/; the run, minutes long,
 # holds neither and runs that copy, which it deletes when it ends.
@@ -87,7 +89,7 @@ cp $bin/claude_transcript $bin/codex_rollout /run-bin/
 "@
         $cpus = @(Get-BuildCpuArgs)
         Invoke-Checked 'cargo fuzz build' {
-            docker run --rm @cpus -e LUNA_BUILD=$stamp -e LUNA_FLAVOR=test -v "${RepoRoot}:/app:ro" -v "${runBin}:/run-bin" @volumes $images.fuzz bash -c $script
+            docker run --rm @cpus -e LUNA_BUILD=$stamp -e LUNA_FLAVOR=release -v "${RepoRoot}:/app:ro" -v "${runBin}:/run-bin" @volumes $images.fuzz bash -c $script
         }
     }
 

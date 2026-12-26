@@ -66,8 +66,9 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
 }
 
 /// Removes what Luna wrote for its sessions (agents/said.rs `note_file`): read at
-/// once, kept a week for whoever wants to see what was sent. A reader's folder
-/// goes with the last file in it.
+/// once, kept a week for whoever wants to see what was sent; copies of what a
+/// conversation has make room sooner (agents/keep.rs). A reader's folder goes
+/// with the last file in it.
 fn prune_notes(notes: &std::path::Path) -> usize {
     let old = |entry: &std::fs::DirEntry| {
         let written = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -122,6 +123,7 @@ fn sweep() {
         sessions.keys().cloned().chain(crate::background::ids()).collect()
     };
     let removed = prune_session_files(&live);
+    crate::agents::hold_notes(&crate::agents::notes_dir());
     if removed > 0 {
         crate::log::info("pty", &format!("removed {removed} hook, mcp and note file(s) no longer needed"));
     }
@@ -344,29 +346,114 @@ pub fn complete_lines(path: &std::path::Path, from: u64, mut each: impl FnMut(&s
     }
 }
 
+/// The longest record (a line of a transcript, a rollout) taken into memory.
+/// No message of a conversation comes near it: it is more than either
+/// provider's API takes in one request, images and all. What can be longer is
+/// a tool's output, or damage.
+pub const RECORD_MAX: usize = 64 * 1024 * 1024;
+
+/// The buffer of a record longer than this is let go with it.
+pub(crate) const BUFFER_KEPT: usize = 1024 * 1024;
+
+/// What `next_record` read: how many bytes it came to with its newline (none at
+/// the end of the file), whether the newline is there, and whether it is in
+/// `line` whole.
+struct Record {
+    bytes: u64,
+    ended: bool,
+    fits: bool,
+}
+
+/// The next line of `reader`, newline and all, into `line`; one longer than
+/// `max` is read past without being held.
+fn next_record(reader: &mut impl std::io::BufRead, line: &mut Vec<u8>, max: usize) -> std::io::Result<Record> {
+    use std::io::{BufRead, Read};
+    if line.capacity() > BUFFER_KEPT {
+        *line = Vec::new();
+    }
+    line.clear();
+    let n = reader.by_ref().take(max as u64 + 1).read_until(b'\n', line)?;
+    let mut got = Record { bytes: n as u64, ended: line.ends_with(b"\n"), fits: true };
+    if got.ended || n <= max {
+        return Ok(got);
+    }
+    *line = Vec::new();
+    got.fits = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let taken = end.map_or(chunk.len(), |at| at + 1);
+        reader.consume(taken);
+        got.bytes += taken as u64;
+        got.ended = end.is_some();
+        if got.ended || taken == 0 {
+            return Ok(got);
+        }
+    }
+}
+
+/// `lines_from`, stopping where `each` says so, with None for a line longer
+/// than RECORD_MAX: passed over, and the log says where it is.
+pub fn records_from(path: &std::path::Path, from: u64, each: impl FnMut(u64, Option<&str>) -> bool) -> std::io::Result<u64> {
+    records_within(path, from, RECORD_MAX, each)
+}
+
+fn records_within(path: &std::path::Path, from: u64, max: usize, mut each: impl FnMut(u64, Option<&str>) -> bool) -> std::io::Result<u64> {
+    use std::io::{BufReader, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut read = from.min(len);
+    f.seek(SeekFrom::Start(read))?;
+    let mut reader = BufReader::new(f);
+    let mut line = Vec::new();
+    loop {
+        let got = next_record(&mut reader, &mut line, max)?;
+        if !got.ended {
+            return Ok(read);
+        }
+        if !got.fits {
+            warn_passed_over(path, read, got.bytes);
+        }
+        read += got.bytes;
+        let text = got.fits.then(|| String::from_utf8_lossy(&line));
+        if !each(read, text.as_deref().map(|line| line.trim_end_matches(['\r', '\n']))) {
+            return Ok(read);
+        }
+    }
+}
+
+/// Said once for each such record: the readers come by it again and again.
+fn warn_passed_over(path: &std::path::Path, at: u64, bytes: u64) {
+    static SAID: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|(p, was)| p == path && *was == at) {
+        return;
+    }
+    if said.len() >= 256 {
+        said.clear();
+    }
+    said.push((path.to_path_buf(), at));
+    drop(said);
+    let mb = bytes >> 20;
+    crate::log::warn("transcript", &format!("a record of {mb} MB at byte {at} of {} is too long to read: passed over", path.display()));
+}
+
 /// `complete_lines`, each line with the offset just past it, and an error for
 /// a file that would not open, seek or read through: what was read before it
 /// was handed over, but a reader that keeps a word of its own must not take
-/// the file to have said nothing new.
+/// the file to have said nothing new. A line too long to hold is passed over
+/// (`records_from`).
 pub fn lines_from(path: &std::path::Path, from: u64, mut each: impl FnMut(u64, &str)) -> std::io::Result<u64> {
-    use std::io::{BufRead, BufReader, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
-    let from = from.min(len);
-    f.seek(SeekFrom::Start(from))?;
-    let mut reader = BufReader::new(f);
-    let mut line = Vec::new();
-    let mut read = from;
-    loop {
-        line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
-        if !line.ends_with(b"\n") {
-            break;
+    records_from(path, from, |end, line| {
+        if let Some(line) = line {
+            each(end, line);
         }
-        read += n as u64;
-        each(read, String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
-    }
-    Ok(read)
+        true
+    })
 }
 
 /// `complete_lines` over bytes in memory, from the top: each complete line
@@ -383,9 +470,16 @@ pub fn complete_lines_in(bytes: &[u8], mut each: impl FnMut(&str)) -> usize {
 
 /// Every line a reader holds, a trailing CR dropped, decoded as the rest of
 /// the transcript readers decode (`tail`, `complete_lines`): a byte that is
-/// not UTF-8 reads as U+FFFD rather than ending the lines or losing one.
-pub fn read_lossy_lines(reader: impl std::io::BufRead) -> impl Iterator<Item = String> {
-    reader.split(b'\n').map_while(Result::ok).map(|line| String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned())
+/// not UTF-8 reads as U+FFFD rather than ending the lines or losing one. One
+/// longer than RECORD_MAX reads as empty.
+pub fn read_lossy_lines(mut reader: impl std::io::BufRead) -> impl Iterator<Item = String> {
+    let mut line = Vec::new();
+    std::iter::from_fn(move || {
+        let got = next_record(&mut reader, &mut line, RECORD_MAX).ok().filter(|got| got.bytes > 0)?;
+        let text = if got.fits { line.as_slice() } else { &[] };
+        let text = text.strip_suffix(b"\n").unwrap_or(text);
+        Some(String::from_utf8_lossy(text.strip_suffix(b"\r").unwrap_or(text)).into_owned())
+    })
 }
 
 /// `read_lossy_lines` of bytes in memory.
@@ -770,5 +864,35 @@ impl PtyManager {
     pub fn probe(&self, id: &str) -> Option<ActivityProbe> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.get(id).filter(|s| s.alive.load(Ordering::SeqCst)).map(|s| activity_probe(id, s))
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    /// A record past the bound costs no memory and hides nothing after it: the
+    /// reader is told, the offsets go on, and one still being written is left.
+    #[test]
+    fn a_record_too_long_is_passed_over_and_said() {
+        let path = std::env::temp_dir().join(format!("luna-long-record-{}.jsonl", std::process::id()));
+        let long = "x".repeat(50_000);
+        std::fs::write(&path, format!("one\r\n{long}\ntwo\n{long}")).unwrap();
+        let mut seen = Vec::new();
+        let end = records_within(&path, 0, 10_000, |end, line| {
+            seen.push((end, line.map(str::to_owned)));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, [(5, Some("one".into())), (50_006, None), (50_010, Some("two".into()))]);
+        assert_eq!(end, 50_010, "the last has no end yet");
+        let stopped = records_within(&path, 0, 10_000, |_, line| line.is_some()).unwrap();
+        assert_eq!(stopped, 50_006, "where the reader stopped it");
+        let mut line = Vec::new();
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        while next_record(&mut reader, &mut line, 10_000).unwrap().bytes > 0 {
+            assert!(line.capacity() <= 32 * 1024, "{}", line.capacity());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

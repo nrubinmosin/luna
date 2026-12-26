@@ -239,6 +239,8 @@ pub struct Promoted {
     pub worktree_path: Option<String>,
     pub session_id: Option<String>,
     pub name: Option<String>,
+    /// Whether its caller gave it that name, or it is its prompt's opening.
+    pub name_given: bool,
     pub settings: Value,
     pub tools: bool,
 }
@@ -302,6 +304,7 @@ pub fn background_promote_as(id: String, opening: Option<String>) -> Result<Prom
         worktree_path: worktree_path.or_else(|| crate::checkout::project_of(&spec.folder).map(|_| spec.folder.clone())),
         session_id: session,
         name: crate::agents::chat_name(&id),
+        name_given: crate::agents::name_given(&id),
         settings: crate::agents::settings_of(&id),
         tools: spec.tools,
         id,
@@ -411,7 +414,7 @@ pub fn background_promoted_as(id: String, error: Option<String>, opening: Option
         }
         None => return Ok(false),
     }
-    crate::log::warn("background", &format!("{} was not opened as a chat: {why}", crate::agents::label(&id)));
+    crate::log::warn("background", &format!("{} was not opened as a chat: {}", crate::agents::label(&id), crate::agents::for_log(&why)));
     save();
     go_on(&id);
     Ok(false)

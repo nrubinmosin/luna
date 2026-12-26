@@ -682,7 +682,7 @@ impl Parser {
         }
         Budget::release(&self.budget.output, dropped);
         Budget::release(&self.budget.pieces, pieces - kept.len());
-        log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
+        log::debug!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
         if let Some(replay) = before {
             s.copy.replay(&replay.backlog);
@@ -810,8 +810,9 @@ impl Parser {
 }
 
 impl Drop for Parser {
-    /// The pane is gone: the host lets go of the sink on its next chunk, and
-    /// the thread ends once the last sender has.
+    /// The pane is gone, and has taken its route back (mod.rs): a chunk
+    /// already on its way is refused, and the thread ends once the last
+    /// sender has.
     fn drop(&mut self) {
         crate::diagnostics::keys::detach(self.route(), "pane-gone");
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());

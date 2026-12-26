@@ -32,6 +32,8 @@ enum Command {
         networks: Option<Vec<crate::net_join::Network>>,
         #[serde(default)]
         dns_conflict: bool,
+        #[serde(default)]
+        full: Option<host_bind::Full>,
     },
     SetNetworkGrants {
         ids: Vec<String>,
@@ -499,7 +501,7 @@ impl Control {
                 }
                 answer.accepted = true;
             }
-            Command::BindResult { id, resolved, blocked_by, networks, dns_conflict } => {
+            Command::BindResult { id, resolved, blocked_by, networks, dns_conflict, full } => {
                 if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
                     let probe = state.binds.remove(i).unwrap();
                     let result = if let Some(container) = blocked_by {
@@ -513,6 +515,11 @@ impl Control {
                         Err(Error::Refusal(format!(
                             "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
                         )))
+                    } else if let Some(full) = full {
+                        if !matches!(probe.question.action, host_bind::Action::Check | host_bind::Action::Reserve) || resolved.is_some() {
+                            return deny("invalid bind refusal");
+                        }
+                        Err(Error::Denied(full.reason()))
                     } else if dns_conflict && probe.question.network_join.is_some() {
                         Err(Error::Denied(crate::net_join::DNS_CONFLICT))
                     } else {

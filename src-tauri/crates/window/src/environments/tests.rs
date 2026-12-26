@@ -34,7 +34,7 @@ impl Case {
 
     fn standing(&self) -> Standing {
         let row: Environment = serde_json::from_value(self.row.clone()).unwrap();
-        let link = self.link.map(|state| CoreState { state, core: None, error: None, revision: 1 });
+        let link = self.link.map(|state| CoreState { state, core: None, error: None, revision: 1, ..Default::default() });
         standing(&Seen {
             row: &row,
             revision: 1,
@@ -249,7 +249,7 @@ fn a_mismatch_is_not_put_on_docker() {
     let case = row(json!({"offeredDigest":"new"}));
     let row: Environment = serde_json::from_value(case.row).unwrap();
     for (state, said) in [(LinkState::Mismatch, false), (LinkState::Down, true)] {
-        let link = CoreState { state, core: None, error: None, revision: 1 };
+        let link = CoreState { state, core: None, error: None, revision: 1, ..Default::default() };
         let s = standing(&Seen {
             row: &row,
             revision: 1,
@@ -265,6 +265,36 @@ fn a_mismatch_is_not_put_on_docker() {
         });
         assert_eq!(s.why.iter().any(|why| why.contains("Check Docker Desktop")), said, "{state:?}");
     }
+}
+
+/// A core of this build that refused the window is no other version of Luna,
+/// and nothing promises to try again by itself.
+#[test]
+fn a_core_of_this_build_that_refused_is_not_called_another_version() {
+    let row: Environment = serde_json::from_value(row(json!({})).row).unwrap();
+    let why = "Luna in the environment refused this window: no.";
+    let said = |state, core: Option<crate::dto::Core>, error: Option<&str>| {
+        let link = CoreState { state, core, error: error.map(String::from), revision: 1, ..Default::default() };
+        standing(&Seen {
+            row: &row,
+            revision: 1,
+            docker: &Docker::Up,
+            doing: None,
+            at: None,
+            failed: None,
+            start_failed: None,
+            link: Some(&link),
+            control: None,
+            accounts: Some(1),
+            held: false,
+        })
+    };
+    let refused = said(LinkState::Down, Some(crate::demo::core()), Some(why));
+    assert_eq!(say(&refused), "work runs, but Luna has no contact with it.");
+    assert_eq!((refused.why.as_slice(), refused.hint), ([why.to_owned()].as_slice(), "What runs in it goes on."));
+    assert_eq!(refused.main, Some(Act::Connect));
+    assert!(said(LinkState::Down, None, None).hint.starts_with("Luna keeps trying by itself."));
+    assert!(say(&said(LinkState::Mismatch, Some(crate::demo::core()), None)).contains("another version of Luna"));
 }
 
 /// The buttons whose words are not the act's own.

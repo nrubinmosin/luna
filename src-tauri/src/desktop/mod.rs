@@ -401,7 +401,12 @@ mod tests {
         let items = include_str!("../../windows/items.nsh");
         for line in nsi.lines().chain(hooks.lines()).chain(items.lines()).map(str::trim_start) {
             assert!(!line.starts_with("RMDir ") && !line.contains("icacls.exe"), "{line}");
-            assert!(!line.starts_with("Delete ") || line.contains(".lnk\"") || line.contains(".luna-write-probe-"), "{line}");
+            assert!(!line.starts_with("Delete ") || line.contains(".lnk\""), "{line}");
+        }
+        // Nor is a file made to see whether one can be: its name may be
+        // somebody's link to a file elsewhere.
+        for line in hooks.lines().map(str::trim_start).filter(|line| line.starts_with("FileOpen ")) {
+            assert!(line.ends_with(" r"), "{line}");
         }
         // Not with rights the account's other programs lack, and not in a
         // folder nothing could be deleted from: both before the first step.

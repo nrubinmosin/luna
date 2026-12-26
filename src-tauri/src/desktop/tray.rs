@@ -178,7 +178,7 @@ impl Tray {
 
             static HANDLERS: std::sync::Once = std::sync::Once::new();
             HANDLERS.call_once(|| {
-                MenuEvent::set_event_handler(Some(|event: MenuEvent| on_menu(event.id.as_ref())));
+                MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| on_menu(event.id.as_ref()))));
                 TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                         on_menu(OPEN);

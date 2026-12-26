@@ -38,7 +38,8 @@ struct S<'a> {
 }
 
 fn up() -> Value {
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1 }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1, ..Default::default() })
+        .unwrap()
 }
 
 fn claude_limits() -> Value {
@@ -222,7 +223,7 @@ fn the_counts_follow_the_chats_and_go_with_the_core(cx: &mut TestAppContext) {
     // The session metadata includes a chat running a background job.
     assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // Where no core is up, nothing is known to work.
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert_eq!(s.v(Vitals::counts), Counts::default());
 }
@@ -267,7 +268,7 @@ fn the_counts_go_by_the_cores_lifecycle_record_where_it_has_one(cx: &mut TestApp
     assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // And nothing is known to work where no core is up.
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "unknown" })));
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert_eq!(s.v(Vitals::counts), Counts::default());
 }
@@ -302,7 +303,7 @@ fn a_row_and_a_title_say_what_the_counts_do(cx: &mut TestAppContext) {
     assert_eq!(shown(&mut s, "c-old"), Status::Resting);
     // And with no core up, no word at all.
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "unknown" })));
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert_eq!(shown(&mut s, "c-old"), Status::NoCore);
 }
@@ -320,7 +321,10 @@ fn waiting_responds_to_the_mouse_only_while_a_chat_waits(cx: &mut TestAppContext
         let paints_face = |cx: &mut VisualTestContext| {
             cx.update(|window, _| {
                 let at = at.scale(window.scale_factor());
-                window.painted_quads().iter().any(|q| q.bounds.contains(&at) && q.background == face)
+                // A border is painted in strips with the bounds of the whole:
+                // only the mask says where one is.
+                let there = |q: &gpui::Quad| q.bounds.contains(&at) && q.content_mask.bounds.contains(&at);
+                window.painted_quads().iter().any(|q| there(q) && q.background == face)
             })
         };
         assert!(!paints_face(s.cx));
@@ -519,6 +523,21 @@ fn the_usage_goes_to_the_core_for_the_agents_once_it_changes(cx: &mut TestAppCon
     s.tick(Duration::from_secs(70));
     s.tick(usage::GAP);
     assert_eq!(s.host.calls_of(cmd::ACCOUNT_USAGE).len(), n);
+}
+
+/// Refused, an account's row is marked old for the agents, figures or none.
+#[gpui::test]
+fn the_core_is_told_which_usage_is_old(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.tick(usage::GAP);
+    let told = |s: &S<'_>| s.host.calls_of(cmd::ACCOUNT_USAGE).last().cloned().expect("told the core")["usage"]["claude/work"].clone();
+    assert_eq!(told(&s).get("old"), None);
+    let mut refused = claude_limits();
+    refused["usageRefused"] = true.into();
+    s.host.answer(cmd::ACCOUNT_LIMITS, refused);
+    s.tick(Duration::from_secs(65));
+    s.tick(usage::GAP);
+    assert_eq!((told(&s)["old"].clone(), told(&s)["limits"][0]["usedPct"].clone()), (true.into(), 42.into()));
 }
 
 /// An answer asked before an account was made again at its path (deleted,
@@ -1136,7 +1155,7 @@ fn an_adopted_chat_is_no_orphan_and_no_core_means_none(cx: &mut TestAppContext) 
     s.cx.run_until_parked();
     assert_eq!(s.v(|v| v.orphans().iter().map(|o| o.id.clone()).collect::<Vec<_>>()), ["s-9"]);
     // The core going takes the line with it.
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert!(!s.drawn("orphan-line"));
 }
@@ -1503,19 +1522,20 @@ fn counting(ends: u64, revision: u64) -> Value {
 }
 
 fn down(revision: u64) -> Value {
-    serde_json::to_value(CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision, ..Default::default() })
+        .unwrap()
 }
 
 /// The core up at `revision`, the demo's but for its pid: another process
 /// unless `pid` is the demo's.
 fn up_as(revision: u64, pid: u32) -> Value {
     let core = crate::dto::Core { pid, ..demo::core() };
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() }).unwrap()
 }
 
 fn up_again(revision: u64, fingerprint: &str) -> Value {
     let core = crate::dto::Core { fingerprint: fingerprint.into(), ..demo::core() };
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() }).unwrap()
 }
 
 #[gpui::test]
@@ -2263,6 +2283,7 @@ fn a_session_started_during_the_download_is_not_stopped_without_asking(cx: &mut 
     s.cx.run_until_parked();
     let Update::Failed { offer: Some(_), why } = s.phase() else { panic!("{:?}", s.phase()) };
     assert!(why.contains("did not count among those it stops"), "{why}");
+    assert!(crate::panels::refusal(&why), "{why}");
     assert!(s.host.calls_of(cmd::STOP_ALL_SESSIONS).is_empty());
     assert!(s.host.calls_of(cmd::UPDATE_CALLED_OFF).is_empty(), "nothing was stopped");
     assert!(!frozen(&mut s));

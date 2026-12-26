@@ -18,7 +18,7 @@ Two principles shape everything else:
 
 | Layer | Choice |
 | --- | --- |
-| UI | GPUI (`gpui-pre`) with gpui-component, in the `luna-window` crate ([native window](native-window.md)) |
+| UI | GPUI with gpui-component, in the `luna-window` crate ([native window](native-window.md)) |
 | Async runtime | tokio, owned by Luna (`runtime.rs`) |
 | Terminals | Luna's terminal panes over `alacritty_terminal` |
 | Editor | gpui-component's editor for the library's files |
@@ -291,7 +291,7 @@ Smaller modules:
 | `starts.rs` | the start gate: whether a helper's turn, Luna's write into a pane or a pane's launch may start now, closed while a power-off is decided or fired, while the sessions are stopped for an update ([power and lifecycle](power-and-lifecycle.md#updates)), and while the [settings were never read](#settings-never-read) |
 | `http.rs` | Luna's own requests (CLI downloads, usage and model lookups, the OAuth refresh): a blocking face over reqwest, rustls on ring against the OS's trust store, no proxy, each call's timeouts its own. Its clients live until exit; on Linux they read the trust roots when made, so a CA added to or removed from the system's store takes effect at Luna's next start (Windows and macOS ask the OS on each handshake) |
 | `runtime.rs` | Luna's own tokio runtime, started on first use and kept until exit, two workers for reqwest's connections and the timers: `spawn_blocking` for the sync work an async command hands off, `block_on` for the futures sync code waits on (reqwest's, http.rs), from a thread of its own or a `spawn_blocking` one; inside a runtime it panics |
-| `log.rs`, `agentlog.rs` | `luna.log`; `agents.jsonl` |
+| `log.rs`, `agentlog.rs` | `luna.log`, written through a [bounded queue](power-and-lifecycle.md#logging); `agents.jsonl` |
 | `sysmenu.rs` | Windows session end (WM_ENDSESSION). The app drains its writers and passes the message to GPUI. The detached core records the reason through its own hidden message window. |
 | `identity.rs` | the names each flavor goes by (identifier, product, publisher), shared with build.rs |
 

@@ -489,6 +489,34 @@ function Invoke-Switch {
                 }
             }
             [IO.File]::WriteAllText($interrupt, '')
+            # What a shell's startup file or a person leaves running there. The
+            # kernel hides the program of both from their own user: of the first
+            # as its file cannot be read, and an ssh-agent hides itself.
+            function Get-HiddenProgram([string]$Comm, [string]$Socket) {
+                # One of the name, alive after the kernel refused its program,
+                # and with its socket there where it has one.
+                $check = 'pid=$(pgrep -x "$1"); case $pid in ""|*[!0-9]*) exit 1;; esac; test -z "$2" || test -S "$2"; ' +
+                    'LC_ALL=C readlink -v "/proc/$pid/exe" 2>&1 | grep -q "Permission denied"; test "$(pgrep -x "$1")" = "$pid"; echo "$pid"'
+                $r = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $check, 'sh', $Comm, $Socket) -AllowFailure
+                if (!$r.Code) { "$($r.Out)".Trim() }
+            }
+            function Start-HiddenProgram([string]$Comm, [string[]]$Command, [string]$Socket) {
+                Docker-Checked (@('exec', '-d', '-u', 'agent', $id) + $Command) | Out-Null
+                Until "$Comm to run unread" { Get-HiddenProgram $Comm $Socket }
+                Get-HiddenProgram $Comm $Socket
+            }
+            $hidden = Start-HiddenProgram 'fixture-hidden' @('/bin/sh', '-ec',
+                'cp /usr/bin/sleep /tmp/fixture-hidden; chmod 0111 /tmp/fixture-hidden; exec /tmp/fixture-hidden 600')
+            Invoke-IdleUpdate 'failed, held by a process: .*: the environment calls it "fixture-hidden", whose program Luna cannot read'
+            if ((Checkpoint).record.containerId -cne $id) { throw 'A refused update replaced the container' }
+            if (!$hidden -or (Get-HiddenProgram 'fixture-hidden') -cne $hidden) { throw 'The program that held the update is not the one started' }
+            Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/grep', '-E',
+                'a stop was refused: A process outside .*: fixture-hidden, whose program Luna cannot read', "$root/.luna/luna.log") | Out-Host
+            Record-Acceptance 'unreadProgramNamedInRefusal'
+            Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/pkill', '-x', 'fixture-hidden') | Out-Null
+            $agent = Start-HiddenProgram 'ssh-agent' @('/usr/bin/ssh-agent', '-D', '-a', '/tmp/fixture-agent.sock') '/tmp/fixture-agent.sock'
+            Wait-IdleUpdateFixture
+            if (!$agent -or (Get-HiddenProgram 'ssh-agent' '/tmp/fixture-agent.sock') -cne $agent) { throw 'The ssh-agent did not stay up' }
             Invoke-IdleUpdate
             Until 'verified replacement' { (Checkpoint).record.imageDigest -ceq $updateDigest }
             $updated = Checkpoint
@@ -501,6 +529,9 @@ function Invoke-Switch {
                 (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$id"))) {
                 throw 'Replacement did not preserve the environment and volume identity or retire the original container'
             }
+            # Written as the original stopped: the agent was there to the end.
+            Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/grep', '-F', "stops with an ssh-agent left in it (pid $agent)", "$root/.luna/luna.log") | Out-Host
+            Record-Acceptance 'updatedWithSshAgentLeft'
             # Another Luna's environment on this Docker may hold the image the
             # update replaced; the log says so, and Docker has to agree.
             $imageLine = "(removed|kept) the previous environment image $digest"

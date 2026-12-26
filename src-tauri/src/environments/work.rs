@@ -129,7 +129,7 @@ impl Operation {
     ) -> Result<serde_json::Value, String> {
         let operation = lock().begin(id, name, phase)?;
         let _settlement = Settlement(operation.serial);
-        let result = run(&operation).map_err(super::control::in_words);
+        let result = run(&operation).map_err(super::said::in_words);
         let mut work = lock();
         let entry = work.entry(operation.serial);
         entry.canceled_download = result.as_ref().is_err_and(|why| why == CANCELED);

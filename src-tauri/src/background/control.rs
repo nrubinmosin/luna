@@ -26,7 +26,7 @@ pub(crate) const INTERRUPTED: &str = "it was interrupted, by a send with interru
 /// turns there is no turn to stop, and what its turns left running is what is
 /// left of it to stop: that is ended, and what went is returned by name.
 pub fn kill(id: &str) -> Vec<String> {
-    let (pid, job, pin) = {
+    let (process, job) = {
         let mut r = lock();
         let Some(e) = r.entries.get_mut(id) else { return Vec::new() };
         // Whoever is owed the turn hears it was stopped, not an exit code.
@@ -44,27 +44,24 @@ pub fn kill(id: &str) -> Vec<String> {
         // then closes.
         let asked = ask_to_stop(e);
         let pid = stop(e);
-        // Under the lock, while the turn's own handle still holds the pid: a
-        // turn that ends a moment later then leaves it to nobody else.
-        (pid.map(|pid| (pid, asked)), job, pid.map(crate::procs::pin))
+        (pid.map(|pid| (TurnProcess::of(e, pid), asked)), job)
     };
     reg().1.notify_all();
     // Its turn's exit is Luna's doing, not its CLI version's.
     crate::cli::session_stopped(id);
-    match pid {
-        // The wait for its CLI is not the caller's: on a thread of its own,
-        // the pid held as it was taken.
-        Some((pid, true)) => {
+    match process {
+        // The wait for its CLI is not the caller's: on a thread of its own.
+        Some((process, true)) => {
             let helper = id.to_string();
-            let waits = std::thread::Builder::new().name(format!("luna-bg-stop-{id}")).spawn(move || {
-                let _pin = pin;
-                end_turn_process(&helper, pid, true);
-            });
+            let process = std::sync::Arc::new(process);
+            let theirs = process.clone();
+            let waits =
+                std::thread::Builder::new().name(format!("luna-bg-stop-{id}")).spawn(move || end_turn_process(&helper, &theirs, true));
             if waits.is_err() {
-                crate::pty::kill_tree(Some(pid));
+                process.end();
             }
         }
-        Some((pid, false)) => crate::pty::kill_tree(Some(pid)),
+        Some((process, false)) => process.end(),
         None => {}
     }
     let Some(job) = job else {
@@ -462,15 +459,16 @@ fn ask_to_stop(e: &mut Entry) -> bool {
     true
 }
 
-/// Sees the process `pid` of helper `id`'s turn out: one asked to stop
+/// Sees the `process` of helper `id`'s turn out: one asked to stop
 /// (`ask_to_stop`) gets `ASKED_RESULT_WAIT` for its turn's `result` and
 /// `ASKED_EXIT_WAIT` more to go, as it does with its stdin closed; then, or at
 /// once if not asked, it is killed with its tree, as what its turn left in
 /// the background is.
-fn end_turn_process(id: &str, pid: u32, asked: bool) {
+fn end_turn_process(id: &str, process: &TurnProcess, asked: bool) {
+    let pid = process.pid;
     // A Codex turn: its own grace, and what it ran swept once it is over.
     if lock().entries.get(id).is_some_and(|e| e.spec.provider == Provider::Codex) {
-        return end_stopped_turn(id, pid, asked);
+        return end_stopped_turn(id, process, asked);
     }
     let kill = !asked || {
         let answered = wait_on_run(id, pid, ASKED_RESULT_WAIT, |run| run.after_result);
@@ -492,7 +490,7 @@ fn end_turn_process(id: &str, pid: u32, asked: bool) {
         kill
     };
     if kill {
-        crate::pty::kill_tree(Some(pid));
+        process.end();
     }
 }
 
@@ -559,7 +557,7 @@ pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
         if e.settle_unsure() {
             return Err(format!("helper {id}: {UNSURE_TURN}"));
         }
-        room_for(id, e, &text)?;
+        room_for(id, e, &text, QUEUED_MAX)?;
         e.held.clear();
         let free = e.run.is_none() && !e.ending_left && !e.held_back();
         // Between turns it has no turn to stop: the text is its next turn's,
@@ -593,7 +591,7 @@ pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
     }
     let queued = Interrupted { id: qid, stopped: false, queued: true, waits: false };
     let deadline = std::time::Instant::now() + CLAIM_WAIT;
-    let (pid, asked, _pin) = loop {
+    let (process, asked) = loop {
         {
             let mut r = lock();
             let e = r.entries.get_mut(id).ok_or("no such helper")?;
@@ -602,7 +600,7 @@ pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
                 return Ok(queued);
             }
             match e.run.as_ref().map(|run| run.pid) {
-                // Pinned under the lock, as `kill` does.
+                // Named under the lock, as `kill` does.
                 Some(Some(pid)) => {
                     if let Some(run) = e.run.as_mut() {
                         run.luna_stopped = true;
@@ -620,7 +618,7 @@ pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
                         run.listening_since = None;
                     }
                     drop_dead_asks(e);
-                    break (pid, asked, crate::procs::pin(pid));
+                    break (TurnProcess::of(e, pid), asked);
                 }
                 Some(None) if std::time::Instant::now() < deadline => {}
                 _ => return Ok(queued),
@@ -628,12 +626,12 @@ pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    end_turn_process(id, pid, asked);
+    end_turn_process(id, &process, asked);
     // The turn is over once its reader has seen the process go.
     let deadline = std::time::Instant::now() + STOP_WAIT;
     let (m, cv) = reg();
     let mut r = m.lock().unwrap_or_else(|e| e.into_inner());
-    while r.entries.get(id).and_then(|e| e.run.as_ref()).is_some_and(|run| run.pid == Some(pid)) {
+    while r.entries.get(id).and_then(|e| e.run.as_ref()).is_some_and(|run| run.pid == Some(process.pid)) {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             drop(r);
@@ -647,14 +645,15 @@ pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
     Ok(Interrupted { stopped: true, queued: false, ..queued })
 }
 
-/// Ends the turn of process `pid` that a stop took off: its tree killed, or,
+/// Ends the turn of `process` that a stop took off: its tree killed, or,
 /// a Codex turn `asked` to stop (`turn/interrupt`), killed only if it has not
 /// ended within INTERRUPT_GRACE and its turn has not completed either (a
 /// server that lingers past `turn/completed` is `see_out`'s to end, alone).
 /// An interrupt leaves the turn's command running until the server goes
 /// (0.169.0, seen live: its `pwsh` went only with the server), so what the
 /// turn started of its own and left is ended then, as a kill would have.
-fn end_stopped_turn(id: &str, pid: u32, asked: bool) {
+fn end_stopped_turn(id: &str, process: &TurnProcess, asked: bool) {
+    let pid = process.pid;
     // When the turn began, and whether it has completed, while it is this turn.
     let of_turn = || {
         let r = lock();
@@ -668,12 +667,12 @@ fn end_stopped_turn(id: &str, pid: u32, asked: bool) {
     let before: Vec<(u32, u64)> =
         lock().entries.get(id).map(|e| e.left.iter().map(|l| (l.pid, l.started_ms)).collect()).unwrap_or_default();
     if !asked {
-        return crate::pty::kill_tree(Some(pid));
+        return process.end();
     }
     let ended = over_within(id, pid, INTERRUPT_GRACE);
     let completed = of_turn().is_some_and(|(_, done)| done);
     if !ended && !completed {
-        return crate::pty::kill_tree(Some(pid));
+        return process.end();
     }
     let job = lock().entries.get(id).and_then(|e| e.job.clone());
     if let (Some(job), Some(since)) = (job, since) {

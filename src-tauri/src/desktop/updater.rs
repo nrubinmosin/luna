@@ -1802,7 +1802,7 @@ pub(crate) mod tests {
     #[test]
     fn a_signature_made_by_tauris_signer_checks_out() {
         // In the test exe: the Windows tests run away from the tree they were built in.
-        let data = include_bytes!("../../fixtures/updater/setup.bin");
+        let data = include_bytes!("../../fixtures/updater/setup.txt");
         let sig = include_str!("../../fixtures/updater/setup.bin.sig");
         let key = include_str!("../../fixtures/updater/key.pub");
         // The .pub file as tauri signer writes it is the base64 updater.json holds.
@@ -1872,7 +1872,7 @@ pub(crate) mod tests {
     /// plugin said.
     #[test]
     fn the_signature_the_real_plugin_took_checks_out_here_with_its_core() {
-        let data = include_bytes!("../../fixtures/updater/setup.bin");
+        let data = include_bytes!("../../fixtures/updater/setup.txt");
         let sig = include_str!("../../fixtures/updater/release-0.20.0.sig");
         let key = include_str!("../../fixtures/updater/tauri.key.pub");
         assert_eq!(verify(data, sig, key, &v("0.20.0")), Ok(Signed { core_fingerprint: Some("0123456789abcdef".into()) }));
@@ -1883,14 +1883,14 @@ pub(crate) mod tests {
 
     /// What the release's signing makes (release-lib.ps1
     /// `New-UpdaterSignature`: OpenSSL's Ed25519, deterministic), with a key
-    /// the Tauri CLI made as the maintainer's was, over setup.bin as
+    /// the Tauri CLI made as the maintainer's was, over setup.txt as
     /// Luna_0.20.0_x64-setup.exe: release-lib.test.ps1 makes it again byte
     /// for byte. This updater takes it, and its core with it; so does 0.19's
     /// check; and it is in the form of the one the real plugin took, line for
     /// line but for the signatures' bytes.
     #[test]
     fn the_release_signings_signature_checks_out_here_and_in_0_19() {
-        let data = include_bytes!("../../fixtures/updater/setup.bin");
+        let data = include_bytes!("../../fixtures/updater/setup.txt");
         let sig = include_str!("../../fixtures/updater/release-0.20.0.openssl.sig");
         let key = include_str!("../../fixtures/updater/tauri.key.pub");
         assert_eq!(verify(data, sig, key, &v("0.20.0")), Ok(Signed { core_fingerprint: Some("0123456789abcdef".into()) }));
@@ -2089,14 +2089,14 @@ pub(crate) mod tests {
     /// `build-windows.ps1 -Installer` makes alike.
     #[test]
     fn real_nsis_setups_pass_for_one() {
-        for head in [
-            &include_bytes!("../../fixtures/updater/setup-0.19.0.head")[..],
-            &include_bytes!("../../fixtures/updater/setup-native.head")[..],
-        ] {
+        for text in
+            [include_str!("../../fixtures/updater/setup-0.19.0.head.b64"), include_str!("../../fixtures/updater/setup-native.head.b64")]
+        {
+            let head = base64::engine::general_purpose::STANDARD.decode(text.split_whitespace().collect::<String>()).unwrap();
             assert_eq!(head.len(), 1024 + 28);
             let pe = u32::from_le_bytes(head[0x3C..0x40].try_into().unwrap()) as usize;
             assert_eq!(head[pe + 4..pe + 6], 0x014Cu16.to_le_bytes(), "an x86 stub");
-            let setup = real_setup(head);
+            let setup = real_setup(&head);
             assert!(is_nsis_setup(&setup));
             assert!(!is_nsis_setup(&setup[..setup.len() - 1]), "its data cut short");
         }

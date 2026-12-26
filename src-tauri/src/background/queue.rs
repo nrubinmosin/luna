@@ -315,28 +315,42 @@ pub fn send_notice(id: &str, text: &str, jobs: Vec<JobFooter>) -> Result<(Placed
     send_as(id, Queued { jobs, ..Queued::new(None, text.to_string()) }, false)
 }
 
-/// The text a helper may have queued behind its turn, in bytes, before more
-/// is refused: each send is at most the hub's 4 MB, but how many come is up
-/// to its callers, and every queued text is kept in memory and in
+/// The text a helper may have waiting for it, in bytes, before more is
+/// refused: each send is at most the hub's 4 MB, but how many come is up
+/// to its callers, and every one is kept in memory and in
 /// `helpers.json`, written whole at each change.
-const QUEUED_MAX: usize = 16 * 1024 * 1024;
+pub(super) const QUEUED_MAX: usize = 16 * 1024 * 1024;
+
+/// What Luna's own notices may have past that: a lead whose queue others have
+/// filled still hears that its helpers are done.
+const NOTICES_MAX: usize = QUEUED_MAX + 1024 * 1024;
 
 /// Whether `text` may join what waits for helper `id`: refused, with the
-/// reason, past `QUEUED_MAX`. What waits is its queue and what joined its
+/// reason, past `most`. What waits is all of its text Luna still keeps:
+/// its queue, the batch its next turn is started on, what joined its
 /// running turn on stdin that its CLI has not taken in yet (`Entry::fed`,
-/// let go as the CLI echoes it): a CLI that stopped reading its stdin would
-/// otherwise have every send join a turn that never takes them. Text when
-/// nothing waits always may.
-pub(super) fn room_for(id: &str, e: &Entry, text: &str) -> Result<(), String> {
-    let queued: usize = e.queue.iter().chain(&e.fed).map(|q| q.text.len()).sum();
-    if queued > 0 && queued + text.len() > QUEUED_MAX {
-        crate::log::warn("background", &format!("refused text for {id}: {} KB queued for it already", queued / 1024));
-        return Err(format!(
-            "helper {id} has {} KB of text queued already; send again once its turns have taken some of it",
-            queued / 1024
-        ));
+/// let go as the CLI echoes it), and what never reached it and its senders have
+/// not been told of (`Entry::undelivered`). Text only moves between those, so
+/// a CLI that stopped reading its stdin, or one that goes before taking
+/// anything at every start, holds no more than this. Text when nothing waits
+/// always may.
+pub(super) fn room_for(id: &str, e: &Entry, text: &str, most: usize) -> Result<(), String> {
+    let bytes = |store: &[Queued]| store.iter().map(|q| q.text.len()).sum::<usize>();
+    let queued = bytes(&e.queue) + bytes(&e.in_flight) + bytes(&e.fed);
+    let lost = bytes(&e.undelivered);
+    if queued + lost == 0 || queued + lost + text.len() <= most {
+        return Ok(());
     }
-    Ok(())
+    let (queued, lost) = (queued / 1024, lost / 1024);
+    crate::log::warn("background", &format!("refused text for {id}: {queued} KB queued for it already, {lost} KB never delivered"));
+    if lost == 0 {
+        return Err(format!("helper {id} has {queued} KB of text queued already; send again once its turns have taken some of it"));
+    }
+    Err(format!(
+        "helper {id} has {queued} KB of text queued already, and {lost} KB that never reached it wait for their senders. This text was not \
+         taken. Read yours with luna_message_list, which lets it go, then send again what still matters. What others sent goes once they \
+         have read it, or with the helper if its parent deletes it"
+    ))
 }
 
 pub(super) fn check_send_sandbox(id: &str) -> Result<(), String> {
@@ -368,7 +382,7 @@ fn send_as(id: &str, mut q: Queued, may_join: bool) -> Result<(Placed, bool), St
         if e.settle_unsure() {
             return Err(format!("helper {id}: {UNSURE_TURN}"));
         }
-        room_for(id, e, &q.text)?;
+        room_for(id, e, &q.text, if q.from.is_none() { NOTICES_MAX } else { QUEUED_MAX })?;
         // Onto a running process's stdin only while the start gate is open:
         // closed, it waits in the queue, which an update's stop keeps for its
         // sender (`crate::starts`).
@@ -396,18 +410,11 @@ pub fn undelivered_for(id: &str, caller: &str, parent: bool) -> Vec<String> {
 
 pub fn undelivered_snapshot(id: &str, caller: &str, parent: bool) -> Vec<(String, String)> {
     let mine = |q: &Queued| q.from.as_deref().map_or(parent, |f| f == caller);
-    let told = |q: &Queued| {
-        if q.maybe_reached {
-            format!("[This one MAY have reached it before Luna's core went: Luna cannot tell. Check what it did before sending it again.]\n\n{}", q.text)
-        } else {
-            q.text.clone()
-        }
-    };
     let r = lock();
     let publishing = publishing_requests().lock().unwrap_or_else(|e| e.into_inner());
     r.entries
         .get(id)
-        .map(|e| e.undelivered.iter().filter(|q| mine(q) && !publishing.contains(&q.id)).map(|q| (q.id.clone(), told(q))).collect())
+        .map(|e| e.undelivered.iter().filter(|q| mine(q) && !publishing.contains(&q.id)).map(|q| (q.id.clone(), q.told())).collect())
         .unwrap_or_default()
 }
 
@@ -421,6 +428,46 @@ pub fn take_undelivered_for(id: &str, caller: &str, parent: bool, ids: Option<&[
     });
     e.undelivered = left;
     taken
+}
+
+/// `sender` is deleted: nobody will ask for what it sent that never reaches a
+/// helper. What still waits for one goes to it as ever, marked in case it does
+/// not get there.
+pub fn sender_gone(sender: &str) {
+    let mut of_it = Vec::new();
+    for (id, e) in &mut lock().entries {
+        let stores = [&mut e.queue, &mut e.in_flight, &mut e.fed, &mut e.undelivered];
+        let mut any = false;
+        for q in stores.into_iter().flatten().filter(|q| q.from.as_deref() == Some(sender)) {
+            (q.sender_deleted, any) = (true, true);
+        }
+        if any {
+            of_it.push(id.clone());
+        }
+    }
+    of_it.iter().for_each(|id| keep_for_deleted(id));
+}
+
+/// What deleted sessions sent helper `id` that will not reach it goes to a file
+/// the log names, and is let go once it is there. Not while a turn a core cut
+/// short may yet go on with it (persist.rs `resume`).
+pub(super) fn keep_for_deleted(id: &str) {
+    keep_with(id, &crate::agents::undelivered_left);
+}
+
+fn keep_with(id: &str, keep: &dyn Fn(&str, &[Queued]) -> bool) {
+    let lost: Vec<Queued> = {
+        let r = lock();
+        let Some(e) = r.entries.get(id).filter(|e| !e.cut_short || e.interruption_warned) else { return };
+        e.undelivered.iter().filter(|q| q.sender_deleted).cloned().collect()
+    };
+    if lost.is_empty() || !keep(id, &lost) {
+        return;
+    }
+    if let Some(e) = lock().entries.get_mut(id) {
+        e.undelivered.retain(|q| !lost.iter().any(|kept| kept.id == q.id));
+    }
+    save();
 }
 
 pub fn put_back(id: &str, taken: Vec<Queued>) {
@@ -439,12 +486,17 @@ mod tests {
     #[test]
     fn text_past_the_queue_bound_is_refused_with_the_reason() {
         let mut e = entry(Provider::Claude);
+        let room_for = |id: &str, e: &Entry, text: &str| room_for(id, e, text, QUEUED_MAX);
         assert!(room_for("bq-room", &e, &"x".repeat(QUEUED_MAX + 1)).is_ok(), "an empty queue takes it");
         e.queue.push("y".repeat(QUEUED_MAX - 1).as_str().into());
         assert!(room_for("bq-room", &e, "z").is_ok(), "up to the bound");
         e.queue.push("z".into());
         let refused = room_for("bq-room", &e, "w").unwrap_err();
         assert!(refused.contains("queued already"), "{refused}");
+        // Luna's own words have a little room past what others may fill.
+        assert!(super::room_for("bq-room", &e, "w", NOTICES_MAX).is_ok());
+        e.queue.push("n".repeat(NOTICES_MAX - QUEUED_MAX).as_str().into());
+        assert!(super::room_for("bq-room", &e, "w", NOTICES_MAX).is_err(), "and no more than that");
     }
 
     /// Text that joined a running turn on a stdin its CLI does not read
@@ -452,6 +504,7 @@ mod tests {
     /// once the CLI has taken it in there is room again.
     #[test]
     fn text_joined_on_a_stdin_never_read_counts_against_the_bound() {
+        let room_for = |id: &str, e: &Entry, text: &str| room_for(id, e, text, QUEUED_MAX);
         let mut e = entry(Provider::Claude);
         let _unread = feeding(&mut e);
         let big = "j".repeat(QUEUED_MAX / 2);
@@ -463,6 +516,132 @@ mod tests {
         assert!(room_for("bq-fed", &e, "one more").unwrap_err().contains("queued already"));
         e.fed.clear();
         assert!(room_for("bq-fed", &e, "one more").is_ok(), "taken in: room again");
+    }
+
+    /// A CLI that goes before taking anything, again and again: what it never
+    /// took counts until its senders have been told of it, so the failures
+    /// add up to the bound and no further, and none of the text is dropped.
+    #[test]
+    fn text_that_never_reached_it_counts_against_the_bound_until_it_is_collected() {
+        let id = "bq-lost";
+        let room_for = |id: &str, e: &Entry, text: &str| room_for(id, e, text, QUEUED_MAX);
+        let mut e = entry(Provider::Claude);
+        let big = "u".repeat(QUEUED_MAX / 4);
+        let mut taken = 0;
+        while room_for(id, &e, &big).is_ok() {
+            taken += 1;
+            assert!(taken <= 4, "failed starts grow without end");
+            claim(&mut e);
+            e.in_flight.push(Queued::new(Some("bq-sender".into()), big.clone()));
+            assert!(room_for(id, &e, &"v".repeat(QUEUED_MAX)).is_err(), "a batch on its way counts too");
+            sort_out_untaken(&mut e);
+            e.run = None;
+        }
+        assert_eq!((taken, e.undelivered.len()), (4, 4), "all that was taken is kept");
+        let refused = room_for(id, &e, &big).unwrap_err();
+        assert!(refused.contains("never reached it") && refused.contains("luna_message_list"), "{refused}");
+        lock().entries.insert(id.into(), e);
+        let first = undelivered_snapshot(id, "bq-sender", false)[0].0.clone();
+        assert_eq!(take_undelivered_for(id, "bq-sender", false, Some(&[first])).len(), 1);
+        let e = lock().entries.remove(id).unwrap();
+        assert!(room_for(id, &e, &big).is_ok(), "collected: room again");
+    }
+
+    /// Nobody collects what a deleted session sent: it leaves the helper for a
+    /// file, and stays where none could be written.
+    #[test]
+    fn a_deleted_senders_undelivered_text_leaves_the_helper_only_once_kept() {
+        let id = "bq-heir";
+        let mut e = entry(Provider::Claude);
+        let theirs = Queued { sender_deleted: true, ..Queued::new(Some("bq-gone".into()), "its words".into()) };
+        e.undelivered = vec![theirs, Queued::new(Some("bq-here".into()), "others".into())];
+        lock().entries.insert(id.into(), e);
+        keep_with(id, &|_, _| false);
+        assert_eq!(lock().entries[id].undelivered, ["its words", "others"]);
+        keep_with(id, &|of, lost| {
+            assert_eq!((of, lost.len(), lost[0].text.as_str()), (id, 1, "its words"));
+            true
+        });
+        assert_eq!(lock().entries.remove(id).unwrap().undelivered, ["others"]);
+    }
+
+    /// Everything Luna wrote for nobody in `notes`.
+    fn left_in(notes: &std::path::Path) -> String {
+        let files = std::fs::read_dir(notes.join(crate::paths::id_file_name(""))).into_iter().flatten().flatten();
+        files.map(|f| std::fs::read_to_string(f.path()).unwrap()).collect()
+    }
+
+    /// Text still on its way when its sender is deleted goes to the helper all
+    /// the same; it goes to the file once a CLI that went first has it
+    /// undelivered.
+    #[test]
+    fn a_deleted_senders_text_is_kept_when_it_turns_out_undelivered_later() {
+        let id = "bq-late";
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("agents");
+        let mut e = entry(Provider::Claude);
+        claim(&mut e);
+        e.in_flight = vec![Queued::new(Some("bq-late-sender".into()), "read me later".into())];
+        e.queue = vec![Queued::new(Some("bq-late-sender".into()), "the next".into())];
+        lock().entries.insert(id.into(), e);
+        crate::agents::with_notes_at(&notes, || {
+            sender_gone("bq-late-sender");
+            assert_eq!((lock().entries[id].in_flight.len(), left_in(&notes)), (1, String::new()), "still on its way");
+            let mut next = String::new();
+            turn_over_with(id, Some(1), |_, text| {
+                next = text.into();
+                Ok(())
+            });
+            assert_eq!(next, "the next", "what waited goes to it");
+        });
+        assert!(lock().entries.remove(id).unwrap().undelivered.is_empty());
+        let left = left_in(&notes);
+        assert!(left.contains("read me later") && !left.contains("the next"), "{left}");
+    }
+
+    /// A send that goes in only after its sender is deleted is no different.
+    #[test]
+    fn text_sent_as_its_sender_is_deleted_is_kept_too() {
+        let (sender, id) = ("bq-leaving", "bq-stays");
+        let none = serde_json::json!({});
+        crate::agents::register(sender, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, none.clone());
+        crate::agents::register(id, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", Some(sender), false, none);
+        let mut e = entry(Provider::Claude);
+        claim(&mut e);
+        lock().entries.insert(id.into(), e);
+        let marked = |text: &str| lock().entries[id].queue.iter().find(|q| q.text.ends_with(text)).expect("queued").sender_deleted;
+        crate::agents::send(sender, id, "sent in time", false, None, true).unwrap();
+        assert!(!marked("sent in time"));
+        let stop = crate::agents::test_support::stop_at("send cleared", sender);
+        let sending = std::thread::spawn(move || drop(crate::agents::send(sender, id, "under way", false, None, true)));
+        stop.wait();
+        crate::agents::forget(sender);
+        stop.go();
+        sending.join().unwrap();
+        assert!(marked("sent in time") && marked("under way"));
+        lock().entries.remove(id);
+        crate::agents::forget(id);
+    }
+
+    /// A turn a core cut short goes on with what it had not taken in, whether
+    /// its sender is still there or not; the file has it once no turn will.
+    #[test]
+    fn a_helper_about_to_go_on_keeps_a_deleted_senders_text() {
+        let id = "bq-resumes";
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("agents");
+        let mut e = entry(Provider::Claude);
+        (e.cut_short, e.resumable) = (true, true);
+        e.undelivered = vec![Queued::new(Some("bq-resumes-sender".into()), "part of the task".into())];
+        lock().entries.insert(id.into(), e);
+        crate::agents::with_notes_at(&notes, || {
+            sender_gone("bq-resumes-sender");
+            assert_eq!(lock().entries[id].undelivered, ["part of the task"], "its next turn starts on it");
+            assert_eq!(left_in(&notes), "");
+            assert!(warn_interrupted(id, "automatic resume is off"));
+        });
+        assert!(lock().entries.remove(id).unwrap().undelivered.is_empty());
+        assert!(left_in(&notes).contains("part of the task"));
     }
 
     #[test]

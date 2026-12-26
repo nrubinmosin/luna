@@ -9,10 +9,10 @@ use crate::agents::notifier::system::SystemNews;
 use crate::agents::notifier::usage::QuotaTold;
 use crate::agents::owed::{Owed, Receipt, Requests};
 use crate::agents::spawn::{PlacesRefused, SpawnTaken};
-use crate::agents::teardown::{forget, Auto};
+use crate::agents::teardown::Auto;
 use crate::provider::Provider;
 use crate::throttle::now_ms;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 /// A session the agent layer knows: every one started with tools, and every
@@ -87,7 +87,7 @@ pub(super) struct Registry {
     /// Claude Code chats started again in a mode Luna left to their CLI, which
     /// may have restored another than its settings name, and that have not said
     /// yet which one it is: the bit of their launch gives no leave until then.
-    pub(super) unproven: std::collections::HashSet<String>,
+    pub(super) unproven: HashSet<String>,
     /// Spawns taken on and not yet seen through, by request id.
     pub(super) spawns: HashMap<u64, SpawnTaken>,
     /// What each helper was spawned to do, one line of it (`first_words`), by id.
@@ -122,6 +122,11 @@ pub(super) struct Registry {
     /// chat's, not only the known ones: a name may arrive before its session
     /// registers.
     pub(super) names: HashMap<String, String>,
+    /// Those of them whose name somebody gave: the person in the window or in
+    /// the CLI, or the caller that spawned it. Any other is made of what was
+    /// asked of the session, by Luna or by its CLI, and stays out of the log
+    /// (`label`).
+    pub(super) given: HashSet<String>,
     /// The window group each chat row sits in, 0-based, sent with the names:
     /// sessions the user put side by side in one group are the ones meant to
     /// work things out between them.
@@ -192,6 +197,18 @@ pub(super) struct Registry {
     /// Sessions refused a place on a line since its top chat was last told, by
     /// that chat (spawn/ `refused_a_place`): a line that rides with its notices.
     pub(super) places_refused: HashMap<String, PlacesRefused>,
+}
+
+impl Registry {
+    /// Names `id`, by a name somebody `given` it or one made for it.
+    pub(super) fn name(&mut self, id: &str, name: String, given: bool) {
+        self.names.insert(id.to_string(), name);
+        if given {
+            self.given.insert(id.to_string());
+        } else {
+            self.given.remove(id);
+        }
+    }
 }
 
 pub(super) fn reg() -> &'static Mutex<Registry> {
@@ -425,10 +442,10 @@ pub fn is_dev(id: &str) -> bool {
 }
 
 /// The frontend's name for a chat — set when it spawns one, ahead of the next
-/// `chat_names`.
-pub fn set_name(id: &str, name: &str) {
+/// `chat_names`; `given`, whether somebody chose it (`Registry::given`).
+pub fn set_name(id: &str, name: &str, given: bool) {
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
-    r.names.insert(id.to_string(), name.to_string());
+    r.name(id, name.to_string(), given);
 }
 
 /// A chat's name as the user sees it, if the frontend has sent one.
@@ -447,13 +464,41 @@ pub fn set_task_for_test(id: &str, task: &str) {
     reg().lock().unwrap_or_else(|e| e.into_inner()).tasks.insert(id.to_string(), task.to_string());
 }
 
-/// A session as the log names it: the id with the chat's name, which is what
-/// is left to go by once the session is deleted.
+/// A session as the log names it: the id with the name somebody gave the chat,
+/// which is what is left to go by once the session is deleted. The id alone
+/// where the name is made of what was asked of it (`Registry::given`): the log
+/// is what a person attaches to a report, and no word of a prompt goes there.
 pub fn label(id: &str) -> String {
+    let given = reg().lock().unwrap_or_else(|e| e.into_inner()).given.contains(id);
+    if given {
+        shown(id)
+    } else {
+        id.to_string()
+    }
+}
+
+/// A session as one who may see it is told of it, by whatever name it has:
+/// never for the log (`label`).
+pub fn shown(id: &str) -> String {
     match chat_name(id) {
         Some(name) => format!("{id} \"{name}\""),
         None => id.to_string(),
     }
+}
+
+/// Whether a chat's name is one somebody gave it (`Registry::given`).
+pub fn name_given(id: &str) -> bool {
+    reg().lock().unwrap_or_else(|e| e.into_inner()).given.contains(id)
+}
+
+/// What was said to somebody of sessions (`shown`, `named`), as the log has it:
+/// each by its id alone whose name nobody gave it.
+pub fn for_log(said: &str) -> String {
+    let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    let made = r.names.iter().filter(|(id, _)| said.contains(id.as_str()) && !r.given.contains(*id));
+    made.fold(said.to_string(), |said, (id, name)| {
+        said.replace(&format!("{id} \"{name}\""), id).replace(&format!("\"{}\" ({id})", name.trim()), id)
+    })
 }
 
 /// A bearer token: 160 bits from the OS's CSPRNG, as 40 hex characters.
@@ -984,8 +1029,13 @@ pub(super) fn authorize_send(caller: &str, target: &str) -> Result<Known, String
 
 /// Every chat's name and window group, sent whenever one changes: what
 /// `luna_session_list` calls the user's own chats and where it puts them, which
-/// the core otherwise knows only by id.
-pub fn chat_names(mut names: HashMap<String, String>, groups: Option<HashMap<String, u32>>) {
+/// the core otherwise knows only by id. `given`: those the person named
+/// (`Registry::given`); from a window that does not say, none. Answered among
+/// the keystrokes (corecmd.rs `in_order`), as the last names sent stand, so
+/// what takes files is left to a thread (`let_go`: the helpers' file, the
+/// agents' log).
+pub fn chat_names(mut names: HashMap<String, String>, groups: Option<HashMap<String, u32>>, given: Option<HashSet<String>>) {
+    let mut given = given.unwrap_or_default();
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
     // A row deleted while no core ran told nobody.
     let gone = gone_from_the_window(&r, &names);
@@ -994,17 +1044,28 @@ pub fn chat_names(mut names: HashMap<String, String>, groups: Option<HashMap<Str
     for (id, name) in &r.names {
         if !names.contains_key(id) && r.known.get(id).is_some_and(|k| k.settings["background"] == true) {
             names.insert(id.clone(), name.clone());
+            if r.given.contains(id) {
+                given.insert(id.clone());
+            }
         }
     }
     r.names = names;
+    r.given = given;
     if let Some(groups) = groups {
         r.groups = groups;
     }
     drop(r);
-    for id in gone {
-        crate::log::info("agents", &format!("{id} has no row any more; letting go of what the last core kept of it"));
-        forget(&id);
-        crate::activity::forget(&id);
+    if !gone.is_empty() {
+        std::thread::spawn(move || gone.iter().for_each(|id| let_go(id)));
+    }
+}
+
+/// Forgets a chat that was gone from the window, if it is so still: not one
+/// started meanwhile, nor one a later list names.
+fn let_go(id: &str) {
+    let still = |r: &Registry| r.known.get(id).is_some_and(|k| k.waiting) && !r.names.contains_key(id);
+    if crate::agents::teardown::forget_if(id, still) {
+        crate::log::info("agents", &format!("{id} has no row any more; let go of what the last core kept of it"));
     }
 }
 
@@ -1021,6 +1082,56 @@ pub(super) fn gone_from_the_window(r: &Registry, names: &HashMap<String, String>
 mod tests {
     use super::*;
     use crate::agents::teardown::forget;
+
+    /// Letting go of a chat with no row is one step with the look at whether it
+    /// is gone still: a start of the chat as it is made keeps all that is its
+    /// own, and one that came before it keeps everything.
+    #[test]
+    fn letting_go_of_a_row_leaves_a_chat_started_meanwhile() {
+        let start = |id: &str| register(id, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        let waits = |id: &str, waiting| reg().lock().unwrap().known.get_mut(id).unwrap().waiting = waiting;
+        let read = |id: &str| crate::agents::read::transcripts().lock().unwrap().contains_key(id);
+        for id in ["lg-gone", "lg-started", "lg-named"] {
+            start(id);
+            waits(id, true);
+            crate::agents::read::transcripts().lock().unwrap().insert(id.into(), "C:\\p\\last.jsonl".into());
+        }
+        reg().lock().unwrap().names.insert("lg-named".into(), "back".into());
+
+        // The chat starts as the look at it is made: all it has by the time
+        // the look is over is its own.
+        let mut starting = None;
+        let took = crate::agents::teardown::forget_if("lg-started", |r| {
+            let gone = r.known["lg-started"].waiting;
+            let (begun, begins) = std::sync::mpsc::channel();
+            starting = Some(std::thread::spawn(move || {
+                begun.send(()).unwrap();
+                let token = register("lg-started", Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+                crate::agents::read::transcripts().lock().unwrap().insert("lg-started".into(), "C:\\p\\next.jsonl".into());
+                crate::activity::not_known_for_test("lg-started");
+                token
+            }));
+            begins.recv().unwrap();
+            // Time enough for it to get in, were the lock let go after this.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            gone
+        });
+        let token = starting.unwrap().join().unwrap().expect("token");
+        assert!(took);
+        assert_eq!(caller_of(&token).as_deref(), Some("lg-started"), "the start's token is not the last core's to revoke");
+        assert!(read("lg-started") && crate::activity::turns_counted("lg-started").is_some(), "nor what it has made since");
+
+        for id in ["lg-gone", "lg-started", "lg-named"] {
+            let_go(id);
+        }
+        let known = |id: &str| reg().lock().unwrap().known.contains_key(id);
+        assert_eq!((known("lg-gone"), read("lg-gone")), (false, false));
+        assert!(known("lg-started") && known("lg-named") && read("lg-named"));
+        reg().lock().unwrap().names.remove("lg-named");
+        for id in ["lg-started", "lg-named"] {
+            forget(id);
+        }
+    }
 
     #[test]
     fn lineage_and_reach() {
@@ -1128,8 +1239,8 @@ mod tests {
         register("wr-orphan", Provider::Claude, "C:/p", account, None, false, background.clone());
         reg().lock().unwrap().known.get_mut("wr-orphan").unwrap().orphan = true;
         register("wr-alone", Provider::Codex, "C:/p", "C:/acc/openai/two", None, false, background);
-        set_name("wr-top", "Docs");
-        set_name("wr-lead", "Release lead");
+        set_name("wr-top", "Docs", true);
+        set_name("wr-lead", "Release lead", true);
         // The tool's gate for both verbs, with scope "all" where the caller may
         // say it, then the write's own check.
         let writes = |caller: &str, id: &str| -> Vec<Result<(), String>> {
@@ -1230,6 +1341,31 @@ mod tests {
         assert_eq!(parent_of("tp-kid"), None, "an orphan stays one");
         crate::background::remove("tp-kid");
         forget("tp-kid");
+    }
+
+    /// The log names a session by its id, and by a name only where somebody
+    /// gave it: one made of a prompt is that prompt's words.
+    #[test]
+    fn a_name_made_of_a_prompt_stays_out_of_the_log() {
+        use crate::agents::persist::{tie_back, ties_of};
+        use crate::agents::spawn::background::name_of;
+        let (id, account) = ("made-name", "C:\\acc\\anthropic\\one");
+        register(id, Provider::Claude, "C:\\p", account, None, false, serde_json::json!({}));
+        for (called, given) in [(None, false), (Some("  "), false), (Some(" Audit "), true)] {
+            let (name, by_caller) = name_of(called, "Plan the surprise party");
+            assert_eq!((name.contains("party"), by_caller), (!given, given), "{name}");
+            set_name(id, &name, by_caller);
+            assert!(shown(id).contains(&name), "whoever may see it is told its name");
+            assert_eq!(label(id).contains(&name), given, "{}", label(id));
+            let said = format!("{} is busy, as is {}", shown(id), named(&reg().lock().unwrap(), id));
+            assert_eq!(for_log(&said).contains(&name), given, "{}", for_log(&said));
+            // A core that takes the helper up knows it as well.
+            let ties = serde_json::from_value(serde_json::to_value(ties_of(id).unwrap()).unwrap()).unwrap();
+            forget(id);
+            tie_back(id, Provider::Claude, "C:\\p", account, ties);
+            assert_eq!((shown(id).contains(&name), label(id).contains(&name)), (true, given));
+        }
+        forget(id);
     }
 
     #[test]

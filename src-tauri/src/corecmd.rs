@@ -19,6 +19,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod folders;
 mod guest_file;
@@ -302,22 +303,24 @@ macro_rules! call {
 
 /// Answers one command. Blocks for as long as the command takes; the core
 /// runs each on a thread of its own, keystrokes and the few that must keep
-/// their order excepted (`in_order`).
+/// their order excepted (`in_order`, `in_turn`).
 pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
-    dispatch_as(cmd, args, None, crate::agents::update_call_offs(), None)
+    dispatch_as(cmd, args, None, crate::agents::update_call_offs(), None, &AtomicBool::new(true))
 }
 
 /// `dispatch`, asked on a connection from the window process `asker`
 /// (coreproc.rs `requests`): an update's stop it starts makes it the
 /// update's asker (`agents::freeze_for_update`). `call_offs`: the update's
 /// call offs counted as the request was read, which an update's stop is
-/// held to (`agents::freeze_for_update`).
+/// held to (`agents::freeze_for_update`). `open`: whether that connection
+/// still stands, for what must not be done for a window that is gone.
 pub fn dispatch_as(
     cmd: &str,
     args: Value,
     asker: Option<crate::agents::Window>,
     call_offs: u64,
     guest_ui: Option<crate::pty::GuestUi>,
+    open: &AtomicBool,
 ) -> Result<Value, String> {
     use crate::{account_settings, accounts, agents, power, pty};
     use luna_window::account_hooks::{Change, Effects, HookFile, Place};
@@ -391,8 +394,11 @@ pub fn dispatch_as(
         "background_transcript" => call!(res args, crate::background::background_transcript,
             id: String, since: Option<u64>, file: Option<String>),
         "chat_names" => call!(ok args, agents::chat_names,
-            names: HashMap<String, String>, groups: Option<HashMap<String, u32>>),
-        "account_usage" => call!(ok args, agents::account_usage, usage: HashMap<String, Value>, sender: Option<String>, seq: Option<u64>),
+            names: HashMap<String, String>, groups: Option<HashMap<String, u32>>, given: Option<std::collections::HashSet<String>>),
+        "account_usage" => {
+            let account_usage = |usage, sender, seq| agents::account_usage(usage, sender, seq, || open.load(Ordering::SeqCst));
+            call!(ok args, account_usage, usage: HashMap<String, Value>, sender: Option<String>, seq: Option<u64>)
+        }
         "power_state" => call!(ok args, power::power_state),
         "set_keep_awake" => call!(res args, power::set_keep_awake, on: bool),
         "arm_power_off" => call!(res args, power::arm_power_off, action: String, quiet_s: u64, drain: Option<bool>),
@@ -714,11 +720,23 @@ fn limits<T: Serialize>(a: Value, fetch: fn(&str, bool) -> Result<T, String>) ->
 }
 
 /// Calls answered on the connection's own thread, one after another, in the
-/// order they came: what the window asks them for depends on that order (a
-/// reattach reads the modes after the session it ensured), and each takes no
-/// time. Keystrokes, resizes and the theme, sent unanswered, run there too.
+/// order they came. Only those whose order counts and nothing else tells: a
+/// reattach reads the modes after the session it ensured, and the names sent
+/// last are the ones that stand. Keystrokes, resizes and the theme, sent
+/// unanswered, run there too, so none of these may wait for a file, a folder
+/// or the settings (`in_turn`).
 pub fn in_order(cmd: &str) -> bool {
-    matches!(cmd, "session_modes" | "chat_names" | "account_usage" | "power_state")
+    matches!(cmd, "session_modes" | "chat_names")
+}
+
+/// Calls of which one runs at a time and only the newest waits, on a thread
+/// beside the keys (coreproc.rs `InTurn`): each says all there is to say, and
+/// may wait for the disk. `account_usage` lists the account folders and may
+/// write the settings. `power_state` waits for the disk too, but has a thread
+/// for each call, as most have: the window orders the states by their revision,
+/// and a listing that hangs must not keep the rule from it.
+pub fn in_turn(cmd: &str) -> bool {
+    cmd == "account_usage"
 }
 
 #[cfg(test)]
@@ -969,6 +987,16 @@ mod tests {
         }
     }
 
+    /// What may wait for a file or a folder is answered beside the keys.
+    #[test]
+    fn a_call_that_may_wait_for_the_disk_is_not_answered_among_the_keys() {
+        for cmd in ["account_usage", "power_state"] {
+            assert_eq!(lane(cmd), Some(Lane::Call));
+            assert!(!in_order(cmd), "{cmd} would hold up the keys");
+        }
+        assert!(in_turn("account_usage") && !in_turn("power_state"), "one that hangs would hold the other");
+    }
+
     #[test]
     fn arguments_arrive_as_the_page_names_them() {
         // A session that is not there, asked for in the page's own words:
@@ -987,7 +1015,8 @@ mod tests {
         for (cmd, _) in COMMANDS {
             let guest_only = matches!(*cmd, "project_folder_create" | "read_guest_text_file" | "guest_text_file_modified");
             let guest_ui = guest_only.then(crate::pty::GuestUi::default);
-            let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
+            let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui, &AtomicBool::new(true))
+                .unwrap_err();
             if *cmd == luna_window::guest_attachment::COMMAND {
                 assert_eq!(err, ATTACHMENT_NEEDS_GUEST_UI);
             } else {
@@ -1015,7 +1044,7 @@ mod tests {
         let answer = json!({ "id": "0".repeat(32), "allow": true });
         assert!(dispatch("helper_approval_answer", answer.clone()).unwrap_err().contains("window connection"));
         let window = Some(crate::agents::Window::of(std::process::id()));
-        let e = dispatch_as("helper_approval_answer", answer, window, 0, None).unwrap_err();
+        let e = dispatch_as("helper_approval_answer", answer, window, 0, None, &AtomicBool::new(true)).unwrap_err();
         assert!(e.contains("no longer open"), "a request nobody made: {e}");
     }
 

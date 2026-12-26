@@ -111,6 +111,9 @@ pub struct Make {
     /// The Codex project shown and approved in the dialog.
     pub codex_trust: Option<ProjectTrust>,
     pub name: Option<String>,
+    /// Where `name` is from: the person or, for a helper opened as a chat,
+    /// the agent that named it; else its prompt.
+    pub name_source: NameSource,
     /// A helper opened as a chat keeps the id its transcript and Luna's log
     /// know it by.
     pub id: Option<String>,
@@ -135,6 +138,7 @@ impl Make {
             trust: false,
             codex_trust: None,
             name: None,
+            name_source: NameSource::User,
             id: None,
             from_helper: false,
             in_worktree: None,
@@ -175,7 +179,7 @@ fn build(make: &Make, ws: &Workspace, cx: &App) -> Chat {
     let mut chat = Chat {
         id: make.id.clone().unwrap_or_else(|| new_id("c", n)),
         name: name.map_or_else(|| format!("chat {n}"), str::to_owned),
-        name_source: name.map(|_| NameSource::User),
+        name_source: name.map(|_| make.name_source),
         status: Status::Resting,
         question_told: None,
         provider: make.account.provider,

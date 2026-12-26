@@ -4,7 +4,7 @@ mod context;
 pub(crate) mod keys;
 mod watchdog;
 
-pub(crate) use context::cpu_tick;
+pub(crate) use context::{awake_ms, cpu_tick, sleep_gap_ms};
 pub(crate) use watchdog::watch_window;
 
 use jiff::Timestamp;

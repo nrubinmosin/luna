@@ -1,6 +1,6 @@
-FROM rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a AS tls
-FROM docker:cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 AS plugins
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS tls
+FROM docker:29.10.2-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS plugins
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # The slim base has no CA bundle until APT installs it. Borrow the pinned
 # toolchain image's bundle just for HTTPS bootstrap. APT verifies Debian's
@@ -9,8 +9,8 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/bootstrap-ca.crt \
     --mount=type=bind,source=inrelease.sha256,target=/tmp/inrelease.sha256 \
     sed -i \
-    -e 's|http://deb.debian.org/debian-security|https://snapshot.debian.org/archive/debian-security/20261209T000000Z/|' \
-    -e 's|http://deb.debian.org/debian|https://snapshot.debian.org/archive/debian/20261209T000000Z/|' \
+    -e 's|http://deb.debian.org/debian-security|https://snapshot.debian.org/archive/debian-security/20261226T000000Z/|' \
+    -e 's|http://deb.debian.org/debian|https://snapshot.debian.org/archive/debian/20261226T000000Z/|' \
     /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt -o Acquire::Check-Valid-Until=false update --error-on=any \
     && (cd /var/lib/apt/lists && sha256sum --strict -c /tmp/inrelease.sha256) \

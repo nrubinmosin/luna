@@ -12,6 +12,10 @@ pub(crate) struct Holder {
     pub reason: String,
     pub processes: Vec<String>,
     pub waiting: bool,
+    /// Its name and reason are words of This PC's Luna, not a guest's: only
+    /// those go into the log (rule.rs `blockers`). Not sent.
+    #[serde(skip)]
+    pub ours: bool,
 }
 
 impl Holder {
@@ -79,6 +83,7 @@ impl Pulse {
                 target: name.into(),
                 name: "Other sessions".into(),
                 reason: format!("{} active", self.active as usize - self.holders.len()),
+                ours: true,
                 ..Default::default()
             });
         }
@@ -90,7 +95,8 @@ impl Pulse {
 
 pub(crate) fn hold(summary: &mut Summary, target: &str, reason: &str) {
     summary.busy += 1;
-    summary.remote.push(Holder { target: target.into(), name: "Environment".into(), reason: reason.into(), ..Default::default() });
+    let holder = Holder { target: target.into(), name: "Environment".into(), reason: reason.into(), ours: true, ..Default::default() };
+    summary.remote.push(holder);
 }
 
 pub(crate) fn combined(mut board: Summary) -> Summary {
@@ -199,6 +205,7 @@ impl Peer {
                 reason: bounded(&s.why()),
                 processes: names.iter().take(2).map(|s| bounded(s)).collect(),
                 waiting: s.life.phase == crate::activity::Phase::Asking,
+                ours: false,
             });
         }
         pulse.pending = crate::starts::pending() as u32

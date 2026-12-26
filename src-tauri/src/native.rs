@@ -220,12 +220,23 @@ impl Host for NativeHost {
         }
     }
 
-    fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
+    fn route_output(&self, session: &str, sink: Arc<dyn OutputSink>) {
         match &self.guest {
             Some(guest) => guest.outputs.route(session, sink),
             None => {
                 if let Some(outputs) = environments::native_outputs() {
                     outputs.route(session, sink);
+                }
+            }
+        }
+    }
+
+    fn unroute_output(&self, session: &str, sink: &Arc<dyn OutputSink>) {
+        match &self.guest {
+            Some(guest) => guest.outputs.unroute(session, sink),
+            None => {
+                if let Some(outputs) = environments::native_outputs() {
+                    outputs.unroute(session, sink);
                 }
             }
         }
@@ -414,13 +425,22 @@ impl Outputs {
         Self { budget: inbox.output_budget(&target), target, sinks: Mutex::default() }
     }
 
-    fn route(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
+    fn route(&self, session: &str, sink: Arc<dyn OutputSink>) {
         let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
-        let key = Qualified(self.target.clone(), session.to_owned());
-        match sink {
-            Some(sink) => sinks.insert(key, sink),
-            None => sinks.remove(&key),
-        };
+        sinks.insert(Qualified(self.target.clone(), session.to_owned()), sink);
+    }
+
+    /// Lets `session`'s route go while it still leads to `sink`: another may
+    /// have taken its place.
+    fn unroute(&self, session: &str, sink: &Arc<dyn OutputSink>) {
+        self.forget(&Qualified(self.target.clone(), session.to_owned()), sink);
+    }
+
+    fn forget(&self, key: &Qualified<String>, sink: &Arc<dyn OutputSink>) {
+        let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+        if sinks.get(key).is_some_and(|s| Arc::ptr_eq(s, sink)) {
+            sinks.remove(key);
+        }
     }
 
     #[cfg(test)]
@@ -449,10 +469,7 @@ impl Outputs {
         use luna_window::diagnostics::keys;
         let timing = keys::tracking().then(|| keys::Arrival { timing: keys::Timing::from_payload(payload), at: keys::now_us() });
         if !sink.metered_timed(data.as_bytes(), offset, origin.revision, Some(charge), timing) {
-            let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
-            if sinks.get(&key).is_some_and(|s| Arc::ptr_eq(s, &sink)) {
-                sinks.remove(&key);
-            }
+            self.forget(&key, &sink);
         }
     }
 }
@@ -992,8 +1009,27 @@ fn is_teardown_noise(message: &str) -> bool {
         && (message.starts_with("handling resize for window ") || message.starts_with("handling move for window "))
 }
 
-/// gpui's and the window's own warnings and errors, into Luna's log.
+/// gpui's and the window's own warnings and errors, into Luna's log, and the
+/// window's information too: its refusals are that. The information of gpui and
+/// the crates under it stays out.
 struct ToLunaLog;
+
+fn bridged(level: log_facade::Level, target: &str) -> bool {
+    level <= log_facade::Level::Warn
+        || (level == log_facade::Level::Info && (target == "luna_window" || target.starts_with("luna_window::")))
+}
+
+#[test]
+fn only_the_windows_own_information_is_bridged() {
+    use log_facade::Level::{Debug, Info, Warn};
+    assert!(bridged(Warn, "gpui"));
+    assert!(bridged(Info, "luna_window::panels"));
+    assert!(!bridged(Info, "gpui_platform_windows::events"));
+    assert!(!bridged(Info, "gpui_renderer_d3d11::directx_renderer"));
+    assert!(!bridged(Info, ""));
+    assert!(!bridged(Info, "luna_window_other"));
+    assert!(!bridged(Debug, "luna_window::term::parser"));
+}
 
 // GPUI's Windows GetCursorPos call requires the input desktop. A locked
 // workstation or secure desktop may deny access until input returns.
@@ -1014,7 +1050,7 @@ fn cursor_filter_only_matches_access_denied_from_gpui() {
 
 impl log_facade::Log for ToLunaLog {
     fn enabled(&self, metadata: &log_facade::Metadata) -> bool {
-        metadata.level() <= log_facade::Level::Warn
+        bridged(metadata.level(), metadata.target())
     }
 
     fn log(&self, record: &log_facade::Record) {
@@ -1035,7 +1071,8 @@ impl log_facade::Log for ToLunaLog {
         };
         match record.level() {
             log_facade::Level::Error => crate::log::error("window", &message),
-            _ => crate::log::warn("window", &message),
+            log_facade::Level::Warn => crate::log::warn("window", &message),
+            _ => crate::log::info("window", &message),
         }
     }
 
@@ -1049,9 +1086,10 @@ impl log_facade::Log for ToLunaLog {
 /// compile): nothing was started then (lib.rs `run`). On macOS that never
 /// comes back: gpui ends the process.
 pub(crate) fn run() -> Result<(), String> {
+    crate::log::start_queue();
     crate::diagnostics::start(true);
     if log_facade::set_boxed_logger(Box::new(ToLunaLog)).is_ok() {
-        log_facade::set_max_level(log_facade::LevelFilter::Warn);
+        log_facade::set_max_level(log_facade::LevelFilter::Info);
     }
     let (mailbox, inbox) = luna_window::mailbox();
     // The build stamp as well as the version: test builds between two
@@ -1097,9 +1135,10 @@ pub(crate) fn run() -> Result<(), String> {
             // it; the session's end drained every writer in its hook. Either
             // way the list is tried once more (the window's own flush just
             // now may have handed over a last change), and the log is where
-            // a failure can still be said.
+            // a failure can still be said. At the session's end it has what
+            // that end has left of its time.
             if crate::sysmenu::session_ending() {
-                if let Err(why) = environments::flush_workspaces(CHATS_DRAIN) {
+                if let Err(why) = environments::flush_workspaces(crate::lifecycle::left(crate::lifecycle::deadline())) {
                     crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
                 }
             } else {
@@ -1120,6 +1159,8 @@ pub(crate) fn run() -> Result<(), String> {
             crate::emit::stop();
             crate::power::clear();
             watch.borrow_mut().take();
+            // On macOS gpui ends the process from here.
+            crate::log::flush();
         }),
     };
     // `mailbox` lives as long as the window: dropping the last one would end
@@ -1518,8 +1559,8 @@ mod tests {
         let guest = Outputs::new(&mailbox, Target::Docker(crate::environments::EnvironmentId::try_from("b".repeat(32)).unwrap()));
         let pane = || Arc::new(Pane(Mutex::default(), true, Mutex::default()));
         let (local, other) = (pane(), pane());
-        native.route("same", Some(local.clone()));
-        guest.route("same", Some(other.clone()));
+        native.route("same", local.clone());
+        guest.route("same", other.clone());
         let output = json!({"id":"same","data":"x"});
         native.feed(&output);
         assert!(local.0.lock().unwrap().is_empty());
@@ -1540,12 +1581,12 @@ mod tests {
         assert!(!luna_window::event::wants(luna_window::event::PTY_OUTPUT), "PTY output bypasses the inbox");
         let outputs = Outputs::default();
         let (a, b) = (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), false, Mutex::default())));
-        outputs.route("a", Some(a.clone()));
+        outputs.route("a", a.clone());
         let other =
             Binding { target: Target::Docker(crate::environments::EnvironmentId::try_from("b".repeat(32)).unwrap()), ..Default::default() };
         outputs.feed_at(&json!({"id":"a","data":"wrong target"}), &other);
         assert!(a.0.lock().unwrap().is_empty());
-        outputs.route("b", Some(b.clone()));
+        outputs.route("b", b.clone());
         assert!(outputs.any());
         outputs.feed(&json!({ "id": "a", "data": "hello ", "offset": 0 }));
         outputs.feed(&json!({ "id": "c", "data": "nobody's" }));
@@ -1557,9 +1598,29 @@ mod tests {
         outputs.feed(&json!({ "id": "b", "data": "x" }));
         outputs.feed(&json!({ "id": "b", "data": "y" }));
         assert_eq!(*b.0.lock().unwrap(), b"x");
-        outputs.route("a", None);
+        outputs.unroute("a", &sink_of(&a));
         outputs.feed(&json!({ "id": "a", "data": "!" }));
         assert_eq!(*a.0.lock().unwrap(), b"hello world");
+        assert!(!outputs.any());
+    }
+
+    fn sink_of(pane: &Arc<Pane>) -> Arc<dyn OutputSink> {
+        pane.clone()
+    }
+
+    /// A pane that goes lets go of its own route, without waiting for output,
+    /// and never of the one a later pane of its session took.
+    #[test]
+    fn an_old_pane_cannot_take_its_replacements_route() {
+        let outputs = Outputs::default();
+        let (old, new) =
+            (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), true, Mutex::default())));
+        outputs.route("a", old.clone());
+        outputs.route("a", new.clone());
+        outputs.unroute("a", &sink_of(&old));
+        outputs.feed(&json!({ "id": "a", "data": "x" }));
+        assert_eq!(*new.0.lock().unwrap(), b"x");
+        outputs.unroute("a", &sink_of(&new));
         assert!(!outputs.any());
     }
 
@@ -1701,7 +1762,8 @@ mod tests {
             ("elevated", Seen::Elevated),
         ] {
             for (core, error) in [(None, None), (Some(core.clone()), Some("why".to_string()))] {
-                let sent = crate::corelink::LinkState { state, core: core.clone(), error: error.clone(), revision: 9 };
+                let sent =
+                    crate::corelink::LinkState { state, core: core.clone(), error: error.clone(), revision: 9, ..Default::default() };
                 let got: CoreState = serde_json::from_value(serde_json::to_value(&sent).unwrap()).unwrap();
                 assert_eq!(got.state, seen);
                 assert_eq!(got.error, error);

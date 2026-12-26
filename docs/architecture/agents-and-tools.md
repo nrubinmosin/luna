@@ -31,7 +31,9 @@ unrestricted from every other.
 | `agents/owed.rs` | answers owed (`Owed`), `hand_over` and its undo |
 | `agents/ask.rs` | what a session waits on (`ask_of`), screen recognition of dialogs |
 | `agents/read.rs`, `agents/said.rs` | transcripts and rollouts read with a byte cursor; what a session said and how a result puts it (`reply_of`, `report_of`) |
+| `agents/stretch.rs` | how much one read of a conversation takes and where it stops ([below](#reading-a-conversation-of-any-length)) |
 | `agents/lost.rs` | what never reached a helper |
+| `agents/keep.rs` | the room that copies of what sessions said may take on disk |
 | `agents/admission.rs` | Luna's own admission of text and folders (`reaches_luna`, `command_reach`, `plain_text`) |
 | `agents/delivery.rs` | `luna_session_send`, typing into a chat's terminal (`TypingInto`, `type_text`, the draft put aside) |
 | `agents/held.rs` | text held for a person's draft (`hold`, `deliver_held`; past 16 MB held for one chat a send is refused, saying why) and text a core went in the middle of typing (`reconcile_held`) |
@@ -649,7 +651,8 @@ person's. `send` into a session on a blocking dialog refuses.
   then for the turn it starts, not the `afterTurn` given (`Owed::late`); a session
   that exits first is announced as such (`Owed::lost`).
 - The window sends chat names and boards as `chat_names` when they change and
-  when it joins a new core. `luna_session_list` uses them.
+  when it joins a new core. `luna_session_list` uses them; the log has only those
+  a person chose (`given`).
 - Session get returns `task` and on request `Signs` (turn start, last activity, model, `context` via
   `Context::of`), `leftRunning`, `deletesInMin` and `settings`. Codex's model is
   the rollout's `turn_context` of a turn its model actually answered.
@@ -665,7 +668,10 @@ person's. `send` into a session on a blocking dialog refuses.
   unless the window says it was just made (`made`: made again at its name,
   it keeps nothing of the last one's) or it is no longer an account (the
   accounts listed as the send is taken; where they cannot be read, none left
-  out is kept).
+  out is kept). An account whose usage was refused is sent with `old: true`,
+  which a reading held over it takes too: `luna_account_list` passes it on, a
+  choice from a list says `(old)` after such a figure, and a quota notice
+  `old figure`.
 
 ## Debts: what a caller is owed
 
@@ -1054,6 +1060,33 @@ summaries) and `<synthetic>` replies are not messages (`message_of`). A turn cut
 short hands over what it said before. A Claude Code transcript is looked for
 under the registry's cwd, then in every project folder (`located_transcript`);
 none is `transcriptMissing`, not "no reply".
+
+## Reading a conversation of any length
+
+A transcript grows for months, so no read of one holds more than a part of it
+(`agents/stretch.rs`). Both providers' readers (`messages_some`) stop at so
+many bytes or messages (`Most`) and hand back the cursor there (`Stretch`).
+
+- A page of `luna_message_list` keeps what one result may carry and counts the
+  rest a megabyte at a time (`read.rs` `counted`, `newest`, `past`).
+- A page of a Codex rollout that ends inside a turn looks ahead for the turn's
+  end, which may be all that says a message of the page was the answer
+  (`look_ahead`; a reader of answers alone, `heard_from`, gets it again as the
+  answer from the end itself). The turn itself is kept for the read that goes on there
+  (`codex/session/read.rs` `TurnSoFar`, the last 256 cursors): a steer is still
+  one, and an end that repeats an answer handed over adds nothing. For any other
+  cursor the turn is looked for in the file, as far back as it began
+  (`said_before`).
+- What a session said since a question (`said.rs` `recent`) holds the newest
+  8 to 16 MB of its words. What came before is only a place in the transcript
+  (`Said::earlier`), and the answer's file takes it from there as it is written
+  (`answer_file_of`): the file has the whole answer, whatever its length. Of the
+  prompts let go, the newest 512 keep their first 4,096 characters, to tell
+  which request a reply is to.
+- One line is held up to 64 MB (`pty/probe.rs` `RECORD_MAX`), more than either
+  provider's API takes in one request. A longer one is passed over, the log says
+  where, and the reader is told: `passedOver` in a wait, read or report, and a
+  line at the end of the answer file.
 
 ## autoDelete and history
 

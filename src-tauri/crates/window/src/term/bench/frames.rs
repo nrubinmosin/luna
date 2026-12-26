@@ -2,7 +2,7 @@
 //! (load.rs): its own cycles (`QueryThreadCycleTime`, so what else the PC
 //! runs does not count), each charged to the one part it is in. Marked from
 //! root.rs (a frame begins), mod.rs and element.rs (the terminal's parts) and
-//! the patched gpui-pre-windows' draw observer (upload, present, the frame's
+//! the patched gpui_platform_windows' draw observer (upload, present, the frame's
 //! end). Off, a mark is one thread-local read; the app's exe has none.
 
 use std::cell::RefCell;
@@ -147,7 +147,7 @@ impl Drop for Guard {
     }
 }
 
-/// The draw observer's word (`gpui_windows::observe_draws`).
+/// The draw observer's word (`gpui_platform_windows::observe_draws`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn drawing(present: bool, enter: bool) {
     with(|r| match (present, enter) {

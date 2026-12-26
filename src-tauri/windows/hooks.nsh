@@ -690,28 +690,22 @@ FunctionEnd
 
 ; Whether this install's data is in %LOCALAPPDATA%\rm-luna rather than in
 ; the install folder, $LunaLocalData 1: as Luna decides it (paths.rs
-; `data_dir`), by whether the install folder takes a file. Where it does,
-; that folder is another Luna's (an install there, a portable copy's), and
-; is left alone; where it does not, it still may be, and
-; un.LunaLocalDataIsOurs asks for the proof.
+; `data_dir`), by whether the install folder takes a file. Asked by the right
+; to add one, with none made (paths.rs `takes_files`): one of a name somebody
+; can foretell may be theirs, or a link of theirs to a file that is then
+; emptied. Where it does, %LOCALAPPDATA%\rm-luna is another Luna's (an install
+; there, a portable copy's), and is left alone; where it does not, it still may
+; be, and un.LunaLocalDataIsOurs asks for the proof.
 Var LunaLocalData
 Function un.LunaDataIsLocal
   Push $0
-  Push $1
   StrCpy $LunaLocalData 1
-  ; Named for this run, as Luna's own probe is for its process: a file left
-  ; by an earlier one, read-only say, cannot decide this one.
-  System::Call 'kernel32::GetCurrentProcessId() i .r1'
-  ClearErrors
-  FileOpen $0 "$INSTDIR\.luna-write-probe-$1" w
-  ${IfNot} ${Errors}
-    FileClose $0
+  ; FILE_ADD_FILE on the folder, shared with everyone.
+  System::Call 'kernel32::CreateFileW(w d, i 0x2, i 7, p 0, i 3, i 0x02000000, p 0) p .r0'
+  ${If} $0 P<> -1
+    System::Call 'kernel32::CloseHandle(p r0)'
     StrCpy $LunaLocalData 0
-    ; Decided already: a probe that will not go only stays behind.
-    Delete "$INSTDIR\.luna-write-probe-$1"
-    ClearErrors
   ${EndIf}
-  Pop $1
   Pop $0
 FunctionEnd
 

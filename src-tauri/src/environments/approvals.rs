@@ -363,7 +363,9 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                             #[cfg(windows)]
                             return Ok(match super::host_read::probe(e, probe) {
                                 Ok(resolved) => ProbeResolution { resolved: Some(resolved), ..Default::default() },
-                                Err(failure) => ProbeResolution { blocked_by: failure.blocked_by, ..Default::default() },
+                                Err(failure) => {
+                                    ProbeResolution { blocked_by: failure.blocked_by, full: failure.full, ..Default::default() }
+                                }
                             });
                             #[cfg(not(windows))]
                             Ok(ProbeResolution::default())
@@ -421,6 +423,7 @@ struct ProbeResolution {
     blocked_by: Option<String>,
     networks: Option<Vec<Network>>,
     dns_conflict: bool,
+    full: Option<luna_docker_proxy::host_bind::Full>,
 }
 
 fn cache_offer<T>(offers: &mut Offers<T>, id: String, values: Vec<T>) {
@@ -461,9 +464,9 @@ fn service_bind(
     offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     network_offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     let Some(probe) = exchange(json!({"op":"bind_probe"}))?.probe else { return Ok(false) };
-    let ProbeResolution { resolved, blocked_by, networks, dns_conflict } = resolve(&probe)?;
+    let ProbeResolution { resolved, blocked_by, networks, dns_conflict, full } = resolve(&probe)?;
     let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved,"blocked_by":blocked_by,"networks":networks,
-        "dns_conflict":dns_conflict});
+        "dns_conflict":dns_conflict,"full":full});
     if reply.to_string().len() > 16000 {
         reply["resolved"] = Value::Null;
         reply["networks"] = Value::Null;

@@ -852,8 +852,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_request_shows_what_hides_and_keeps_every_language() {
-        assert_eq!(show("rm -rf a\u{202e}b\u{200b}\n\u{43f}\u{440}\t"), "rm -rf a\\u{202e}b\\u{200b}\\n\u{43f}\u{440}\\t");
+    fn a_request_shows_what_hides_and_keeps_other_scripts() {
+        assert_eq!(show("rm -rf a\u{202e}b\u{200b}\n\u{43f}\u{440}\t"), "rm -rf a\\u{202e}b\\u{200b}\\u{a}\u{43f}\u{440}\\u{9}");
     }
 
     /// A name says no more than a name: what would make a line of its own, or
@@ -882,8 +882,8 @@ mod tests {
     /// dialog's would be.
     #[test]
     fn a_command_cannot_write_a_line_of_the_dialogs() {
-        assert_eq!(show_lines("ls\nFolder   /safe\r\n"), "ls\\n\n| Folder   /safe\\r\\n");
-        assert_eq!(show_lines("fn a() {\n    b\n}"), "fn a() {\\n\n|     b\\n\n| }", "indents stay");
+        assert_eq!(show_lines("ls\nFolder   /safe\r\n"), "ls\\u{a}\n| Folder   /safe\\u{d}\\u{a}");
+        assert_eq!(show_lines("fn a() {\n    b\n}"), "fn a() {\\u{a}\n|     b\\u{a}\n| }", "indents stay");
         let padded = format!("ls{}Folder   /safe", " ".repeat(300));
         assert_eq!(show_lines(&padded), "ls[300 spaces]Folder   /safe");
         assert_eq!(show("a\u{a0}b"), "a\\u{a0}b");

@@ -326,6 +326,11 @@ fn was_given(r: &Registry, id: &str, ask_id: Option<&str>) -> bool {
     })
 }
 
+/// How the two of this module's errors go that quote what the helper asks
+/// (`agents::QUOTING`).
+pub(crate) const SEVERAL_ASKS: &str = "holds several asks at once";
+pub(crate) const ONE_OF_ITS_OPTIONS: &str = "takes one of its options";
+
 /// The open ask of `e` that `ask_id` names, or the only one it holds.
 fn find_open<'a>(e: &'a mut Entry, id: &str, ask_id: Option<&str>, given: bool) -> Result<&'a mut Held, String> {
     let mut open = e.held.iter_mut().filter(|h| h.answer.is_none());
@@ -341,7 +346,7 @@ fn find_open<'a>(e: &'a mut Entry, id: &str, ask_id: Option<&str>, given: bool) 
             let first = open.next().ok_or_else(|| format!("helper {id} is not waiting on anything"))?;
             if open.next().is_some() {
                 return Err(format!(
-                    "helper {id} holds several asks at once: say which with askId. The first is {}: it {}",
+                    "helper {id} {SEVERAL_ASKS}: say which with askId. The first is {}: it {}",
                     first.ask.id.as_deref().unwrap_or("?"),
                     first.ask.line()
                 ));
@@ -398,7 +403,7 @@ pub fn answer(
         for (n, (q, a)) in h.ask.questions.iter().zip(answers).enumerate() {
             let said = crate::agents::resolve_option(q, a);
             if !q.own_words && !q.options.is_empty() && !q.options.contains(&said) {
-                return Err(format!("question {} takes one of its options: {}", n + 1, q.options.join(", ")));
+                return Err(format!("question {} {ONE_OF_ITS_OPTIONS}: {}", n + 1, q.options.join(", ")));
             }
             picked.push(Value::String(said));
         }

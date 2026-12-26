@@ -12,6 +12,7 @@
 
 use crate::term::paste::Provider;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// The boards, fixed: I to V.
 pub const BOARDS: usize = 5;
@@ -169,6 +170,14 @@ pub struct Chat {
     pub adopt: Option<SessionStart>,
 }
 
+impl Chat {
+    /// Its name where the person gave it one, in Luna or with `/rename`. Any
+    /// other is made of what they asked, by Luna or by the CLI: not for the log.
+    pub fn given_name(&self) -> Option<&str> {
+        matches!(self.name_source, Some(NameSource::User | NameSource::Rename)).then_some(self.name.as_str())
+    }
+}
+
 /// One start of a session: its generation, by the mark of the core that gave
 /// it (pty `Start`), which a later core never repeats.
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -185,6 +194,18 @@ impl Chat {
             Provider::Claude => self.model.as_deref().unwrap_or("Claude Code default"),
             Provider::Codex => self.model.as_deref().or(self.model_seen.as_deref()).unwrap_or("Codex default"),
         }
+    }
+
+    /// Names it from `source`, where its name may still be replaced from
+    /// there; true when it changed.
+    pub fn set_name(&mut self, name: &str, source: NameSource) -> bool {
+        let name = name.trim();
+        if name.is_empty() || !may_rename(self.name_source, source) || (self.name == name && self.name_source == Some(source)) {
+            return false;
+        }
+        self.name = name.to_owned();
+        self.name_source = Some(source);
+        true
     }
 }
 
@@ -468,6 +489,14 @@ pub enum Peek {
 pub enum Placed {
     Pane(usize),
     Peek,
+}
+
+/// Where a chat is listed, as `WindowState::places_by_id` found it: good
+/// until a chat is added, moved or taken off the list.
+#[derive(Clone, Copy, Debug)]
+pub struct Listed {
+    folder: usize,
+    chat: usize,
 }
 
 /// Everything the window keeps, and what it holds only for this run.
@@ -842,9 +871,9 @@ impl WindowState {
     /// or version to tell 0.20.0's from an older import's or a Bypass chosen
     /// on purpose, so every such chat moves; a list imported from 0.19 by
     /// this build starts moved, untouched. Done once: a Bypass chosen again
-    /// afterwards stays. The chats moved, by id and name; None where it was
+    /// afterwards stays. The chats moved, by id and `given_name`; None where it was
     /// done already.
-    pub fn move_codex_bypass(&mut self) -> Option<Vec<(String, String)>> {
+    pub fn move_codex_bypass(&mut self) -> Option<Vec<(String, Option<String>)>> {
         if self.codex_bypass_moved {
             return None;
         }
@@ -854,16 +883,17 @@ impl WindowState {
             if c.provider == Provider::Codex && c.approval.as_deref() == Some("never") && c.sandbox.as_deref() == Some("danger-full-access")
             {
                 (c.approval, c.sandbox) = (None, None);
-                moved.push((c.id.clone(), c.name.clone()));
+                moved.push((c.id.clone(), c.given_name().map(str::to_owned)));
             }
         }
         Some(moved)
     }
 
     /// The log's line for one chat `move_codex_bypass` moved.
-    pub fn codex_bypass_moved_line(id: &str, name: &str) -> String {
+    pub fn codex_bypass_moved_line(id: &str, name: Option<&str>) -> String {
+        let name = name.map_or_else(String::new, |name| format!(" \"{name}\""));
         format!(
-            "Codex chat {id} \"{name}\": saved as never + danger-full-access, now with neither set, so Codex goes by its \
+            "Codex chat {id}{name}: saved as never + danger-full-access, now with neither set, so Codex goes by its \
              config.toml from its next start; a session of it still running keeps the full bypass until it is started again"
         )
     }
@@ -916,6 +946,26 @@ impl WindowState {
 
     pub fn find(&self, id: &str) -> Option<&Chat> {
         self.chats().find(|c| c.id == id)
+    }
+
+    /// Every chat's place by its id, for a pass that looks many up: `find`
+    /// reads the list from its start for each.
+    pub fn places_by_id(&self) -> HashMap<String, Listed> {
+        let mut by_id = HashMap::new();
+        for (folder, f) in self.folders.iter().enumerate() {
+            for (chat, c) in f.chats.iter().enumerate() {
+                by_id.entry(c.id.clone()).or_insert(Listed { folder, chat });
+            }
+        }
+        by_id
+    }
+
+    pub fn listed(&self, at: Listed) -> &Chat {
+        &self.folders[at.folder].chats[at.chat]
+    }
+
+    pub fn listed_mut(&mut self, at: Listed) -> &mut Chat {
+        &mut self.folders[at.folder].chats[at.chat]
     }
 
     /// The chats set to an account.
@@ -1024,14 +1074,7 @@ impl WindowState {
     /// Names a chat from `source`, where its name may still be replaced from
     /// there; true when it changed.
     pub fn set_name(&mut self, id: &str, name: &str, source: NameSource) -> bool {
-        let name = name.trim();
-        let Some(c) = self.find_mut(id) else { return false };
-        if name.is_empty() || !may_rename(c.name_source, source) || (c.name == name && c.name_source == Some(source)) {
-            return false;
-        }
-        c.name = name.to_owned();
-        c.name_source = Some(source);
-        true
+        self.find_mut(id).is_some_and(|c| c.set_name(name, source))
     }
 
     /// Folds a folder's chats away, or lists them again.
@@ -1517,10 +1560,14 @@ mod tests {
         assert!(may_rename(Some(NameSource::User), NameSource::User));
         let mut s = with(&["a"]);
         assert!(s.set_name("a", "fix the parser", NameSource::Prompt));
+        assert_eq!(s.find("a").unwrap().given_name(), None, "their prompt's words");
         assert!(s.set_name("a", "Parser fix", NameSource::Cli));
+        assert_eq!(s.find("a").unwrap().given_name(), None, "the CLI's, of what they asked");
         assert!(!s.set_name("a", "Another title", NameSource::Cli));
         assert!(s.set_name("a", "Parser rework", NameSource::Rename));
+        assert_eq!(s.find("a").unwrap().given_name(), Some("Parser rework"), "the person's, given in the CLI");
         assert!(s.set_name("a", "Mine", NameSource::User));
+        assert_eq!(s.find("a").unwrap().given_name(), Some("Mine"));
         assert!(!s.set_name("a", "theirs", NameSource::Rename));
         assert!(!s.set_name("a", "  ", NameSource::User), "a blank name is no name");
         assert_eq!(s.find("a").unwrap().name, "Mine");
@@ -1984,13 +2031,14 @@ mod tests {
         let mut old = as_written_before(&s);
         assert!(!old.codex_bypass_moved);
         let before = old.clone();
-        assert_eq!(old.move_codex_bypass(), Some(vec![("bypass".to_string(), "chat bypass".to_string())]));
+        assert_eq!(old.move_codex_bypass(), Some(vec![("bypass".to_string(), None)]));
         assert_eq!(modes(&old, "bypass"), (None, None));
         for id in ["asks", "never", "closed", "on-failure", "claude"] {
             assert_eq!(old.find(id), before.find(id), "{id} is as it was");
         }
         assert!(old.codex_bypass_moved);
-        let line = WindowState::codex_bypass_moved_line("bypass", "chat bypass");
+        assert!(WindowState::codex_bypass_moved_line("c-1", None).starts_with("Codex chat c-1: saved"));
+        let line = WindowState::codex_bypass_moved_line("bypass", Some("chat bypass"));
         assert!(line.contains("bypass") && line.contains("\"chat bypass\"") && line.contains("neither set"), "{line}");
         assert!(line.contains("next start") && line.contains("still running keeps the full bypass"), "{line}");
     }

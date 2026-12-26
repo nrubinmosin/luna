@@ -41,8 +41,13 @@ The models ask the host nothing until the window has opened (lib.rs
 accounts, the CLIs and the update check all wait for it.
 A window that cannot open at all (no usable Direct3D device, shaders that do
 not compile at startup) has started nothing: `luna_window::run` returns why,
-and lib.rs `run` logs it and ends the launch; a core already running runs on
-with its sessions. On macOS gpui ends the process as it quits.
+and lib.rs `run` logs it, says so in a message box on Windows and ends the
+launch; a core already running runs on with its sessions. A panic on the
+window's thread before the window is open ends the same way, from the panic
+hook (`end_on_a_panic_before_the_window`): gpui builds the root view and
+draws the first frame inside a window procedure, where a panic aborts the
+process before `run` could catch it. On macOS gpui ends the process as it
+quits.
 
 ### Linux guest relay
 
@@ -448,6 +453,17 @@ board's cache contains all its panes, so output in one terminal invalidates
 the board. Frames come on demand (vendor/PATCHES.md, patch 3), so the window
 draws only when something changes.
 
+On Windows a present never waits for the GPU on the window's thread
+(vendor/PATCHES.md, patch 7). When the GPU is behind, the finished frame is put
+off and tried again once per vsync, and nothing new is drawn until it has gone
+through. Then the newest state is drawn, whether or not anything asks for it.
+Refused for 500 ms, it is tried less and less often, down to every 250 ms, until
+a frame is shown or the person uses the window. A window that is minimized,
+hidden or on another virtual desktop does not try, and shows the frame once it
+is back.
+Input is handled meanwhile. What is on the screen is stale until then, and
+[diagnostics.md](diagnostics.md) says how that is recorded.
+
 On a variable-refresh monitor (G-SYNC, FreeSync) whose refresh follows the
 window's presents, frames on demand alone let the refresh fall to the panel's
 floor between them, and the whole monitor stutters while Luna is used. So
@@ -477,6 +493,8 @@ and while the pointer is outside the views offer no tooltip
 
 The sidebar region is 232 px at 100% when pinned and 26 px when unpinned,
 with a 6 px inset to its left and a 6 px gap to the board.
+The panes' soft shadow on the orphan line or the status bar below them is
+drawn on that bar (`kit::board_shade`), which would cover what they cast.
 The root lays out the sidebar to the left of the board and paints it after
 the board, so the unpinned list can open across the board without changing
 the pane widths. The top-left pin stays in place. The frame expands or
@@ -604,8 +622,23 @@ helps (`core_restart`). At a mismatch it counts the sessions of This PC, and
 where the core reports environment work, which need not be a chat, it adds that
 the restart ends no chat in an environment. A core that refused the restart, as
 while an operation on an environment runs, is back in the banner with its
-reason. Environments, with no list to show then, points to that button. While the core is being found, started or replaced
-(`starting`) it says the window is waiting for it, in a color of its own: that
+reason, one started as administrator too: with a core, the link's `error` is
+always why that core did not restart. One of this build is `up` again, which
+has no banner: its row in Settings says the reason (`core_words`), as it does
+in the other states. A restart ends the power rule armed in the core, so what
+offers one says so first (`Vitals::rule_canceled`): the question Settings asks
+before **Restart…**, and before **Start…** with the link down, and one of the
+banner's own (`dialogs/restart.rs`). A core that is not `up` has told this
+window nothing of a rule, so there they say that one may be armed; where none
+is, nothing is said. Nor is it once the process of the last core this window
+met has exited for certain (`gone` of a link that is `down`: `Known::gone`, on
+the system's word about the pid and its creation time): both buttons then act
+at once. The restart stops only the core it was asked about, by the pid, start
+and build that core gives in its hello (`stop_found`). Another there by then is
+attached to if it is of this build, else shown as it is, never stopped, and a
+refusal is said of the core that refused alone. Environments, with no list to show then, points to the
+banner's button. While the core is being found, started or replaced (`starting`)
+the banner says the window is waiting for it, in a color of its own: that
 is never told as a failure. `up` has no banner, unless the core has never been
 able to read Luna's settings and so starts nothing
 ([overview](overview.md#settings-never-read)): the banner names the file and the
@@ -721,7 +754,9 @@ folder's parent, the data dir, is synced once per run before the first write
 is acknowledged, whoever made the folder (Unix: the single instance's lock
 makes it at start, and a folder found there was never synced by the writer;
 Windows has no such call, and NTFS journals the folder's creation), so a power
-cut leaves the old list or the new one whole. Each attempt is told back to the window
+cut leaves the old list or the new one whole. A list over the 64 MiB a start
+reads is refused before the file is touched, for this PC and a guest alike, so
+the last list that loads stays. Each attempt is told back to the window
 (`window://state-saved` `{ seq, error }`); one that fails is logged and
 tried again (500 ms, doubling to 10 s) until it is written, counts as done
 only once written, and the window shows a line while the newest failure is
@@ -989,9 +1024,10 @@ rests. While the core is not up, every row and pane title shows `no core`
 Ctrl+Shift+W finds nothing. Nothing redraws when a round brings nothing new.
 
 **Names for the core.** The core knows sessions by id only; the workspace
-tells it every chat's name and board (`chat_names` `{ names, groups }`,
+tells it every chat's name and board (`chat_names` `{ names, groups, given }`,
 boards from 0, as the page's bridge sent them) for names and group filters
-in `luna_session_list`: once the list is read, at every
+in `luna_session_list`, and which names a person chose (`given`,
+`Chat::given_name`), the only ones that go into the log (`agents::label`): once the list is read, at every
 change that alters a name or a board (a change that alters neither sends
 nothing), and again to each new core. One the core did not take is sent at
 the next change, or to the next core.
@@ -1051,7 +1087,7 @@ Alt+digit, Ctrl+= or Ctrl+0; Codex's 0x1f is its Ctrl+/.
 
 Ctrl+1-4, Ctrl+Shift+1-4 and Alt+1-4 go by the physical key, as the page's `e.code`
 did. gpui on Windows names a key by the character the layout gives it
-(vendor/gpui-pre-windows events.rs `parse_normal_key`, `MapVirtualKeyW`),
+(vendor/gpui_platform_windows events.rs `parse_normal_key`, `MapVirtualKeyW`),
 and with Shift by its shifted character, the Shift dropped: the digit row's
 first key is `ctrl-1` on US QWERTY and `ctrl-&` on French AZERTY, Ctrl+Shift
 on it `ctrl-!` (which the binding `ctrl-shift-1` never matched) and
@@ -1072,7 +1108,7 @@ with 3 held is the terminal's (0x1f) and Shift+3 is the layout's. What no
 event can settle is Ctrl+Shift+Divide with 3 and Shift both down: it reads
 as Ctrl+Shift+3. One
 that means nothing goes on to the bindings and the terminal. No gpui patch. The bindings stay for macOS, Linux
-and the tests. Seen in the code of gpui-pre-windows 0.3.12 and Win32's
+and the tests. Seen in the code of gpui_platform_windows 0.3.0 and Win32's
 documentation, not yet on a machine with an AZERTY layout.
 
 **Seams** (`workspace::Seams`) are where the next slices plug in: `new_chat`
@@ -1246,7 +1282,12 @@ opens, its Refresh, a sign-in's end) are handed to the model
 core have them at once, not at the next round. A round whose numbers were
 taken before the ones held (a slow Refresh that fell back on its cache) moves
 only the identity (`Usage::apply`), and each send carries the window run's
-name and number (`sender`, `seq`), the core keeping the newest. An account
+name and number (`sender`, `seq`), the core keeping the newest. It takes them
+one at a time on a thread beside the keystrokes (coreproc.rs `InTurn`), since
+listing the accounts may wait for their folders and the settings. Of those sent
+meanwhile only the newest waits; the others are answered and dropped, as each
+send holds every account. A send whose connection has ended by
+then changes nothing, nor does what it says of an account deleted since. An account
 just made has nothing kept of one that had its path (`Vitals::forget_usage`),
 and each path has a generation, moved on when an account goes from it or is
 made at it (`usage_gen`): an answer asked under an older one, the poll's or
@@ -1555,8 +1596,10 @@ when it starts its session; luna_lib feeds it each `pty://output` chunk on the
 thread that reads the core's line (native.rs `Outputs`), with the chunk's
 `offset` where the core sends one (its text's place in all the session has
 sent, [pty and launch](pty-and-launch.md#scrollback-and-terminal-state)),
-and the sink queues it for the parser. A sink whose pane is gone says so,
-and the host lets go of it.
+and the sink queues it for the parser. A pane that goes takes its route back
+(`Host::unroute_output`) by the sink's identity, so a later pane of the
+session keeps its own; a chunk already on its way finds the sink refusing
+it.
 
 **The session.** `SessionSpec` names the session, its CLI and how it starts:
 `ensure_claude_session` or `ensure_codex_session`. Starting a session that
@@ -1730,7 +1773,7 @@ Tab and Shift+Tab for the same PTY input path as the other terminal keys.
   the virtual key's own letter (`MapVirtualKeyW` gives A-Z for VK_A-VK_Z in
   every layout), so Ctrl+C and Ctrl+V work on a Cyrillic layout as the page's
   physical-key match does. The keypad half of DECKPAM is in the encoder, but
-  gpui-pre 0.3.12 does not tell keypad keys from the main ones, so nothing
+  gpui 0.3.0 does not tell keypad keys from the main ones, so nothing
   reaches it. Ctrl+Backspace is BS to a Windows console, which ConPTY turns
   back into the key, and ESC DEL (Alt+Backspace) to a Unix program: a Docker
   environment, or a Linux or macOS host.
@@ -2474,8 +2517,11 @@ so Esc closes the menu first.
   first: how far a yes goes (`Reach`, on the button too), the tool or the mode,
   the folder, and each detail in a sunken box. Who asks, for which helper and
   from where stand below. Every line has its label in a column of its own.
-  Line breaks, control characters, characters that show as nothing and long
-  runs of spaces are spelled out, and a detail's further lines open with `| `.
+  Line breaks, characters that show as nothing (`kit::text::unsafe_text`, the
+  rule Review goes by too), right-to-left letters and long runs of spaces are
+  spelled out (`kit::text::show`), each by its number or count, and a text that
+  spells one itself has its first character spelled out, so no two requests show
+  alike. A detail's further lines open with `| `.
   Names a session can choose (`name`) lose their runs of blanks and are cut at
   60 characters, one line on a ground of their own, the id beside them. Allow
   opens only once the dialog has been up for `ARM` (500 ms) and the end of the
@@ -2739,7 +2785,7 @@ Regular and Bold of Microsoft's release 2407.24, under the SIL Open Font
 License 1.1 (`assets/fonts/OFL.txt`, and in the third-party notices).
 
 **Scale** (`scale.rs`). GPUI draws at the display's scaling already: the exe
-is per-monitor DPI aware (v2, gpui-pre's manifest) and gpui-pre-windows
+is per-monitor DPI aware (v2, gpui's manifest) and gpui_platform_windows
 answers `WM_DPICHANGED`. On top of that the window has one scale of its
 own, the person's choice (`WindowState::ui_scale`, kept with the chat list,
 one of 80% to 250%) times the system's text size: Windows' "Text size"
@@ -2771,8 +2817,8 @@ crate's tests take no system text size, and the shots none either
 The test build with `LUNA_TEST_WINDOW=background` (`test-build.ps1
 -Background`) opens the window past the right edge of every display
 (`offscreen.rs`), without focus, having turned on the patched
-gpui-pre-windows' switch for unattended windows
-(`gpui_windows::set_unattended_windows`; the shots harness does too). That
+gpui_platform_windows' switch for unattended windows
+(`gpui_platform_windows::set_unattended_windows`; the shots harness does too). That
 crate keeps such a window where it is put, shows it there without activating
 it or moving it in the z-order, keeps it off the taskbar and has a click not
 activate it (vendor/PATCHES.md, patch 2). Without the switch a `focus: false`
@@ -2989,7 +3035,7 @@ their own.
 ## Platforms
 
 Windows is home. The exe's Windows manifest is gpui's, linked in by
-gpui-pre's build script, for every mode of the exe (the window, the core,
+gpui's build script, for every mode of the exe (the window, the core,
 the watcher): Common Controls 6, per-monitor DPI awareness (v2),
 `asInvoker`, Windows 10 as supported OS, and the segment heap. build.rs adds
 the exe's other resources and no manifest, as two would be a duplicate
@@ -3000,8 +3046,8 @@ identity.rs), compiled by embed-resource with the toolchain's llvm-rc, so a
 Linux host cross-builds them. It also links the Visual C++ runtime
 statically and the Universal CRT dynamically (`static_vcruntime`). The exe
 runs without a separate `vcruntime140.dll`. macOS is built and tested in CI only
-(`.github/workflows/gpui.yml`): gpui-pre-windows and its patches are not in
-its graph, and gpui-pre-platform's `font-kit` feature gives it CoreText
+(`.github/workflows/gpui.yml`): GPUI's Windows crates and their patches are not in
+its graph, and gpui_platform's `font-kit` feature gives it CoreText
 (without it no glyph is drawn) and `runtime_shaders` compiles the Metal
 shaders at startup. Linux compiles and runs the tests, with no window system
 of its own: gpui's X11 and Wayland backends are not turned on.

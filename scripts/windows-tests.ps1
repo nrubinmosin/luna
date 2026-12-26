@@ -18,8 +18,8 @@
 #                                            before any test is run. Tests behind
 #                                            debug_assertions are in no build here:
 #                                            it says which of them a filter names
-#   -Package <crate>,<crate>                 build those crates' tests alone (gpui-pre-windows
-#                                            only when it is one of them), into a folder of
+#   -Package <crate>,<crate>                 build those crates' tests alone (the vendored GPUI
+#                                            crates only when named), into a folder of
 #                                            their own, test-build\windows-tests-package;
 #                                            -Run runs theirs alone, from that folder
 #                                            (-Check takes -Package too)
@@ -81,12 +81,12 @@ function Assert-StagingDir([string]$Path) {
     }
 }
 
-# What -Check and -Build compile. The patched GPUI crate is a dependency outside
-# the workspace, so it is taken on its own; the workspace's crates by name, or
+# What -Check and -Build compile. The patched GPUI crates are dependencies outside
+# the workspace, so they are taken on their own; the workspace's crates by name, or
 # all of them.
-$gpui = 'gpui-pre-windows'
-$members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
-$withGpui = -not $packages -or $gpui -in $packages
+$gpui = 'gpui_platform_windows', 'gpui_renderer_d3d11'
+$members = if ($packages) { @($packages | Where-Object { $_ -notin $gpui } | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
+$patched = @($gpui | Where-Object { -not $packages -or $_ -in $packages } | ForEach-Object { "-p $_" }) -join ' '
 $profileFlags = "--locked --profile $(Get-TestProfile -Full:$Full) --target x86_64-pc-windows-msvc"
 
 if ($Check) {
@@ -96,7 +96,7 @@ if ($Check) {
         # them, which -Build leaves out.
         $commands = @(
             if ($members) { "cargo xwin check $profileFlags $members --tests" }
-            if ($withGpui) { "cargo xwin check $profileFlags -p $gpui --tests" }
+            if ($patched) { "cargo xwin check $profileFlags $patched --tests" }
         ) -join "`n"
         Invoke-WinBuild 'Windows test check' (Get-BuildStamp) $image "cd src-tauri`n$commands" $TestBuildEnv
     }
@@ -120,7 +120,7 @@ if ($Build) {
             $cargo = "cargo xwin test $profileFlags --no-run --message-format=json-render-diagnostics"
             $commands = @(
                 if ($members) { "$cargo $members --lib --bins >> /app/test-build/$name" }
-                if ($withGpui) { "$cargo -p $gpui --lib >> /app/test-build/$name" }
+                if ($patched) { "$cargo $patched --lib >> /app/test-build/$name" }
             ) -join "`n"
             Invoke-WinBuild 'Windows test build' $stamp $image "cd src-tauri`n$commands" $TestBuildEnv
 
@@ -202,7 +202,7 @@ if ($Run) {
         foreach ($exe in $exes) {
             Write-Output "== $($exe.Name)"
             $argsForTest = $filters
-            if ($exe.Name -like 'gpui_windows-*.exe') {
+            if ($exe.Name -like 'gpui_platform_windows-*.exe') {
                 # The upstream integration tests use the host clipboard and credential store.
                 $argsForTest += '--skip', 'platform::tests::test_clipboard',
                     '--skip', 'platform::tests::test_read_credential_'

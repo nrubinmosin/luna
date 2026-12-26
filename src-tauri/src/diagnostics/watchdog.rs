@@ -8,6 +8,13 @@ use std::time::Duration;
 // Two samples per threshold give an onset while a multi-second stall is
 // still in progress. There is only one probe waiting in the UI queue.
 const TICK: Duration = Duration::from_millis(250);
+// The longest it sleeps with nothing to watch: what a tick still does then
+// (the CPU samples, the sleep gap) is due no oftener than this.
+const REST: Duration = Duration::from_secs(2);
+// How long the window's thread does nothing before the watchdog rests, so
+// that work coming every few hundred milliseconds does not have it up anew
+// each time.
+const QUIET: Duration = Duration::from_secs(1);
 
 pub(crate) struct Watch {
     stopped: Arc<AtomicBool>,
@@ -165,7 +172,12 @@ pub(crate) fn watch_window(mailbox: Mailbox) -> Watch {
                     break;
                 }
             }
-            thread::park_timeout(TICK);
+            // Hidden, with no work of the window's thread for a while and
+            // nothing left to tell, it rests: that thread has it up again as
+            // work starts or the window shows.
+            let quiet =
+                state.freeze.is_none() && probe.is_none() && ui::elapsed_ms().saturating_sub(ui::last_round()) >= QUIET.as_millis() as u64;
+            thread::park_timeout(if quiet && ui::rest() { REST } else { TICK });
         }
         ui::probe_active(false);
     });

@@ -117,7 +117,7 @@ const CONFIRMED_FOR_ANOTHER_CORE: &str =
 /// (`Vitals::proceed`): one started since (a chat opened, a helper an agent
 /// spawned), or any, where it said none stops. The core refuses the stop as
 /// well, for one the window has not heard of yet (pty `stop_all_sessions`).
-const SESSIONS_CHANGED: &str = "a session runs that this install's confirmation did not count among those it stops, so nothing is stopped or installed on that word: look again before installing";
+pub(crate) const SESSIONS_CHANGED: &str = "a session runs that this install's confirmation did not count among those it stops, so nothing is stopped or installed on that word: look again before installing";
 
 /// The panel open over the bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +540,26 @@ impl Vitals {
         self.power_known
     }
 
+    /// What a restart of the core does to the power rule armed in it, whoever
+    /// armed it: said before the restart, at every place that offers one. The
+    /// rule is in that core's memory alone. None where none is armed; where
+    /// that is not known, as with a core this window is not connected to, that
+    /// one may be.
+    pub(crate) fn rule_canceled(&self) -> Option<String> {
+        if !self.power_known {
+            let says =
+                "Luna cannot tell whether a shutdown or sleep of the PC is armed. If one is, this cancels it: arm it again afterwards.";
+            return Some(says.into());
+        }
+        let what = match self.power.armed.as_ref()?.action {
+            PowerAction::Restart => "restart of the PC",
+            PowerAction::Hibernate => "hibernation",
+            PowerAction::Log => "power rule",
+            action => action.name(),
+        };
+        Some(format!("The armed {what} is canceled by this. Arm it again afterwards."))
+    }
+
     pub(super) fn desktop_actions(&self) -> bool {
         !self.host.session_paths().is_guest()
     }
@@ -940,11 +960,15 @@ impl Vitals {
                 } else {
                     Vec::new()
                 };
-                let taken = a.fetched_at_ms.filter(|_| a.have_usage).map(|ms| usage::iso(ms as i64));
-                (
-                    format!("{}/{}", provider_key(a.provider), a.name),
-                    json!({ "signedIn": a.signed_in, "plan": a.plan.clone().unwrap_or_else(|| "—".into()), "limits": limits, "takenAt": taken, "made": a.made }),
-                )
+                let taken = a.fetched_at_ms.filter(|_| a.have_usage).and_then(crate::panels::millis);
+                let taken = taken.and_then(crate::panels::instant).map(|at| usage::iso(at.as_millisecond()));
+                let mut row = json!({ "signedIn": a.signed_in, "plan": a.plan.clone().unwrap_or_else(|| "—".into()), "limits": limits, "takenAt": taken, "made": a.made });
+                // Refused since: the figures, these or the ones the core
+                // holds, are old.
+                if a.refused {
+                    row["old"] = true.into();
+                }
+                (format!("{}/{}", provider_key(a.provider), a.name), row)
             })
             .collect();
         let told = Value::Object(usage);
@@ -1631,7 +1655,7 @@ impl Vitals {
     /// under it, it is let go, so the next click checks again rather than
     /// ask for it once more.
     fn fail(&mut self, offer: desktop::Offer, why: String, cx: &mut Context<Self>) {
-        log::warn!("update: {why}");
+        crate::panels::log_failure("update", &why);
         self.resume(cx);
         let offer = (why != desktop::OFFER_CHANGED && why != CORE_CHANGED).then_some(offer);
         self.update = Update::Failed { offer, why };

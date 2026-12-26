@@ -37,7 +37,7 @@ update can replace the exe), not in the window.
 - The hooks' listener, the agents' MCP server, activity and power run there too,
   so an agent's `luna_session_wait` keeps working with no window open.
 - Settings → Updates shows the core, as **What runs your sessions**, and can
-  restart it. It leaves by itself
+  restart it. If it does not restart, that row says why. It leaves by itself
   after ten minutes with no window and no session (a background helper in a
   turn counts, and so does one with what its turns left still running).
 - If the core stops, its sessions end: a banner says so, and **Restart the
@@ -131,16 +131,29 @@ it uses `%LOCALAPPDATA%\rm-luna`. The log records warnings, errors and the
 events a problem is read back from (each session started, exited and deleted, each helper turn,
 each MCP call with who called which tool on which session, how it ended and how
 long it took, each notice, the awake hold set and let go). Sessions are named by
-id and chat name, so a deleted one can still be told apart. What is said in a
-chat never goes in. Every line names the version; each launch opens with a
-`START` line naming version and build.
+id, and by name too where you or a caller gave one, so a deleted one can still be
+told apart; a name made from a chat's first words or a helper's prompt stays out.
+What is said in a chat never goes in. A helper's turn that failed is there with
+the kind of failure, the exit code and Luna's own words; what the CLI said is in
+the helper's own record. The chat above it reads that with `luna_message_list` and
+`screen: true`, for as long as Luna's core runs and the helper is kept. Every
+line names the version; each launch opens with a `START` line naming version and
+build.
+
+If the drive the log is on does not answer, Luna goes on without waiting for it
+and writes the lines once it does. A warning then says how many lines are
+missing, if there were more than it could hold. If Luna is ended before the
+drive answers, the lines still waiting are lost.
 
 If Luna freezes or stops responding to input, note the approximate local
 time and whether the chat was on This PC or in a Docker environment. Include
 the lines from `luna.log` around that time when you report the problem. If the
 log has just rotated, look in `luna.log.1` in the same folder. Review the
-excerpt before sharing it because existing log lines can include chat names,
-helper error details and local paths.
+excerpt before sharing it: its lines can include names you gave to chats, account
+names and local paths. Luna does not go over a log again when you update, so
+lines that an earlier version wrote keep what they had: names made from a chat's
+first words and errors in the CLIs' own words among it. Delete the log files if
+you would rather not keep them; Luna starts new ones.
 
 The log also says how each run ended: Luna's own reasons (tray Quit, an update,
 Windows signing out or shutting down); a small watcher logs the exit code when

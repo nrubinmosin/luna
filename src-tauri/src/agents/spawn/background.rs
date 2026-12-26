@@ -334,15 +334,8 @@ pub(in crate::agents) fn spawn_background(
     // A token only with Luna's tools: a Claude Code helper's asks come on its
     // own stdout, not through Luna's server.
     spec.token = token;
-    let name = params
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned)
-        .or_else(|| crate::pty::title_from_prompt(&params.prompt))
-        .unwrap_or_else(|| "helper".into());
-    set_name(&id, &name);
+    let (name, given) = name_of(params.name.as_deref(), &params.prompt);
+    set_name(&id, &name, given);
     {
         let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
         // Nobody sees it to delete it: it goes once its answer is out,
@@ -376,6 +369,15 @@ pub(in crate::agents) fn spawn_background(
     shown(caller, &id, 0);
     owe_asked(caller, &id, 0, 0, &Asked { text: &params.prompt, key: params.request_key.as_deref(), reply: true });
     Ok(Spawned { id, same_folder, mode_from, account_choice: None, skipped })
+}
+
+/// A helper's name, and whether its caller gave it: else it is made of its
+/// prompt's first words, and stays out of the log (`Registry::given`).
+pub(in crate::agents) fn name_of(called: Option<&str>, prompt: &str) -> (String, bool) {
+    match called.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(called) => (called.to_owned(), true),
+        None => (crate::pty::title_from_prompt(prompt).unwrap_or_else(|| "helper".into()), false),
+    }
 }
 
 #[cfg(test)]

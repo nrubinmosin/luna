@@ -17,7 +17,7 @@
 | `accounts.rs` | folders under `<accounts root>/{anthropic,openai}/<name>`; nothing written into a new one |
 | `account_blocks.rs` | provider refusal and recovery, shared by launch admission and account listings |
 | `settings.rs` | `<data>/settings.json` (accounts root, defaults, library reaches, `codexTrustedRoots`, `copyOnSelect`, helpers' places) |
-| `claude/limits.rs`, `codex/limits.rs`, `throttle.rs` | usage windows and the shared 429 cool-off |
+| `claude/limits.rs`, `codex/limits.rs`, `throttle.rs` | usage windows, the shared 429 cool-off and the hold after a 403 |
 | `claude/oauth.rs` | access-token refresh |
 | `claude/trust.rs`, `codex/trust.rs` | trust before the spawn |
 | `claude/config.rs` | an account's `.claude.json`: read, and `edit`, the one way Luna writes it (trust bit, copy-on-select) |
@@ -138,7 +138,7 @@ A structured refusal stays on the version's canary watch as evidence.
 The canary returns the watch if the refusal explains the exit. A later,
 distinct crash can still count against that CLI version.
 A silent crash after a refusal is attributed to the refusal. For helpers,
-stderr received before the structured refusal is kept in the logs and
+stderr received before the structured refusal is kept in the helper's record and
 excluded from that exit decision.
 
 ## Limits
@@ -194,6 +194,25 @@ excluded from that exit decision.
   **Refresh** asks at once, past the cache and the cool-off; what either reads
   reaches the status bar. A 429 backs off longer each time (`throttle.rs`,
   shared).
+- **A 403** says the login may not have the usage it asked for. Neither
+  Anthropic nor OpenAI documents these endpoints, so Luna does not guess why.
+  The account is not asked about for 30 minutes (`REFUSED_FOR`, on the
+  monotonic clock, kept in memory: a core started anew asks once more); a
+  Refresh asks at once. The hold is for the credentials refused, told by a
+  hash of the access token, so a new sign-in ends it, the same user's too, as
+  a renewed token does; an answer to a request made with credentials since
+  replaced changes nothing. The log gets one warning per token until an answer
+  comes, with the status and the error's code where it is one Luna knows
+  (`Response::error_code`; nothing else of the reply). Until then every reading
+  says `usageRefused`, unless the CLI's own cache or rollout has since written
+  one that is current, and the status bar, New chat and Accounts say that
+  usage was refused and the figures are old, whatever came of the polls after
+  (a 429, a failure). Agents see it too, as `old` on the account's usage.
+- **Codex with no network** (no route, the name not found, the connection
+  refused or timed out: `http::Failure::offline`) is not logged or an error:
+  the last figures answer, as for a request it did not send. Any other failure
+  without an answer (TLS, a cut connection) warns, and is an error where there
+  are no figures. Claude Code's side logs none of them.
 
 ## Claude Code token refresh
 
@@ -576,6 +595,7 @@ ones the person was told.
 | Failure | Behavior |
 | --- | --- |
 | Usage endpoint 429 | growing cool-off, shared by both providers |
+| Usage endpoint 403 | the credentials are held 30 minutes and the figures shown as old; one warning |
 | Refresh token rejected (400/401 `invalid_grant`) | account shown signed out |
 | Refresh token blanked by the CLI | account shown signed out; no refresh sent |
 | Token endpoint answers anything else | "token refresh failed"; retried after 5 minutes |

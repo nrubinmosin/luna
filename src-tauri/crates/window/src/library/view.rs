@@ -6,6 +6,7 @@
 
 mod create;
 mod folders;
+mod front_matter;
 mod hooks;
 mod incoming;
 mod page;

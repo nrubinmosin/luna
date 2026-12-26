@@ -4,6 +4,7 @@ use super::{
     deny, host_bind,
     model::{self, OWNER, hex_id, identifier, name, parse},
     net_join, strict,
+    sweep::Cursor,
     wire::{self, Reader, Request, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Keep permits through serialization and downstream writes, including
 // slow readers. Long-running relays release them after the response head.
@@ -49,6 +50,7 @@ const PERMIT_PATIENCE: Duration = Duration::from_secs(30);
 const MAX_EXECS: usize = 256;
 // Reconcile against a complete engine inventory before expiring an unresolved stamp.
 const GRACE: u64 = host_bind::RESERVATION_GRACE_SECS;
+const IMAGE_MINUTES: u64 = 10;
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -111,6 +113,9 @@ pub struct Receipts {
     release_binds: BTreeSet<String>,
     #[serde(default)]
     joinable: BTreeSet<String>,
+    /// The stamps of the volumes the engine does not list, and since when.
+    #[serde(skip)]
+    absent: BTreeMap<String, (String, Instant)>,
 }
 pub struct Proxy {
     pub config: Config,
@@ -120,12 +125,20 @@ pub struct Proxy {
     pub engine: PathBuf,
     private: PathBuf,
     receipts: Mutex<Receipts>,
+    asked_networks: Cursor<String>,
+    asked_volumes: Cursor<String>,
     join_admission: Mutex<()>,
     buffered: Permits,
 }
 
 fn owned(value: &Value, env: &str) -> bool {
     value["Labels"][OWNER] == env
+}
+/// Whether this is the very volume a receipt was written for, not another
+/// one under its name.
+fn stamped(volume: &Value, stamp: &str) -> Result<bool> {
+    let labels = volume.get("Labels").filter(|labels| labels.is_null() || labels.is_object()).ok_or(Error::Engine)?;
+    Ok(labels[STAMP] == stamp)
 }
 fn id(value: &Value) -> Result<String> {
     value["Id"].as_str().filter(|s| hex_id(s)).map(str::to_owned).ok_or(Error::Engine)
@@ -188,6 +201,8 @@ impl Proxy {
             work,
             control: Control::default(),
             receipts: Mutex::new(receipts),
+            asked_networks: Cursor::default(),
+            asked_volumes: Cursor::default(),
             join_admission: Mutex::new(()),
             buffered: Permits::default(),
         })
@@ -495,9 +510,7 @@ impl Proxy {
         self.resource("containers", key, r).map(|(id, _)| id)
     }
     fn container_inventory(&self, environment: &str) -> Result<Value> {
-        let filters = json!({"label":[format!("{OWNER}={environment}")]}).to_string();
-        let query = form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters).finish();
-        self.get(&format!("/containers/json?all=1&{query}"))
+        self.get(&format!("/containers/json?all=1&{}", labeled(environment, json!({}))))
     }
 
     fn network_container_id(&self, key: &str, r: &Receipts) -> Result<String> {
@@ -620,6 +633,7 @@ impl Proxy {
         let mut resolved = Vec::new();
         let mut foreign = BTreeSet::new();
         let mut backend = None;
+        let mut lowers_logs = false;
         let stamp = format!("{:032x}", super::control::random()?);
         let mut body = match req.path.as_str() {
             "/containers/create" => {
@@ -628,6 +642,7 @@ impl Proxy {
                     name(key)?
                 }
                 let mut create: model::Create = parse(&req.body)?;
+                lowers_logs = create.lowers_logs();
                 risks = create.prepare(self, &r, &mut foreign)?;
                 self.pin_networks(req, &mut create, &foreign)?;
                 binds = create.host_binds();
@@ -831,7 +846,7 @@ impl Proxy {
                 return Err(why);
             }
         }
-        let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
+        let mut result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
         drop(join_guard);
         if let Some((expected, _)) = expected_image
             && result.0 < 500
@@ -869,6 +884,14 @@ impl Proxy {
             drop(r);
             if !sources.is_empty() {
                 let _ = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Commit, Vec::new());
+            }
+            // The Docker CLI and Compose print these.
+            if lowers_logs {
+                let warnings = &mut result.1["Warnings"];
+                if !warnings.is_array() {
+                    *warnings = json!([]);
+                }
+                warnings.as_array_mut().ok_or(Error::Engine)?.push(json!(model::LOG_LOWERED));
             }
             return Ok(result);
         }
@@ -1090,17 +1113,14 @@ impl Proxy {
             }
             ("GET", ["version"]) => {
                 req.check(&[], false, false)?;
-                let mut v = self.get("/version")?;
-                v["ApiVersion"] = json!(wire::VERSION);
-                v["MinAPIVersion"] = json!(wire::VERSION);
-                // Docker CLI 26 displays the nested component versions.
-                if let Some(components) = v["Components"].as_array_mut() {
-                    for engine in components.iter_mut().filter(|c| c["Name"] == "Engine") {
-                        engine["Details"]["ApiVersion"] = json!(wire::VERSION);
-                        engine["Details"]["MinAPIVersion"] = json!(wire::VERSION);
-                    }
-                }
-                return output(client, (200, v));
+                let v = self.get("/version")?;
+                // Without Components the Docker CLI makes its Engine section
+                // of these. buildx tells the BuildKit version by Version.
+                let version = json!({
+                    "Version":v["Version"].as_str(), "ApiVersion":wire::VERSION, "MinAPIVersion":wire::VERSION,
+                    "Os":v["Os"].as_str(), "Arch":v["Arch"].as_str(),
+                });
+                return output(client, (200, version));
             }
             ("GET", ["info"]) => {
                 req.check(&[], false, false)?;
@@ -1327,6 +1347,12 @@ impl Proxy {
         }
         output(client, result)
     }
+}
+
+/// The query for what carries this environment's owner label.
+fn labeled(environment: &str, mut filters: Value) -> String {
+    filters["label"] = json!([format!("{OWNER}={environment}")]);
+    form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters.to_string()).finish()
 }
 
 fn endpoint_aliases(endpoint: &Value) -> Result<Vec<String>> {
@@ -1564,6 +1590,102 @@ impl Proxy {
             self.save(&r)?;
         }
         Ok(())
+    }
+
+    /// Retires the receipts of what another client removed from the engine.
+    /// Each kind stands alone, and a pass that cannot tell leaves the
+    /// receipts to a later one. The engine reads every image to list them, so
+    /// tags have their turn less often.
+    pub fn sweep(&self, minute: u64) {
+        let _ = self.sweep_networks();
+        let _ = self.sweep_volumes(Duration::from_secs(GRACE));
+        if minute.is_multiple_of(IMAGE_MINUTES) {
+            let _ = self.images.sweep();
+        }
+    }
+
+    /// The engine never gives a network ID twice, and a receipt is written
+    /// only once it has answered with one. So an ID the list lacks and the
+    /// engine then does not know is gone for good.
+    pub(crate) fn sweep_networks(&self) -> Result<()> {
+        let known = self.receipts.lock().unwrap().networks.clone();
+        if known.is_empty() {
+            return Ok(());
+        }
+        let list = self.get(&format!("/networks?{}", labeled(&self.config.environment, json!({}))))?;
+        let live = list.as_array().ok_or(Error::Engine)?.iter().map(id).collect::<Result<BTreeSet<_>>>()?;
+        let absent: Vec<_> = known.difference(&live).collect();
+        let (gone, outcome) = self.asked_networks.ask(&absent, |key| match self.get(&format!("/networks/{key}")) {
+            Err(Error::Missing) => Ok(true),
+            answer => answer.map(|_| false),
+        });
+        if !gone.is_empty() {
+            let mut r = self.receipts.lock().unwrap();
+            for key in gone {
+                r.networks.remove(key);
+            }
+            self.save(&r)?;
+        }
+        outcome
+    }
+
+    /// A volume's receipt is older than the volume, and stays when the answer
+    /// to its creation is lost: the engine can still be making it. So the
+    /// volume has to stay away for `grace` before its receipt goes. The stamp
+    /// tells it from another volume that took the name.
+    pub(crate) fn sweep_volumes(&self, grace: Duration) -> Result<()> {
+        let known = self.receipts.lock().unwrap().volumes.clone();
+        if known.is_empty() {
+            return Ok(());
+        }
+        // Only the local driver's: one of another that is down would leave
+        // the list incomplete, which the engine tells in a warning.
+        let list = self.get(&format!("/volumes?{}", labeled(&self.config.environment, json!({"driver":["local"]}))))?;
+        if !list["Warnings"].is_null() && list["Warnings"].as_array().is_none_or(|warnings| !warnings.is_empty()) {
+            return Err(Error::Engine);
+        }
+        let rows = match list.get("Volumes").ok_or(Error::Engine)? {
+            Value::Null => &[],
+            rows => rows.as_array().ok_or(Error::Engine)?.as_slice(),
+        };
+        let mut live = BTreeSet::new();
+        for row in rows {
+            let key = row["Name"].as_str().ok_or(Error::Engine)?;
+            if let Some(stamp) = known.get(key)
+                && stamped(row, stamp)?
+            {
+                live.insert(key);
+            }
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        {
+            let mut r = self.receipts.lock().unwrap();
+            let mut before = std::mem::take(&mut r.absent);
+            for (key, stamp) in known.iter().filter(|(key, _)| !live.contains(key.as_str())) {
+                let since = before.remove(key).filter(|(old, _)| old == stamp).map_or(now, |(_, since)| since);
+                if now.duration_since(since) >= grace {
+                    due.push(key);
+                }
+                r.absent.insert(key.clone(), (stamp.clone(), since));
+            }
+        }
+        let (mut gone, outcome) = self.asked_volumes.ask(&due, |key| match self.get(&format!("/volumes/{key}")) {
+            Err(Error::Missing) => Ok(true),
+            Ok(v) if v["Name"] == *key => Ok(!stamped(&v, &known[key])?),
+            answer => Err(answer.err().unwrap_or(Error::Engine)),
+        });
+        let mut r = self.receipts.lock().unwrap();
+        // A creation under the same name meanwhile has a stamp of its own.
+        gone.retain(|key| r.volumes.get(*key) == known.get(*key));
+        if !gone.is_empty() {
+            for key in gone {
+                r.volumes.remove(key);
+                r.absent.remove(key);
+            }
+            self.save(&r)?;
+        }
+        outcome
     }
 
     // An engine-wide prune cannot check receipts. Enumerate under the

@@ -686,18 +686,19 @@ fn blob_bytes(content: Option<&Content>) -> Result<usize> {
     content.map_or(Ok(0), |value| Ok(serde_json::to_vec(value)?.len()))
 }
 
+/// `text` with all that would not show spelled out, and each `\` doubled, so
+/// that a spelling cannot be the text's own. Beside what the window spells out
+/// everywhere (`unsafe_text`), a mark that joins the letter before it: Review
+/// sets two texts side by side, and `é` may be one character or two.
 pub(in crate::library) fn escaped(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for c in text.chars() {
-        // Rust's printable table excludes Unicode format controls (Cf).
-        // Variation selectors are marks and need separate handling.
+        // `escape_debug` spells out the marks, and the quotes, which show.
+        let mark = || c.escape_debug().next() == Some('\\') && !matches!(c, '\'' | '"');
         if c == '\\' {
             out.push_str("\\\\");
-        } else if c.is_control()
-            || matches!(c,'\u{180b}'..='\u{180d}'|'\u{180f}'|'\u{fe00}'..='\u{fe0f}'|'\u{e0100}'..='\u{e01ef}')
-            || (c.escape_debug().next() == Some('\\') && !matches!(c, '\'' | '"'))
-        {
+        } else if luna_window::unsafe_text(c) || mark() {
             let _ = write!(out, "{}", c.escape_unicode());
         } else {
             out.push(c);
@@ -1050,7 +1051,7 @@ pub(crate) fn review(id: &str, view: &str, accept: bool) -> std::result::Result<
 }
 
 pub(crate) fn request(caller: &str, id: &str, accept: bool) -> std::result::Result<Value, String> {
-    let label = crate::agents::label(caller);
+    let label = crate::agents::shown(caller);
     update(|_, _, q| q.ask(&label, id, accept, now())).map_err(|e| e.to_string())?;
     // One expiry worker for every requester. A burst of superseding
     // returns must not create one sleeping thread per prompt.
@@ -1232,7 +1233,8 @@ pub(crate) fn outbound(target: &str, cursor: &mut Cursor, environment_text: bool
     })
 }
 
-pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u8]) -> Result<String> {
+/// `wanted`: asked under the Library's lock, for which this may have waited.
+pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u8], wanted: impl FnOnce() -> bool) -> Result<String> {
     if bytes.len() > MAX_WIRE {
         return Err(INVALID.into());
     }
@@ -1249,6 +1251,9 @@ pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u
     }
 
     update(|_, vault, q| {
+        if !wanted() {
+            return Err(CHANGED.into());
+        }
         q.acknowledged(target, &cursor.sent);
         let edits = q.withdraw_first(vault, target, name, response.edits)?;
         let before = q.target_bytes(target)?;

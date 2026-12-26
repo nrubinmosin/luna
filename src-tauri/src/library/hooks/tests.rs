@@ -1364,7 +1364,7 @@ fn a_hook_goes_from_the_window_to_a_sessions_start_and_out_again() {
     crate::settings::forget_for_test();
     let settings = json!({"accountsRoot": bench.0.base.join("accounts"), "library": {"source": bench.0.dirs.root}});
     write_file(&bench.0.dirs.data.join("settings.json"), settings.to_string().as_bytes()).unwrap();
-    let ask = |command: &str, args: Value| dispatch_as(command, args, None, 0, None);
+    let ask = |command: &str, args: Value| dispatch_as(command, args, None, 0, None, &true.into());
 
     // An environment refuses each, by its list and by itself.
     let calls = [

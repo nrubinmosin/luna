@@ -473,7 +473,10 @@ fn running(seen: &Seen<'_>, link: Option<LinkState>) -> Standing {
             s
         }
         _ => {
-            let hint = "Luna keeps trying by itself. What runs in it goes on.";
+            // A core of this build that was met and does not take this window
+            // is not tried again by itself.
+            let met = seen.link.is_some_and(|link| link.core.is_some());
+            let hint = if met { "What runs in it goes on." } else { "Luna keeps trying by itself. What runs in it goes on." };
             let mut s = Standing::new(Tone::Trouble, "running, no contact", ("", " runs, but Luna has no contact with it."), hint);
             s.main = Some(Act::Connect);
             if update {

@@ -54,11 +54,14 @@ pub(super) fn members_where<'a>(
 /// parents, and what is left of its group is all that names it: nobody else can
 /// have that number while the group has anyone in it. `child_of` is for a caller
 /// that only ever means a child of its own, which stays its child until reaped,
-/// so that a live pid with another parent is some other program's by now.
-fn tree(all: &[Proc], root: i32, me: i32, child_of: Option<i32>) -> Vec<&Proc> {
+/// so that a live pid with another parent is some other program's by now; `born`
+/// for one that knows when it started, as another child may have the pid.
+fn tree(all: &[Proc], root: i32, me: i32, child_of: Option<i32>, born: Option<u64>) -> Vec<&Proc> {
     let all = others(all, me);
     let seeds = match all.iter().copied().find(|p| p.pid == root) {
-        Some(top) if child_of.is_some_and(|parent| top.parent != parent) => return Vec::new(),
+        Some(top) if child_of.is_some_and(|parent| top.parent != parent) || born.is_some_and(|born| top.started != born) => {
+            return Vec::new()
+        }
         Some(top) => vec![top],
         None => all.iter().copied().filter(|p| p.group == root).collect(),
     };
@@ -132,14 +135,19 @@ pub(super) fn freeze_and_end_checked(
 }
 
 /// Ends a process and all that hangs from it, the way `taskkill /T` does: what
-/// has a window goes too if it still hangs from the tree.
-pub fn end_tree(root: u32) {
+/// has a window goes too if it still hangs from the tree. `born`: when it
+/// started (`started_of`), where that is known; a process of that pid begun at
+/// another time is not it, and is left alone.
+pub fn end_tree(root: u32, born: Option<u64>) {
     let (root, me) = (root as i32, std::process::id() as i32);
     if root <= 1 || root == me {
         return;
     }
     // Nothing to look with: the group and the process itself, as a last resort.
     if os::pids().is_none() {
+        if born.is_some_and(|born| os::gone(root, born)) {
+            return;
+        }
         // SAFETY: plain signals, to the pid its owner asked to end.
         unsafe {
             libc::killpg(root, libc::SIGKILL);
@@ -152,7 +160,7 @@ pub fn end_tree(root: u32) {
     let child_of = crate::lifecycle::is_core().then_some(me);
     let keeper = format!("{MARK}={KEEPER}");
     freeze_and_end(|all| {
-        tree(all, root, me, child_of)
+        tree(all, root, me, child_of, born)
             .into_iter()
             .filter(|p| !os::environment(p.pid).is_some_and(|env| holds(&env, &keeper)))
             .cloned()
@@ -367,29 +375,34 @@ mod tests {
 
     #[test]
     fn a_tree_is_all_that_hangs_from_its_root_and_nothing_that_outlived_its_tool() {
-        assert_eq!(pids(tree(&a_tree(), 200, 100, Some(100))), [200, 201, 210, 211, 212, 214]);
+        assert_eq!(pids(tree(&a_tree(), 200, 100, Some(100), None)), [200, 201, 210, 211, 212, 214]);
     }
 
     #[test]
     fn with_its_root_gone_a_tree_is_what_is_left_of_its_group() {
         let all: Vec<Proc> = a_tree().into_iter().filter(|p| p.pid != 200).collect();
-        assert_eq!(pids(tree(&all, 200, 100, Some(100))), [201], "the tool's parent link went with the root");
-        assert!(tree(&all, 999, 100, Some(100)).is_empty());
+        assert_eq!(pids(tree(&all, 200, 100, Some(100), Some(7))), [201], "the tool's parent link went with the root");
+        assert!(tree(&all, 999, 100, Some(100), None).is_empty());
     }
 
     #[test]
     fn a_live_pid_that_is_no_child_of_the_core_is_some_other_programs() {
         let mut all = a_tree();
         all[1].parent = 1;
-        assert!(tree(&all, 200, 100, Some(100)).is_empty(), "the pid is another's, and so is the group of that number");
+        assert!(tree(&all, 200, 100, Some(100), None).is_empty(), "the pid is another's, and so is the group of that number");
+        // Another child of the core with the pid is told by when it started.
+        let all = a_tree();
+        let started = all.iter().find(|p| p.pid == 200).unwrap().started;
+        assert!(tree(&all, 200, 100, Some(100), Some(started + 1)).is_empty());
+        assert_eq!(pids(tree(&all, 200, 100, Some(100), Some(started))), [200, 201, 210, 211, 212, 214]);
         // The window, killing a core it may not have started.
-        assert_eq!(pids(tree(&a_tree(), 100, 42, None)), [100, 200, 201, 210, 211, 212, 214]);
+        assert_eq!(pids(tree(&a_tree(), 100, 42, None, None)), [100, 200, 201, 210, 211, 212, 214]);
     }
 
     #[test]
     fn a_process_older_than_what_it_would_hang_from_does_not() {
         let all = [p(200, 100, 200, 600), p(201, 200, 300, 500), p(202, 1, 200, 500), in_session(200, p(203, 1, 203, 500))];
-        assert_eq!(pids(tree(&all, 200, 1, None)), [200]);
+        assert_eq!(pids(tree(&all, 200, 1, None, None)), [200]);
     }
 
     /// A process that goes on saying `text` as `sh`, leading a group of its own.
@@ -413,7 +426,7 @@ mod tests {
         assert!(on.iter().chain(&left).all(|pid| os::read(*pid).is_some()));
         // Said is not done: until that tool has exited, what it left still hangs from it.
         assert!(within(3000, || os::read(gone[0]).is_none()), "the tool that exits has");
-        end_tree(turn.id());
+        end_tree(turn.id(), None);
         assert!(all_gone_within(&mut turn, &on, 3000), "the tool commands go too");
         assert!(os::read(left[0]).is_some(), "what outlived its tool is let go of");
         clean_up(&mut turn, &left);
@@ -448,7 +461,7 @@ mod tests {
         let holding = |proc: &Proc| os::environment(proc.pid).is_some_and(|env| holds(&env, &format!("{MARK}={mark}")));
         let any_left = || os::pids().unwrap().into_iter().filter_map(os::read).any(|p| holding(&p));
         assert!(any_left());
-        end_tree(turn.id());
+        end_tree(turn.id(), None);
         let deadline = Instant::now() + Duration::from_secs(3);
         while any_left() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -463,12 +476,51 @@ mod tests {
         let left = the(&said(&mut turn, 1), "left");
         turn.wait().unwrap();
         assert!(os::read(left[0]).is_some());
-        end_tree(turn.id());
+        end_tree(turn.id(), None);
         let deadline = Instant::now() + Duration::from_secs(3);
         while os::read(left[0]).is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(os::read(left[0]).is_none());
+    }
+
+    /// Its first thread's end takes neither it nor its mark out of the job.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_whose_first_thread_is_over_goes_with_its_job() {
+        let start = |mark: &str| {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "environments::update::tests::program_without_its_first_thread", "--ignored"])
+                .env("LUNA_PROGRAM_TEST", "half-gone")
+                .env(MARK, mark)
+                .process_group(0)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            let over = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| os::parse_stat(pid, &stat).unwrap().1);
+            assert!(within(10_000, over), "its first thread goes on");
+            (child, pid)
+        };
+        let mark = format!("test-{}-half", std::process::id());
+        let (mut by_mark, pid) = start(&mark);
+        let found = os::read(pid);
+        // By its mark alone: nothing else ties it to the job.
+        let job = Record { leaders: Vec::new(), ..record_of(&by_mark, &mark) };
+        let ended = end_job(&job, &HashSet::new(), Duration::from_secs(3));
+        let gone = all_gone_within(&mut by_mark, &[pid], 3000);
+        clean_up(&mut by_mark, &[]);
+        let found = found.expect("others of its threads work");
+        assert!(gone && ended == (true, vec!["half-gone".to_string()]), "{ended:?}");
+        assert!(os::gone(pid, found.started));
+
+        let (mut root, pid) = start("");
+        let started = os::read(pid).map(|p| p.started);
+        let lives = started.is_some_and(|started| !os::gone(pid, started));
+        end_tree(root.id(), started);
+        let gone = all_gone_within(&mut root, &[pid], 3000);
+        clean_up(&mut root, &[]);
+        assert!(lives && gone);
     }
 
     #[test]
@@ -479,7 +531,7 @@ mod tests {
         // The shell says the pid as it forks, and the mark is there only from the exec.
         let its_mark = format!("{MARK}={KEEPER}");
         assert!(within(3000, || os::environment(keeper[0]).is_some_and(|env| holds(&env, &its_mark))), "it has its mark");
-        end_tree(core.id());
+        end_tree(core.id(), None);
         assert!(all_gone_within(&mut core, &other, 3000));
         assert!(os::read(keeper[0]).is_some(), "the core's death is what it is there for");
         clean_up(&mut core, &keeper);

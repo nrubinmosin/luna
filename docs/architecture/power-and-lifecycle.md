@@ -29,7 +29,7 @@ off when everything is done, and how its own processes start, update and end.
 | `coreproc.rs`, `corelink.rs`, `ipc.rs` | the core's life, the window's link, the frame protocol |
 | `elevation.rs` | no CLI as administrator: the window's de-elevated core start, the refusal everywhere a CLI starts |
 | `lifecycle.rs` | exit reasons, the `--watch-exit` watcher, `luna.run`, Restart window |
-| `log.rs` | `luna.log` |
+| `log.rs`, `log/queue.rs` | `luna.log`; the queue of lines on their way to it |
 
 ## The lifecycle record
 
@@ -171,7 +171,16 @@ rollout says a turn runs, and what either CLI shows before its first turn
   prompt, `SessionStart` firing inside that turn), one
   that will not open or breaks off mid-read (`pty::lines_from`; the scan read
   before is no word on what came since), or one with no turn event read yet.
-  Its subagents come off their own rollouts (`children_at_work`): one begun
+  Its subagents come off their own rollouts (`children_at_work`), found in
+  one listing of the account's day folders for all its chats (`Listings`),
+  made anew in every pass, a due power-off's own among them, and only after
+  every chat's own rollout was read, so it holds what a turn read as ended
+  had begun. Which rollout a chat is on is asked once in a pass, for its turn
+  and its subagents alike. A switch (`/new`, `/resume`) after that is the next
+  pass's: it takes a key, which moves the last activity before it reaches the
+  terminal (`write_for`), and a due power-off reads that after its pass
+  (`barrier`), so it holds whether or not a hook or the title told of the
+  switch. One begun
   dated before the spawn counts when it was not there at the first look; one
   found is kept for the process's life, past the two weeks of folders looked
   at; a folder that will not list or a subagent's rollout that will not read
@@ -277,8 +286,11 @@ the session tracks it.
 
 Each chat launch has one reaper shared by the process watch, PTY reader,
 and explicit stop. The first to confirm exit sweeps the job and caches the
-CLI's status. The process watch can do this while a leftover holds the PTY
-open. Login skips the exit sweep so its browser can remain open.
+CLI's status, then lets go of the process and job handles: the entry of an
+ended chat stays for as long as its pane, and its pid may be another
+process's from then on, so nothing is sent to it (`ChatExit`). A program
+the sweep spared runs on. The process watch can do this while a leftover
+holds the PTY open. Login skips the exit sweep so its browser can remain open.
 
 Windows spares visible windows and their descendants and rechecks job
 membership on the handle it terminates. A failed job, window, or parent
@@ -331,7 +343,9 @@ reaches one child, and macOS has none. A job there is what carries its mark
 (`LUNA_JOB`; for Codex also `CODEX_THREAD_ID`, set after its environment
 filter), the turns' processes by pid and start time with their groups, and all
 below by parent link. Stops go top down; on Linux each signal through a pidfd,
-never to a group by number. Each tied job is a file in `<data>/tied-jobs/`, so letting go is one unlink a
+never to a group by number. A process whose first thread is over is a zombie in
+`/proc` while its others work: its pidfd tells the two apart (`procs/pidfd.rs`),
+and another thread shows its mark. Each tied job is a file in `<data>/tied-jobs/`, so letting go is one unlink a
 full disk does not refuse; the next core ends what is left before it takes
 helpers up (`end_last_ties`). A pid whose start time differs is another's and
 left alone, a file of another boot names nothing, and a job not seen out stays
@@ -343,7 +357,9 @@ process, what it started, and what is in a group or session one of those leads,
 stopped top down and looked below again so nothing forks out, then killed. So
 `luna_session_stop`, an interrupt, a core's stop and a chat that would not quit take the
 tool commands with them. In the core a live pid that is no child of the core is
-another program's and is left alone.
+another program's and is left alone; the kill of a helper's turn also goes by
+when the turn's process started, as another CLI of the core's may have the pid
+(`background/mod.rs` `TurnProcess`).
 
 ## Power across targets
 
@@ -532,12 +548,18 @@ first. Only on consent does Luna ask guests to wind down in parallel
 - An armed rule that does not fire logs `armed, not firing: <chat> <why>` on
   change (at most once a minute) and every 10 minutes; the hold logs
   `awake hold set: <who>` / `let go: … last held by <who>` and every hour what
-  keeps it (`HOLD_LOG_EVERY_MS`).
+  keeps it (`HOLD_LOG_EVERY_MS`). Arming, disarming and these lines are INFO.
+  `<why>` says what a chat does without the names of the commands and tasks it
+  runs, names a helper by its id alone, and of an environment's sessions says
+  only that they work or wait, as their words are the guest's
+  (`power/rule.rs` `blockers`).
 
 ## Core and window lifecycle
 
 - The core: `--core`, one per data dir (`core.lock`), from a copy of the exe on
-  Windows. It exits after 10 minutes with no window and no session; a helper in
+  Windows. The one that has the lock goes over the data folder's permissions
+  (`hold_data_dir`): that pass keeps folders from being renamed, which a CLI
+  update in the running core does, so a second core leaves without one. It exits after 10 minutes with no window and no session; a helper in
   a turn counts, and so does one with what its turns left still in its job
   (`background::running`, `Life::active`). Leaving, it stops every helper's turn with its
   process tree (`background::stop_all`) and takes `core.json` (and off Windows
@@ -567,7 +589,11 @@ first. Only on consent does Luna ask guests to wind down in parallel
   **Restart core** and `--stop-core` skip guest confirmation. They still
   exclude in-flight operations but can end the native core even if Docker
   is unavailable. An armed or closing power rule prevents automatic exit
-  and replacement. Control pipes never count as guest windows.
+  and replacement. It is in the core's memory alone, so a restart the person
+  asks for ends it, and the window says so before
+  ([native window](native-window.md)). A rule armed in the instant between the
+  last state the window got and the stop ends without a word; at worst the PC
+  stays on. Control pipes never count as guest windows.
   A window-only update can keep an older native core with the same
   fingerprint. Docker operations require the exact release too. On
   Windows the executable copy key for Docker-enabled builds hashes the
@@ -612,8 +638,8 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   window starts writes its own `core.json` over it. A stale `core.json` alone
   (its pid gone) blocks nothing; an old core still running holds `core.lock`,
   so the new one leaves at once and no core comes up for the window. A
-  core of another build with no sessions is replaced at once; with sessions only
-  on a button. So is one with `Welcome.environment_work` (`coordinator::busy`):
+  core of another build with no sessions is replaced at once as the window
+  starts; with sessions, or met after a restart (`meet`), only on a button. So is one with `Welcome.environment_work` (`coordinator::busy`):
   work on an environment goes on, a power rule is armed, or an environment is
   not known to be idle, as with a chat open in it. An update through the
   updater or by Setup meets it the same way: it stops the sessions of This PC
@@ -729,8 +755,40 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
 - **Why Luna stopped** (`lifecycle.rs`): its own exits with a reason (tray Quit,
   an update, OS sign-out or shutdown); the `--watch-exit <pid>` watcher logs the
   exit code (a kill from outside vs. a crash, and whether Task Manager was
-  open); `luna.run` holds the last sign of life for the next launch, which
-  reports event-loop hangs, machine sleep and reboots in between.
+  open); `luna.run` (the core's: `luna.core.run`) holds the last sign of life
+  for the next launch, which reports event-loop hangs, machine sleep and
+  reboots in between.
+- **The heartbeat** (`lifecycle.rs` `Heart`), every 10 s, keeps that file fresh
+  and pings the window's event loop, one ping at a time. Every age is measured
+  on a clock that only goes forward and stands still while the machine sleeps
+  (`diagnostics::awake_ms`).
+  - "The event loop has not answered for N s" is the age of a ping the loop has
+    not run, from 30 s on. The core has no loop, sends no ping and never says it.
+  - "The heartbeat itself was held up for N s" is its own thread coming 20 s or
+    more late, in either process. That beat warns of nothing in the loop, which
+    may have been held along with it: the next one does, by the ping's true
+    age. Nor does the record then give the loop an age that the next start
+    would report as a frozen window.
+  - "Woke after N s asleep" goes by the system's count of its sleep, from 60 s on.
+  - A ping dropped without a run means the loop has ended: a long quit is not
+    taken for a hang.
+- **The run's record** is written by one thread (`Keeper::write_out`), always as
+  it is by then, and changed under a lock no write is done under. So an old
+  heartbeat cannot replace an exit's record, and whoever needs the file
+  written (an exit, the panic hook) waits for it only as long as it chooses to.
+- **The time of a way out** (`lifecycle::deadline`): its waits for the record and
+  for the log share 2 s, by the clock from `mark_exit` on, and each gets 50 ms
+  once those are over. A Quit's window marks its record and waits for it only
+  after the core has gone (`exit_written`), as the core does after its
+  sessions, so the two wait for a drive at the same time. This bounds those
+  waits alone: the chat list has its own limits (native-window.md), and other
+  file calls on the way out, such as removing `core.json`, have none. A way out
+  taken back (an install that failed) has 2 s of its own to get that into the
+  record, and gives its limit up. A panic with no way out noted has 2 s of its
+  own too, so one that was caught takes none from a later way out. At the end of the Windows
+  session the time the window's writers took counts as well, and what is left
+  bounds the last try at the chat list, since Windows gives the whole of it
+  about 5 s.
 
 ## Updates
 
@@ -849,18 +907,65 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
 `luna.log` beside the exe (or in the data dir fallback) takes warnings, errors
 and INFO events only: session start / exit / delete, helper turns, one line per
 MCP call (caller, tool, target, outcome, duration, steering arguments, never
-text), notices, and the awake hold at INFO. The automatic restart countdown
-is INFO, and countdown cancellation or action failure still warns.
+text: a search by its length; a call whose arguments do not fit by the argument's
+name and what is wrong with it, without a value; a `luna_session_answer` that
+failed because the answer does not fit what is asked in fixed words, since its
+error quotes the question; of a result, numbers, ids and single words, any other
+text by its length, and a failed turn a wait tells of by its kind), notices, and
+the awake hold at INFO.
+The automatic restart countdown is INFO, and countdown cancellation or action failure still warns.
 Successful launch handovers, announced exits, ordinary build-to-build
 core replacements, and event-loop recovery are INFO. A stalled event loop, a
-lost core connection, and an unannounced exit are WARN.
+held heartbeat, a lost core connection, and an unannounced exit are WARN.
 
-A helper turn's line gives the CLI's arguments with the chat's hook
-URL, which carries its secret, as `<hook-url>`, and the
-helper's identity line as its length (`background/run.rs` `args_for_log`).
-Sessions are named by id and chat name (`agents::label`). Every line names the version; each launch opens with a
-`START` line. gpui's and the window crate's own warnings and errors come in
-through the `log` facade (native.rs `ToLunaLog`).
+An MCP call refused for what its caller asked (an unknown session, a scope it
+may not use, arguments that do not fit) is INFO; one that was allowed and
+failed warns (`mcp/dispatch.rs`).
+
+A helper turn's line gives the CLI's arguments that vary between helpers and
+turns, with the chat's hook URL, which carries its secret, as `<hook-url>`
+(`background/run.rs` `args_for_log`).
+What was written for a session (a prompt, `constraints`, what a subagent was
+for) is logged as a count, or as the path of the private file that holds it.
+A failed helper turn is logged by its kind, its exit code and Luna's own words;
+the CLI's are in the helper's record alone (`run.rs` `log_failed_end`).
+Sessions are named by id, and by name where a person or a caller gave it
+(`agents::label`; `Registry::given`): one that Luna or a CLI made from what was
+asked stays out. `agents::shown` is the name for a person or a session that may
+see it, and `agents::for_log` takes made names out of a text that has them. An
+earlier version's log lines stay as they were written. Every line names the
+version; each launch opens with a `START` line. gpui's and the window crate's
+own warnings and errors, and the window crate's information, come in through the
+`log` facade (native.rs `ToLunaLog`).
+
+**The queue** (`log/queue.rs`). In the window and the core one thread writes the
+file, under the lock the processes share and across its rotation; the exit
+watcher, the keeper and the short-lived launches write their few lines
+themselves. Whoever logs a line hands it over and waits about 10 ms at most
+for it to be in the file, as it is while the file answers. The first line past
+that marks the file as behind, and nobody waits for it again until the queue is
+empty. What that leaves of a process that ends:
+
+| The end | The lines so far |
+| --- | --- |
+| A way out, a panic | `log::flush` waits for the queue as long as the way out has left (`lifecycle::deadline`); what the file has not taken by then is lost |
+| A crash, an abort, a kill, while the file answers | in the file before their callers went on |
+| The same, behind a file that does not answer | what is still in the queue is lost |
+
+The queue holds 1,024 lines and 1 MiB. INFO and DIAG lines are refused at three
+quarters of either, WARN and ERROR once it is full; the newest are the ones
+dropped. Once the queue is through, a line says how many of which level and
+from when to when. An append that failed part way leaves a piece of a
+line: the piece counts as refused, and the next line, whichever process writes
+it, starts on one of its own (`log.rs` `cut_short`). Lines the file refused (a full disk), and what a panic of the
+writer's own thread would have logged, are counted in the same way and said
+after the next line the file takes. A message is cut at 16 KiB, with how much
+is missing.
+A line keeps the time it was written at, so the two processes' lines may stand
+out of order after a wait.
+
+The settings' notice of choices they are about to drop (`log::write_checked`) is
+written by its caller: the settings are saved only if it is in the file.
 
 ## Failure modes
 

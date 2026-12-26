@@ -50,13 +50,14 @@ fn spec(provider: Provider) -> SessionSpec {
 }
 
 fn link(state: LinkState, revision: u64) -> Value {
-    serde_json::to_value(CoreState { state, core: (state == LinkState::Up).then(demo::core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state, core: (state == LinkState::Up).then(demo::core), error: None, revision, ..Default::default() })
+        .unwrap()
 }
 
 /// `up`, a core of `pid`.
 fn up_as(pid: u32, revision: u64) -> Value {
     let core = crate::dto::Core { pid, ..demo::core() };
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() }).unwrap()
 }
 
 /// A pane on a session of `provider`, the core first answered as `first`,

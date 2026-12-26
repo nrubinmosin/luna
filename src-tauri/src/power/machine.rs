@@ -461,6 +461,7 @@ impl PowerSteps for Real<'_> {
     fn leaving(&mut self) {
         // For the next start to read: the OS ends this process with no word to it.
         self.noted = crate::lifecycle::exiting("shut-down-when-done: the OS is taking the PC down");
+        crate::log::flush();
     }
 
     fn staying(&mut self) {

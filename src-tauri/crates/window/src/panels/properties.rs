@@ -440,7 +440,7 @@ impl PropertiesPanel {
             .and_then(local_reset)
             .map(|time| format!("Current turn started at {time}"))
             .or_else(|| data.last_activity.as_deref().and_then(local_reset));
-        let started = data.started_ms.and_then(|ms| i64::try_from(ms).ok()).map(local_time);
+        let started = data.started_ms.and_then(|ms| i64::try_from(ms).ok()).and_then(local_time);
         let turns = data.turns.map(|count| count.to_string());
         let pid = data.pid.map(|pid| pid.to_string());
         let context = data.context.as_ref().map(|c| format!("{}% · {} of {} tokens · {}", c.pct, c.tokens, c.window, c.basis));
@@ -501,7 +501,7 @@ impl PropertiesPanel {
 
     fn mcp(&self, view: &Rows<'_>, p: &Palette, cx: &mut Context<Self>) -> Div {
         let tools = self.data.tools.or_else(|| self.chat.as_ref().map(|chat| chat.tools));
-        let last = self.data.tools_seen_ms.and_then(|ms| i64::try_from(ms).ok()).map(local_time);
+        let last = self.data.tools_seen_ms.and_then(|ms| i64::try_from(ms).ok()).and_then(local_time);
         let status = match (tools, last.as_deref()) {
             (Some(true), Some(time)) => format!("Last authenticated request at {time}"),
             (Some(true), None) => "Configured · no request seen yet".into(),
@@ -888,7 +888,18 @@ impl RenderOnce for PropertyValue {
         let state = window.use_keyed_state(self.key, cx, |window, cx| {
             TextareaState::new(window, cx).soft_wrap(true).auto_grow(1, 200).default_value(self.value)
         });
-        Textarea::new(&state).readonly(true).appearance(false).bordered(false).xsmall().w_full().text_size(u(12.)).line_height(u(16.))
+        // A field takes the theme's text color unless it is given one; a value
+        // keeps the color of what it stands in.
+        let color = window.text_style().color;
+        Textarea::new(&state)
+            .readonly(true)
+            .appearance(false)
+            .bordered(false)
+            .xsmall()
+            .w_full()
+            .text_color(color)
+            .text_size(u(12.))
+            .line_height(u(16.))
     }
 }
 

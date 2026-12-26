@@ -15,6 +15,9 @@ use std::os::unix::{
 use std::path::Path;
 use std::thread;
 
+mod logs;
+mod sweep;
+
 fn proxy(root: &Path) -> Proxy {
     let config=strict(br#"{"environment":"guest","environment_name":"work","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/guest/work","work_volume":"work","socket_volume":"ipc","private_volumes":["management","exe","state"]}"#).unwrap();
     Proxy::new(config, root.join("engine"), root.into(), root.join("work")).unwrap()
@@ -446,7 +449,7 @@ fn a_refusal_names_only_the_settings_behind_it() {
         ("Isolation", json!("x")),
         ("VolumeDriver", json!("other")),
         ("LogConfig", json!({"Type":"syslog"})),
-        ("LogConfig", json!({"Type":"json-file","Config":{"max-size":"1m"}})),
+        ("LogConfig", json!({"Type":"json-file","Config":{"max-size":"1m","tag":"x"}})),
         ("BlkioWeightDevice", json!([{}])),
         ("BlkioDeviceReadBps", json!([{}])),
         ("BlkioDeviceWriteBps", json!([{}])),
@@ -709,15 +712,28 @@ fn drain_survives_control_disconnect_and_fails_readiness() {
 }
 
 #[test]
-fn version_response_and_ping_advertise_only_145() {
+fn version_tells_what_the_clients_need_and_nothing_else_of_the_engine() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
-    let version = json!({"ApiVersion":"1.57","Components":[{"Name":"Engine","Details":{"ApiVersion":"1.57","MinAPIVersion":"1.40"}}]});
-    let engine = fake(root.path(), vec![(200, version); 2]);
+    let version = json!({
+        "Platform":{"Name":"Docker Desktop 4.103.0 (249122)"},
+        "Components":[
+            {"Name":"Engine","Version":"29.10.2","Details":{"ApiVersion":"1.57","MinAPIVersion":"1.40","KernelVersion":"7.0.14-linuxkit"}},
+            {"Name":"containerd","Version":"v2.4.2","Details":{"GitCommit":"b7a2526"}},
+        ],
+        "Version":"29.10.2", "ApiVersion":"1.57", "MinAPIVersion":"1.40", "Os":"linux", "Arch":"amd64", "GitCommit":"d47b472",
+        "GoVersion":"go1.27.5", "KernelVersion":"7.0.14-linuxkit", "BuildTime":"2026-12-10T20:26:38Z", "Added later":"private",
+    });
+    let engine =
+        fake(root.path(), vec![(200, version.clone()), (200, version), (200, json!({"Version":{"Name":"private"}})), (500, json!({}))]);
     assert!(run(&p, "HEAD", "/_ping", &[]).contains("API-Version: 1.45\r\n"));
-    let v = run(&p, "GET", "/version", &[]);
-    assert!(v.contains(r#""ApiVersion":"1.45""#) && v.contains(r#""MinAPIVersion":"1.45""#));
-    assert!(!v.contains("1.57") && !v.contains("1.40"));
+    let told = |reply: String| serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        told(run(&p, "GET", "/version", &[])),
+        json!({"Version":"29.10.2","ApiVersion":"1.45","MinAPIVersion":"1.45","Os":"linux","Arch":"amd64"})
+    );
+    assert_eq!(told(run(&p, "GET", "/version", &[]))["Version"], Value::Null);
+    assert!(run(&p, "GET", "/version", &[]).starts_with("HTTP/1.1 502 "));
     engine.join().unwrap();
 }
 
@@ -856,7 +872,7 @@ fn published_ports_hold_until_approved() {
             let stamp = actual["Labels"]["io.github.nrubinmosin.luna.receipt"].as_str().unwrap();
             assert_eq!(stamp.len(), 32);
             let expected = json!({"Image":"i","Cmd":["true"],"Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":stamp},
-                "HostConfig":{"NetworkMode":"guest-net",
+                "HostConfig":{"NetworkMode":"guest-net","LogConfig":{"Type":"json-file","Config":{"max-size":"10m","max-file":"3"}},
                 "PortBindings":{"80/tcp":[{"HostIp":"192.0.2.1","HostPort":"8080"},{"HostIp":"127.0.0.1","HostPort":"8081"},
                     {"HostIp":"[]","HostPort":"8082"}]},"Mounts":[
                 {"Type":"volume","Source":"work","Target":"/mnt","ReadOnly":true,"VolumeOptions":{"NoCopy":true,"Subpath":"x"}},
@@ -2040,6 +2056,44 @@ fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
 }
 
 #[test]
+fn host_bind_refusal_names_the_limit_it_met() {
+    use super::host_bind::{Action, Bind, OWN_LIMIT, SHARED_LIMIT};
+    use std::time::{Duration, Instant};
+    for (action, full, said) in [
+        (Action::Reserve, "environment", OWN_LIMIT),
+        (Action::Reserve, "shared", SHARED_LIMIT),
+        // Before the person is asked.
+        (Action::Check, "environment", OWN_LIMIT),
+        (Action::Verify, "environment", "Windows host bind could not be verified"),
+    ] {
+        let control = super::control::Control::default();
+        let refused = thread::scope(|scope| {
+            let (link, sidecar) = UnixStream::pair().unwrap();
+            // SAFETY: geteuid has no preconditions or side effects.
+            scope.spawn(|| control.serve_with_receipts(sidecar, unsafe { libc::geteuid() }, Some));
+            let binds = vec![Bind { source: "E:/data".into(), read_only: true }];
+            let asked = scope.spawn(|| control.resolve_binds("guest", &"a".repeat(32), action, binds));
+            let mut link = BufReader::new(link);
+            let end = Instant::now() + Duration::from_secs(6);
+            let mut call = |command: Value| {
+                writeln!(link.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                link.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap_or_default()
+            };
+            while call(json!({"op":"bind_probe"}))["probe"].is_null() {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            }
+            call(json!({"op":"bind_result","id":"a".repeat(32),"full":full}));
+            drop(link);
+            asked.join().unwrap().unwrap_err()
+        });
+        assert!(matches!(refused, super::Error::Denied(why) if why == said), "{refused:?}");
+    }
+}
+
+#[test]
 fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
@@ -2416,6 +2470,28 @@ fn build_load_and_import_do_not_ask_and_load_rechecks_the_destination() {
     assert!(run(&p, "POST", "/images/load", &payload).contains("unexpected image"));
     assert_eq!(server.join().unwrap().len(), 4);
     assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
+fn a_refused_archive_is_told_what_is_wrong_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let payload = crate::archive::fixture(&[("manifest.json", "[{\"caf\u{e9}\":1}]")]);
+    let reply = run(&p, "POST", "/images/load", &payload);
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("not plain ASCII") && reply.contains("docker save"), "{reply}");
+}
+
+#[test]
+fn load_sends_the_archive_it_rebuilt() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let payload = crate::archive::fixture(&[("a-blob", "first"), ("manifest.json", "[]")]);
+    let sent = crate::archive::rebuild(&payload).unwrap();
+    assert_ne!(sent, payload);
+    let server = fake(root.path(), vec![(200, json!({"stream":"done"}))]);
+    assert!(run(&p, "POST", "/images/load", &payload).contains("done"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0].split_once("\r\n\r\n").unwrap().1, std::str::from_utf8(&sent).unwrap());
 }
 
 #[test]

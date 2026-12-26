@@ -597,8 +597,13 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
                 // The API's word where its stream gave one, as a chat's
                 // `StopFailure` does: a usage limit is then the record's
                 // `usageLimit`, whatever the result's text says.
-                let kind = e.run.as_ref().and_then(|run| run.api_error);
-                e.error = Some(kind.map_or(why, str::to_owned));
+                match e.run.as_ref().and_then(|run| run.api_error) {
+                    Some(kind) => e.error = Some(kind.into()),
+                    None => {
+                        let kind = failed_result(sub, &why);
+                        cli_failed(e, why, kind);
+                    }
+                }
             }
             // Moved from its queue to its stdin: saved as such, so that a core
             // gone meanwhile settles it against the conversation (persist.rs).
@@ -607,6 +612,33 @@ pub(super) fn on_claude_event(e: &mut Entry, v: &Value) -> bool {
         _ => {}
     }
     false
+}
+
+/// The turn failed, as its CLI says in words of its own: its error, and the
+/// `kind` of failure that Luna's log has instead (`run::log_failed_end`).
+/// Whoever calls it keeps the words in the helper's record (`note`).
+pub(super) fn cli_failed(e: &mut Entry, why: String, kind: String) {
+    e.cli_error = Some((why.clone(), kind));
+    e.error = Some(why);
+}
+
+/// Whether `s` reads as a name a CLI gives a kind of error, no text of anyone's.
+pub(super) fn error_name(s: &str) -> bool {
+    (1..=60).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// What kind of failure a `result` that failed is: its subtype, and the status
+/// the API answered with where its text begins with one (2.1.325: "API Error:
+/// 529 …").
+fn failed_result(sub: Option<&str>, why: &str) -> String {
+    let status = why.strip_prefix("API Error: ").map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default());
+    let status = status.filter(|digits| digits.len() == 3).map(|digits| format!("API error {digits}"));
+    // An error of the API's comes as a `success` that is an error.
+    let known: Vec<_> = sub.filter(|sub| *sub != "success" && error_name(sub)).map(str::to_owned).into_iter().chain(status).collect();
+    match known.is_empty() {
+        true => "a result that says it failed".into(),
+        false => format!("a result that says it failed: {}", known.join(", ")),
+    }
 }
 
 /// Keeps a shell or a monitor a subagent of its started (`subagents_tasks`),
@@ -899,7 +931,8 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
     // busy from the claim above until this has moved the retried requests.
     crate::agents::retry_deliveries(id, &retried, count);
     reg().1.notify_all();
-    crate::log::info("background", &format!("{} turn over, code {code:?}", crate::agents::label(id)));
+    let of = code.map_or_else(|| "unknown".into(), |code| code.to_string());
+    crate::log::info("background", &format!("{} turn over, code {of}", crate::agents::label(id)));
     // A Codex server names no model but a reroute's, which stands for its turn;
     // otherwise its rollout says what the turn ran on, read with the lock let go.
     // Not of a turn the model never got to: the rollout names the model it was
@@ -918,6 +951,7 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
         save();
         let _ = start(id, &text);
     }
+    keep_for_deleted(id);
     changed();
 }
 

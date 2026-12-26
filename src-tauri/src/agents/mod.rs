@@ -30,6 +30,7 @@ mod delivery;
 pub(crate) mod escalate;
 mod handover;
 mod held;
+mod keep;
 mod list;
 mod lost;
 mod notifier;
@@ -47,6 +48,7 @@ pub(crate) fn known_account_paths() -> Vec<std::path::PathBuf> {
 }
 mod said;
 pub(crate) mod spawn;
+mod stretch;
 mod teardown;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -57,6 +59,7 @@ mod wait;
 pub(crate) use admission::{command_prefix, command_reach_now};
 #[cfg(test)]
 pub use answer::answer;
+pub(crate) use answer::QUOTING;
 pub use answer::{answer_asking, Given};
 #[cfg(test)]
 pub(crate) use ask::DETAIL_MAX;
@@ -73,6 +76,7 @@ pub use held::held_count;
 pub(crate) fn caller_worktree_for_test(caller: &str) -> Option<String> {
     spawn::folder::caller_worktree(caller)
 }
+pub(crate) use keep::hold as hold_notes;
 pub use list::{account_get, account_list, session_get, session_list, SessionQuery};
 pub(crate) use list::{resolve_session, session_properties, SessionTarget};
 pub use lost::undelivered_left;
@@ -92,6 +96,8 @@ pub use question::{clear_question, question_of};
 pub(crate) use read::{observe_claude_switch, observe_transcript};
 pub use read::{read, report_get, Message};
 #[cfg(test)]
+pub(crate) use registry::set_name;
+#[cfg(test)]
 pub use registry::set_task_for_test;
 #[cfg(test)]
 pub use registry::DEV_CALLER;
@@ -99,21 +105,22 @@ pub(crate) use registry::{
     authenticated_mcp, mint, provider_of, record_chat_launch, still_persons_chat, turn_exited, turn_starts, Standing,
 };
 pub use registry::{
-    caller_of, chat_name, chat_names, has_tools, in_scope, is_known, is_persons_chat, label, own_or_self, parent_of, presented, presenting,
-    register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,
+    caller_of, chat_name, chat_names, for_log, has_tools, in_scope, is_known, is_persons_chat, label, name_given, own_or_self, parent_of,
+    presented, presenting, register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, shown, task_of,
 };
 pub(crate) use registry::{
     carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
 };
 pub use registry::{helpers_owing, key_generation, ownership_of};
-pub(crate) use said::note_file;
+pub(crate) use said::{copy_file, note_file};
 pub use spawn::account::account_usage;
 #[cfg(any(test, luna_test))]
 pub use spawn::spawn;
 pub use spawn::{spawn_asking, Constraint, SpawnParams};
+pub(crate) use stretch::{Most, Stretch, Taken};
 #[cfg(test)]
 pub use teardown::news_for;
-pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_began, turn_folder_skills, AtStake};
+pub use teardown::{at_stake, delete, delete_by_user, forget, kill, may_end, queued_refused, turn_began, turn_folder_skills, AtStake};
 pub use wait::{report_reply, wait, wait_many, ReportPart};
 
 use held::held_sender;

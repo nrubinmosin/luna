@@ -5,7 +5,7 @@
 #
 # The gate checks the Rust pin against rust-toolchain.toml. Debian trixie
 # provides the NSIS 3.11 headers used by the installer.
-FROM rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa9887f3439c62000e429963371b376bac8d38c31
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     nsis lld llvm clang curl ca-certificates \
@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # rustup has nothing to fetch at build time.
 RUN rustup component add rustfmt clippy \
     && rustup target add x86_64-pc-windows-msvc \
-    && cargo install --locked cargo-xwin --version 0.23.1
+    && cargo install --locked cargo-xwin --version 0.25.0
 
 # cargo-xwin downloads the Windows SDK/CRT on first use into this dir;
 # mount a named volume over it to cache between runs.

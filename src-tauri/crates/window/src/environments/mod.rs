@@ -182,19 +182,26 @@ pub struct Environments {
 }
 
 impl Environments {
-    fn merge_offers(&mut self, offers: Self) {
+    /// Takes each offer made for the entry its row shows. Returns the rows
+    /// whose entry has changed since they were read.
+    fn merge_offers(&mut self, offers: Self) -> Vec<String> {
+        let mut changed = Vec::new();
         if self.revision != offers.revision {
-            return;
+            return changed;
         }
         self.update_error = offers.update_error.or(offers.registry_error);
         self.update_busy = offers.update_busy;
         for row in &mut self.environments {
-            if let Some(offer) = offers.environments.iter().find(|o| o.id == row.id && o.fingerprint == row.fingerprint) {
+            let Some(offer) = offers.environments.iter().find(|o| o.id == row.id) else { continue };
+            if offer.fingerprint == row.fingerprint {
                 row.refresh_error = offer.refresh_error.clone();
                 row.offered_digest = offer.offered_digest.clone();
                 row.provisioning = offer.provisioning;
+            } else {
+                changed.push(row.id.clone());
             }
         }
+        changed
     }
 }
 
@@ -366,9 +373,9 @@ fn lifecycle_actions_keep_local_status_when_the_offer_arrives() {
     let mut local = rows("Stopped", "local");
     local.environments[0].offered_digest = None;
     assert!(local.environments[0].can_attach());
-    local.merge_offers(rows("Checking", "stale"));
+    assert_eq!(local.merge_offers(rows("Checking", "stale")), ["env"]);
     assert!(local.environments[0].offered_digest.is_none());
-    local.merge_offers(rows("Checking", "local"));
+    assert!(local.merge_offers(rows("Checking", "local")).is_empty());
     let row = &mut local.environments[0];
     assert!(row.intent(1).is_some());
     assert!(row.lifecycle(1, cmd::ENVIRONMENT_START).is_some());

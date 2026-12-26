@@ -85,11 +85,21 @@ pub fn said(link: &CoreState, was_up: bool) -> Option<Said> {
         // A restart helps only when there is an elevated core with sessions
         // to replace; a window that is itself elevated is mended by starting
         // Luna normally.
-        LinkState::Elevated => (
-            Tone::Trouble,
-            link.error.clone().unwrap_or_else(|| "Luna is running as administrator; restart it normally.".to_owned()),
-            link.core.is_some(),
-        ),
+        LinkState::Elevated => match &link.core {
+            Some(core) => {
+                let refused = link.error.as_ref().map(|why| format!(" It did not restart: {why}")).unwrap_or_default();
+                let text = format!(
+                    "The sessions are running in a Luna core started as administrator ({} running). Restart it to run them normally: \
+                     they quit and resume in the new one.{refused}",
+                    core.sessions
+                );
+                (Tone::Trouble, text, true)
+            }
+            None => {
+                let why = link.error.clone().unwrap_or_else(|| "Luna is running as administrator; restart it normally.".to_owned());
+                (Tone::Trouble, why, false)
+            }
+        },
     };
     Some(Said { tone, text, restart })
 }
@@ -137,6 +147,8 @@ pub struct Banner {
     models: Models,
     /// An update holds the core (`Vitals::core_held`): no Restart.
     held: bool,
+    /// Restart asks first, as drawn last: a power rule is armed, or may be.
+    asks: bool,
     pub(crate) renders: usize,
 }
 
@@ -144,17 +156,17 @@ impl Banner {
     pub fn new(models: Models, cx: &mut Context<Self>) -> Banner {
         cx.observe(&models.core, |_, _, cx| cx.notify()).detach();
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
-        // Drawn again only when the hold changes, not for every change of
-        // the status bar's.
+        // Drawn again only when the hold changes, or whether Restart asks
+        // first, not for every change of the status bar's.
         cx.observe(&models.status, |b: &mut Banner, status, cx| {
-            let held = status.read(cx).core_held();
-            if held != b.held {
-                b.held = held;
+            let now = (status.read(cx).core_held(), b.models.rule_canceled(cx).is_some());
+            if now != (b.held, b.asks) {
+                (b.held, b.asks) = now;
                 cx.notify();
             }
         })
         .detach();
-        Banner { models, held: false, renders: 0 }
+        Banner { models, held: false, asks: false, renders: 0 }
     }
 }
 
@@ -162,6 +174,21 @@ impl Banner {
     /// What the banner says now, its color and buttons aside. For the driver.
     pub(crate) fn unread_text(&self, cx: &App) -> Option<String> {
         settings_said(self.models.core.read(cx))
+    }
+
+    /// Restart the core: at once where no power rule is armed, else, and where
+    /// that is not known, once the person was told that it ends.
+    pub(crate) fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.models.rule_canceled(cx).is_none() {
+            return self.models.restart_core(cx);
+        }
+        // Once this update is over: the dialog reads the window's models.
+        window.defer(cx, crate::dialogs::restart::ask);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asks(&self) -> bool {
+        self.asks
     }
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -208,6 +235,7 @@ fn fill(p: &Palette, tone: Tone) -> gpui::Hsla {
 impl Render for Banner {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        self.asks = self.models.rule_canceled(cx).is_some();
         let core: &CoreLink = self.models.core.read(cx);
         let guest = self.models.host.session_paths().is_guest();
         let unread = self.unread_text(cx);
@@ -234,14 +262,13 @@ impl Render for Banner {
         };
         let text = crate::target_text(&self.models.host.binding().target, said.text, cx);
         let p = self.models.shell.read(cx).palette();
-        let models = self.models.clone();
         let restart = (said.restart && !self.held).then(|| {
             div()
                 .id("core-restart")
                 .selector(|| "core-restart".into())
                 .flex_none()
-                .on_click(move |_, _, cx| models.restart_core(cx))
-                .child(face(&p, RESTART))
+                .on_click(cx.listener(|b, _, window, cx| b.restart(window, cx)))
+                .child(face(&p, if self.asks { format!("{RESTART}…") } else { RESTART.to_owned() }))
         });
         let gone = core.settings_unread().is_some_and(|u| u.gone);
         let defaults = (unread.is_some() && gone).then(|| {
@@ -299,7 +326,7 @@ mod tests {
     use crate::dto::Core;
 
     fn link(state: LinkState, core: Option<Core>, error: Option<&str>) -> CoreState {
-        CoreState { state, core, error: error.map(String::from), revision: 0 }
+        CoreState { state, core, error: error.map(String::from), revision: 0, ..Default::default() }
     }
 
     #[test]
@@ -352,7 +379,11 @@ mod tests {
 
         let stuck = said(&link(LinkState::Elevated, None, Some("why")), false).unwrap();
         assert_eq!((stuck.tone, stuck.restart, stuck.text.as_str()), (Tone::Trouble, false, "why"));
-        assert!(said(&link(LinkState::Elevated, Some(other), Some("why")), false).unwrap().restart);
+        let elevated = said(&link(LinkState::Elevated, Some(other.clone()), None), false).unwrap();
+        assert!(elevated.restart && elevated.text.contains("started as administrator (3 running)"), "{}", elevated.text);
+        assert!(!elevated.text.contains("did not restart"), "{}", elevated.text);
+        let refused = said(&link(LinkState::Elevated, Some(other), Some("An operation is in progress.")), false).unwrap();
+        assert!(refused.restart && refused.text.ends_with("It did not restart: An operation is in progress."), "{}", refused.text);
         assert!(said(&link(LinkState::Elevated, None, None), false).unwrap().text.contains("administrator"));
     }
 }

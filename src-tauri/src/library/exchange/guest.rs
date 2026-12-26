@@ -344,6 +344,7 @@ impl Journal {
                     .collect();
                 vault.put(INSTALL, &Installing { before, environment_before: Some(environment_before), next })?;
                 for (key, old) in removals {
+                    unsealed()?;
                     vault.archive(Some(old))?;
                     patch_item(dirs, &root, &key, Some(old), None, false, || Ok(()))?;
                     if empty_skill(&root, &key)? {
@@ -351,11 +352,13 @@ impl Journal {
                     }
                 }
                 for (from, to, old, new) in moves {
+                    unsealed()?;
                     vault.archive(Some(old))?;
                     vault.archive(Some(new))?;
                     move_item(dirs, &root, &from, &to, old, new)?;
                 }
                 for (key, (old, new)) in additions {
+                    unsealed()?;
                     vault.archive(old)?;
                     vault.archive(Some(new))?;
                     patch_item(dirs, &root, &key, old, Some(new), self.preserved.contains(&key), || Ok(()))?;
@@ -394,6 +397,22 @@ impl Journal {
         }
         Ok(Receipt { revision: self.revision.clone(), edits, outstanding: available().count(), inventory: None, skipped: vec![] })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many items of a test's delivery come before the seal.
+    pub(super) static BEFORE_SEAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuses the next item once a stop or an update holds the environment's
+/// requests. The delivery is finished by the next one (`offered`).
+fn unsealed() -> Result<()> {
+    #[cfg(test)]
+    if let Some(left) = BEFORE_SEAL.get() {
+        BEFORE_SEAL.set(Some(left.checked_sub(1).ok_or(CHANGED)?));
+    }
+    Ok(crate::environments::update::guest_command().map(drop)?)
 }
 
 /// `Vault::expire` for an environment's own archives. Under the Library lock.
@@ -506,6 +525,18 @@ pub(super) fn update(dirs: &Dirs, offer: &Offer, environment_text: bool) -> Resu
     let mut receipt = journal.receipt(&vault, &offer.known, environment_text)?;
     receipt.skipped = skipped;
     Ok(receipt)
+}
+
+/// `update` for an offer of This PC's. One that was broken off leaves open which
+/// of its items are This PC's and which were edited here, and a removal saves no
+/// edit until that is known. So it is settled at once, as the next pass would.
+#[cfg(target_os = "linux")]
+pub(super) fn offered(dirs: &Dirs, offer: &Offer, environment_text: bool) -> Result<Receipt> {
+    update(dirs, offer, environment_text).inspect_err(|_| {
+        if let Err(error) = update(dirs, &Offer::default(), true) {
+            crate::log::warn("library", &format!("A delivery that broke off is not settled yet: {error}"));
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -664,19 +695,35 @@ pub(crate) fn respond(bytes: &[u8], connection: u64, environment_text: bool) -> 
     if offer.known.len() > MAX_ITEMS * 2 || offer.decisions.len() > MAX_ITEMS || offer.confirm.as_ref().is_some_and(|s| !hex(s, 64)) {
         return Err(INVALID.into());
     }
+    // One at a time. A link cut while its offer is still at work here comes
+    // again on another, which is told so and does not queue behind it.
+    static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _working = match WORKING.try_lock() {
+        Ok(working) => working,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err("the offer before this one is still at work".into()),
+    };
+    let waited = crate::diagnostics::time("library-exchange", "guest-lock");
     let _guard = super::super::overview::lock_to_lay_out()?;
+    drop(waited);
+    // Taken under the lock, so that a stop never waits for one that only waits.
+    // While it is held no seal is given, and none is waited for here.
+    let _admission = crate::environments::update::guest_command()?;
     let dirs = Dirs::current();
     static NEWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if NEWEST.fetch_max(connection, std::sync::atomic::Ordering::Relaxed) > connection {
         return Err(CHANGED.into());
     }
     let mut receipt = if offer.manifest.is_some() {
-        update(&dirs, &offer, environment_text)?
+        let _time = crate::diagnostics::time("library-exchange", "guest-write");
+        offered(&dirs, &offer, environment_text)?
     } else {
         let vault = Vault::open(&dirs)?;
         Journal::load(&vault)?.receipt(&vault, &offer.known, environment_text)?
     };
     if offer.manifest.is_some() || offer.confirm.is_some() {
+        unsealed()?;
+        let _time = crate::diagnostics::time("library-exchange", "guest-layout");
         let overview = super::super::overview_confirming(true, offer.confirm.as_deref().map(super::super::Confirmation::Token))?;
         if overview.source_problem.is_some() {
             return Err(INVALID.into());

@@ -3,6 +3,7 @@
 //! live session's status and meta.
 
 use super::*;
+use crate::agents::{Most, Stretch, Taken};
 use crate::codex::environment::Sandbox;
 
 /// The opening prompt never changes, but session_meta asks every few seconds
@@ -520,9 +521,10 @@ pub(crate) fn sent_ids_in(text: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// `sent_ids_in` of a rollout file; none where it will not read.
+/// `sent_ids_in` of a rollout file, a line at a time; none where it will not read.
 pub(crate) fn sent_ids(path: &Path) -> std::collections::HashSet<String> {
-    std::fs::read_to_string(path).map(|text| sent_ids_in(&text)).unwrap_or_default()
+    let Ok(f) = std::fs::File::open(path) else { return Default::default() };
+    crate::pty::read_lossy_lines(std::io::BufReader::new(f)).flat_map(|line| sent_ids_in(&line)).collect()
 }
 
 /// The limit an error message of Codex's says a turn stopped on, in Luna's
@@ -685,9 +687,10 @@ fn cumulative_tokens(info: &Value) -> Option<u64> {
 /// else what its `turn_context` names. A turn with much output pushes those
 /// lines out of the tail; the whole file is read only then.
 pub fn last_model(path: &Path) -> Option<String> {
-    tail(path, 128 * 1024)
-        .and_then(|t| last_model_in(&t))
-        .or_else(|| std::fs::read(path).ok().and_then(|b| last_model_in(&String::from_utf8_lossy(&b))))
+    tail(path, 128 * 1024).and_then(|t| last_model_in(&t)).or_else(|| {
+        let lines = crate::pty::read_lossy_lines(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+        lines.filter_map(|line| last_model_in(&line)).last()
+    })
 }
 
 /// See `last_model`, of a text.
@@ -1182,9 +1185,8 @@ fn fold_status(working: Option<bool>) -> &'static str {
 
 /// What a live session's rollout says of its turn, for its lifecycle record
 /// (`activity`); None until the rollout is found, which comes with the first
-/// turn.
-pub fn rollout_read(live: &Live) -> Option<crate::activity::RolloutRead> {
-    let path = rollout_for(live)?;
+/// turn. `path` is its rollout, `rollout_for`'s.
+pub fn rollout_read(live: &Live, path: PathBuf) -> Option<crate::activity::RolloutRead> {
     // A file that will not open now says nothing of the turn: the scan kept
     // from the last read is no word on what came since.
     let len = match std::fs::File::open(&path).and_then(|f| f.metadata()) {
@@ -1302,22 +1304,111 @@ pub fn latest_rate_limits(account_path: &str) -> Option<(Value, String)> {
 /// continue from: the end of the last complete line, so a line Codex is
 /// still writing is read whole next time rather than skipped. A cursor past
 /// the end is one into a file since cut short or written anew, where it would
-/// land mid-line: the file is read from the top.
+/// land mid-line: the file is read from the top. It stops at `most`, with the
+/// cursor there: a conversation of any length is read a stretch at a time.
+pub fn messages_some(path: &Path, from: u64, most: Most) -> Stretch {
+    read_on(path, from, false, most)
+}
+
+/// `messages_some` to the end, however much that is.
+#[cfg(test)]
 pub fn messages_from(path: &Path, from: u64) -> (Vec<crate::agents::Message>, u64) {
-    read_on(path, from, false)
+    let all = messages_some(path, from, Most::ALL);
+    (all.messages, all.cursor)
 }
 
-/// `messages_from` for a reader of reports (agents/question.rs): a message handed
+/// `messages_some` for a reader of reports (agents/question.rs): a message handed
 /// over before the turn's end said that it was the answer comes again, as it.
-pub fn heard_from(path: &Path, from: u64) -> (Vec<crate::agents::Message>, u64) {
-    read_on(path, from, true)
+pub fn heard_from(path: &Path, from: u64, most: Most) -> Stretch {
+    read_on(path, from, true, most)
 }
 
-fn read_on(path: &Path, from: u64, as_answer: bool) -> (Vec<crate::agents::Message>, u64) {
+fn read_on(path: &Path, from: u64, as_answer: bool, most: Most) -> Stretch {
     let from = if past_end(path, from) { 0 } else { from };
-    let mut said = Conversation::default();
-    let read = crate::pty::complete_lines(path, from, |line| said.line(line));
-    (said.finish(|said| from > 0 && said_before(path, from, said, as_answer)), read)
+    let mut said = Conversation { as_answer, ..Conversation::resumed(carried(path, from).unwrap_or_default()) };
+    let mut taken = Taken::new(from, most);
+    let mut full = false;
+    let _ = crate::pty::records_from(path, from, |end, line| {
+        if let Some(line) = line {
+            let orphans = said.orphans.len();
+            said.line(line);
+            // Looked for at once: what counts toward `most` is what is handed over.
+            if said.orphans.len() > orphans && from > 0 && said_before(path, from, &said.orphans[orphans].1, as_answer) {
+                said.orphans.pop();
+            }
+        }
+        full = !taken.on(end, line.is_none(), &said.messages, said.orphans.len());
+        !full
+    });
+    // As the rollout has it up to the cursor, whichever reader stopped there and
+    // whatever comes after: one that stopped there before had no more.
+    carry(path, taken.cursor, said.so_far());
+    // A reader of answers has it from the turn's end itself.
+    if full && !as_answer {
+        said.look_ahead(path, taken.cursor);
+    }
+    taken.stretch(said.finish(|_| false))
+}
+
+/// What a turn has said up to a cursor inside it: enough for the read that goes
+/// on there to know its end's words for ones handed over already.
+#[derive(Clone, Default)]
+pub(super) struct TurnSoFar {
+    /// Its start was read.
+    open: bool,
+    /// It holds a message, whoever's.
+    any: bool,
+    /// Its own messages: each one's words (`words_of`), and whether it was handed
+    /// over as the turn's final answer.
+    said: Vec<(u64, bool)>,
+}
+
+impl TurnSoFar {
+    /// Whether the turn's end, saying `said`, has nothing to add to what was
+    /// handed over: those words, or where there are none a final answer.
+    /// `as_answer`: only as the answer do they count.
+    fn has(&self, said: &str, as_answer: bool) -> bool {
+        let words = words_of(said);
+        let last_of = |same: bool| self.said.iter().any(|(of, last)| *last && (!same || *of == words));
+        if self.said.iter().any(|(of, _)| *of == words) {
+            !as_answer || last_of(true)
+        } else {
+            last_of(false)
+        }
+    }
+}
+
+/// The words of a text, as `Conversation::same_words` compares them.
+fn words_of(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut words = DefaultHasher::new();
+    text.chars().filter(|c| !c.is_whitespace()).for_each(|c| c.hash(&mut words));
+    words.finish()
+}
+
+/// The turns the last reads stopped inside of, by rollout and cursor. One that
+/// is not here any more is known only as far as `said_before` finds it.
+static CARRIED: Mutex<Option<HashMap<(PathBuf, u64), TurnSoFar>>> = Mutex::new(None);
+const CARRIED_MOST: usize = 256;
+
+fn carried(path: &Path, from: u64) -> Option<TurnSoFar> {
+    let carried = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+    carried.as_ref()?.get(&(path.to_owned(), from)).cloned()
+}
+
+fn carry(path: &Path, at: u64, turn: TurnSoFar) {
+    let mut carried = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let carried = carried.get_or_insert_default();
+    let key = (path.to_owned(), at);
+    if !turn.open {
+        // Of a file written anew since, if of any.
+        carried.remove(&key);
+        return;
+    }
+    if carried.len() >= CARRIED_MOST {
+        carried.clear();
+    }
+    carried.insert(key, turn);
 }
 
 /// The thread this rollout was forked off, and whether its lines were copied in
@@ -1327,7 +1418,7 @@ pub fn forked_from(path: &Path) -> Option<(String, bool)> {
     Some((meta["forked_from_id"].as_str()?.to_owned(), meta["history_mode"] != "paginated"))
 }
 
-/// `messages_from` of a rollout's bytes in memory, from the top: the messages of
+/// `messages_some` of a rollout's bytes in memory, from the top: the messages of
 /// its complete lines, and the offset just past the last of them.
 pub fn messages_in(bytes: &[u8]) -> (Vec<crate::agents::Message>, usize) {
     let mut said = Conversation::default();
@@ -1335,32 +1426,44 @@ pub fn messages_in(bytes: &[u8]) -> (Vec<crate::agents::Message>, usize) {
     (said.finish(|_| false), read)
 }
 
-/// How far back a read from a cursor looks for a message the turn's end
-/// repeats (`Conversation::finish`).
+/// How far back a read from a cursor looks at first for a message the turn's
+/// end repeats (`said_before`).
 const LOOKBACK: u64 = 256 * 1024;
 
-/// Whether the last turn before byte `from` of the rollout at `path` said
-/// `said` (as `Conversation::same_words` has it): a read that opened at the
-/// turn's end line, its message handed over in the read before. `as_answer`: only
-/// where that read had it as the turn's answer.
+/// Whether the read before byte `from` of the rollout at `path` handed over what
+/// the turn's end there says, `said` (`TurnSoFar::has`): for a cursor nothing was
+/// carried to. Looked for further back until the start of the turn is in sight,
+/// none of it held.
 fn said_before(path: &Path, from: u64, said: &str, as_answer: bool) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let start = from.saturating_sub(LOOKBACK);
-    let mut window = Vec::new();
-    let read = std::fs::File::open(path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(start))?;
-        f.take(from - start).read_to_end(&mut window)
-    });
-    if read.is_err() {
-        return false;
+    let mut back = LOOKBACK;
+    loop {
+        let start = from.saturating_sub(back);
+        // A window that opens mid-file opens mid-line.
+        let mut whole = start == 0;
+        let mut earlier = Conversation::default();
+        let mut turn_seen = false;
+        let read = crate::pty::records_from(path, start, |end, line| {
+            if let Some(line) = line.filter(|_| whole) {
+                earlier.line(line);
+                turn_seen |= earlier.edge;
+                if !earlier.messages.is_empty() {
+                    earlier = Conversation::resumed(earlier.so_far());
+                }
+            }
+            whole = true;
+            end < from
+        });
+        if read.is_err() {
+            return false;
+        }
+        if earlier.so_far().has(said, as_answer) {
+            return true;
+        }
+        if turn_seen || start == 0 {
+            return false;
+        }
+        back = back.saturating_mul(8);
     }
-    // A window that opens mid-file opens mid-line.
-    let skip = if start > 0 { window.iter().position(|b| *b == b'\n').map_or(window.len(), |i| i + 1) } else { 0 };
-    let mut earlier = Conversation::default();
-    crate::pty::complete_lines_in(&window[skip..], |line| earlier.line(line));
-    earlier.messages[earlier.turn_end.min(earlier.messages.len())..]
-        .iter()
-        .any(|m| m.role == "assistant" && (m.final_answer || !as_answer) && Conversation::same_words(&m.text, said))
 }
 
 /// A rollout's conversation, one complete line at a time (`messages_from`).
@@ -1376,6 +1479,12 @@ pub(super) struct Conversation {
     turn_from: Option<usize>,
     /// Where the last turn read here ended.
     turn_end: usize,
+    /// A turn's start or end was read here.
+    edge: bool,
+    /// The turn a read from a cursor opens in, until it ends.
+    before: TurnSoFar,
+    /// For a reader of answers (`heard_from`).
+    as_answer: bool,
     /// Turns that ended in this read, begun before it, saying something none
     /// of the messages read of them does: where among `messages` (the end of
     /// what was read of the turn) and what (`finish`).
@@ -1383,6 +1492,55 @@ pub(super) struct Conversation {
 }
 
 impl Conversation {
+    /// One read on from a cursor inside `turn`.
+    fn resumed(turn: TurnSoFar) -> Conversation {
+        Conversation { turn_from: turn.open.then_some(0), before: turn, ..Conversation::default() }
+    }
+
+    /// The messages read of the turn that has not ended.
+    fn open_turn(&mut self) -> &mut [crate::agents::Message] {
+        let from = self.turn_from.unwrap_or(self.turn_end).min(self.messages.len());
+        &mut self.messages[from..]
+    }
+
+    /// The read stops at byte `at` of the rollout: where the turn ends past it
+    /// with nothing more of its own, the message its end names is marked now, as
+    /// the read that takes that end no longer has it.
+    fn look_ahead(&mut self, path: &Path, at: u64) {
+        let own = |m: &crate::agents::Message| m.role == "assistant";
+        if !self.open_turn().iter().any(own) {
+            return;
+        }
+        let mut ahead = Conversation::default();
+        let _ = crate::pty::records_from(path, at, |_, line| {
+            ahead.messages.clear();
+            line.into_iter().for_each(|line| ahead.line(line));
+            !ahead.edge && !ahead.messages.iter().any(own)
+        });
+        if let Some((_, said)) = ahead.orphans.pop() {
+            if let Some(answer) = self.open_turn().iter_mut().rev().find(|m| own(m) && Self::same_words(&m.text, &said)) {
+                answer.final_answer = true;
+            }
+        }
+    }
+
+    /// The turn read last, as the next read is to have it.
+    fn so_far(&mut self) -> TurnSoFar {
+        let mut turn = std::mem::take(&mut self.before);
+        let own = self.open_turn();
+        turn.any |= !own.is_empty();
+        turn.said.extend(own.iter().filter(|m| m.role == "assistant").map(|m| (words_of(&m.text), m.final_answer)));
+        turn.open = self.turn_from.is_some();
+        turn
+    }
+
+    /// A turn began, or the one before is over.
+    fn turned(&mut self, from: Option<usize>) {
+        self.turn_from = from;
+        self.before = TurnSoFar::default();
+        self.edge = true;
+    }
+
     pub(super) fn line(&mut self, line: &str) {
         let response = line.contains("\"response_item\"");
         // The many token counts and item events are not parsed for this.
@@ -1397,7 +1555,7 @@ impl Conversation {
                     && self.turn_from.is_some_and(|from| {
                         // Older rollouts may put the opening input immediately
                         // before the start event.
-                        from < self.messages.len() || from > self.turn_end && self.messages[from - 1].role == "user"
+                        self.before.any || from < self.messages.len() || from > self.turn_end && self.messages[from - 1].role == "user"
                     });
                 self.messages.push(message);
             }
@@ -1405,16 +1563,16 @@ impl Conversation {
         }
         let payload = &v["payload"];
         match payload["type"].as_str() {
-            Some("task_started" | "turn_started") => self.turn_from = Some(self.messages.len()),
+            Some("task_started" | "turn_started") => self.turned(Some(self.messages.len())),
             Some("task_complete" | "turn_complete") => {
                 if let Some(said) = payload["last_agent_message"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     self.ended_saying(said);
                 }
-                self.turn_from = None;
+                self.turned(None);
                 self.turn_end = self.messages.len();
             }
             Some("turn_aborted") => {
-                self.turn_from = None;
+                self.turned(None);
                 self.turn_end = self.messages.len();
             }
             _ => {}
@@ -1440,18 +1598,21 @@ impl Conversation {
     /// (`same_words`) is its final answer, `phase` or not. A turn read whole
     /// that has no final answer in the rollout's `response_item`s
     /// gets it as its final answer: a report is never lost for the shape its message
-    /// was written in. A turn begun before this read (a cursor inside it, or
-    /// at its end line alone) may have had its message in the read before: it
-    /// is only marked, or kept for `finish` to look back for.
+    /// was written in. Of a turn begun before this read (a cursor inside it, or
+    /// at its end line alone) the message may have gone with the read before
+    /// (`before`); where that is not known, what it said is kept to look back
+    /// for (`said_before`).
     fn ended_saying(&mut self, said: &str) {
         let (from, whole) = (self.turn_from.unwrap_or(self.turn_end), self.turn_from.is_some());
         let from = from.min(self.messages.len());
         let turn = &mut self.messages[from..];
         if let Some(m) = turn.iter_mut().rev().find(|m| m.role == "assistant" && Self::same_words(&m.text, said)) {
             m.final_answer = true;
+        } else if turn.iter().any(|m| m.final_answer) || self.before.has(said, self.as_answer) {
+            // Its answer has gone already.
         } else if !whole {
             self.orphans.push((self.messages.len(), said.to_string()));
-        } else if !turn.iter().any(|m| m.final_answer) {
+        } else {
             self.messages.push(crate::agents::Message {
                 role: "assistant".into(),
                 text: said.to_string(),
@@ -1493,6 +1654,123 @@ mod tests {
             "Read the footer: enter to submit | esc to cancel\nRun the tool and continue\nCancel this tool call\n\n› Keep going"
         ));
         assert!(!approval_on(&format!("{screen}\n\n› The model is still working")));
+    }
+
+    /// Two turns whose messages do not say which is final: one steered, its
+    /// answer too long for a first look back, with more than a page of a tool's
+    /// output before its end; one whose answer comes ahead of the last prompt.
+    fn paged_turns() -> Vec<String> {
+        let event = |v: Value| serde_json::json!({ "type": "event_msg", "payload": v }).to_string();
+        let message = |role: &str, text: &str| {
+            let kind = if role == "user" { "input_text" } else { "output_text" };
+            let content = serde_json::json!([{ "type": kind, "text": text }]);
+            serde_json::json!({ "type": "response_item", "payload": { "type": "message", "role": role, "content": content } }).to_string()
+        };
+        let long = format!("The report.{}", " word".repeat(80_000));
+        let output = serde_json::json!({ "type": "function_call_output", "call_id": "c", "output": "o".repeat(2_000) });
+        vec![
+            event(serde_json::json!({ "type": "task_started" })),
+            message("user", "Go on."),
+            message("assistant", "Working."),
+            message("user", "And the tests."),
+            message("assistant", &long),
+            serde_json::json!({ "type": "response_item", "payload": output }).to_string(),
+            event(serde_json::json!({ "type": "task_complete", "last_agent_message": long })),
+            event(serde_json::json!({ "type": "task_started" })),
+            message("user", "Again."),
+            message("assistant", "Done."),
+            message("user", "Thanks."),
+            event(serde_json::json!({ "type": "task_complete", "last_agent_message": "Done." })),
+        ]
+    }
+
+    type Told = (String, bool, bool);
+
+    fn told(messages: Vec<crate::agents::Message>) -> Vec<Told> {
+        messages.into_iter().map(|m| (m.text, m.joined, m.final_answer)).collect()
+    }
+
+    /// However a rollout is cut into pages, they hold what one read of it does:
+    /// each answer once, marked as the turn's, and each steer as one.
+    #[test]
+    fn a_turn_goes_on_from_one_page_to_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        std::fs::write(&path, paged_turns().join("\n") + "\n").unwrap();
+        let whole = told(messages_from(&path, 0).0);
+        assert_eq!(
+            whole.iter().map(|(_, joined, last)| (*joined, *last)).collect::<Vec<_>>(),
+            [(false, false), (false, false), (true, false), (false, true), (false, false), (false, true), (true, false),]
+        );
+        for most in [Most::messages(1), Most::messages(2), Most::messages(3), Most::bytes(1), Most::bytes(1000)] {
+            let (mut at, mut paged) = (0, Vec::new());
+            loop {
+                let page = messages_some(&path, at, most);
+                paged.extend(told(page.messages));
+                at = page.cursor;
+                if !page.more {
+                    break;
+                }
+            }
+            assert!(paged == whole, "{most:?}: {:?}", paged.iter().map(|(text, j, f)| (text.len(), *j, *f)).collect::<Vec<_>>());
+            assert_eq!(at, std::fs::metadata(&path).unwrap().len());
+        }
+    }
+
+    /// A read that stopped where the file ended for now, between a message and
+    /// its turn's end: the next one does not say the answer again, whether what
+    /// it stopped inside of is still known or is to be looked for.
+    #[test]
+    fn a_turn_read_as_it_is_written_says_its_answer_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = paged_turns();
+        for (cut, known) in (1..lines.len()).flat_map(|cut| [(cut, true), (cut, false)]) {
+            let path = tmp.path().join(format!("rollout-{cut}-{known}.jsonl"));
+            std::fs::write(&path, lines[..cut].join("\n") + "\n").unwrap();
+            let (first, at) = messages_from(&path, 0);
+            if !known {
+                carry(&path, at, TurnSoFar::default());
+            }
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            let (rest, _) = messages_from(&path, at);
+            let texts: Vec<String> = told([first, rest].concat()).into_iter().map(|(text, ..)| text).collect();
+            let whole: Vec<String> = told(messages_from(&path, 0).0).into_iter().map(|(text, ..)| text).collect();
+            assert!(texts == whole, "cut at line {cut}, known {known}: {:?}", texts.iter().map(String::len).collect::<Vec<_>>());
+        }
+    }
+
+    /// A reader of answers that stopped at one not yet said to be the turn's gets
+    /// it as that once the turn has ended, once, whoever read up to there since;
+    /// other readers have had it.
+    #[test]
+    fn an_answer_read_before_its_turn_ended_comes_again_only_as_the_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        let lines = paged_turns();
+        // Up to the second turn's answer, and then all of it.
+        std::fs::write(&path, lines[..10].join("\n") + "\n").unwrap();
+        let first = heard_from(&path, 0, Most::ALL);
+        assert_eq!(told(first.messages).last(), Some(&("Done.".into(), false, false)));
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let page = messages_some(&path, 0, Most::messages(6));
+        assert_eq!((page.cursor, page.messages.last().map(|m| m.final_answer)), (first.cursor, Some(true)), "it stops there too");
+        let answers = |stretch: Stretch| told(stretch.messages).into_iter().filter(|(_, _, last)| *last).collect::<Vec<_>>();
+        assert_eq!(answers(heard_from(&path, first.cursor, Most::ALL)), [("Done.".into(), false, true)]);
+        assert!(answers(messages_some(&path, page.cursor, Most::ALL)).is_empty());
+        // In pages of its own it has each answer as one once.
+        let (mut at, mut heard) = (0, Vec::new());
+        loop {
+            let page = heard_from(&path, at, Most::messages(1));
+            at = page.cursor;
+            heard.extend(told(page.messages).into_iter().filter(|(_, _, last)| *last));
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(heard.len(), 2);
+        // An earlier answer of the turn, marked by its CLI, does not stand for it.
+        let turn = TurnSoFar { open: true, any: true, said: vec![(words_of("First."), true), (words_of("Done."), false)] };
+        assert!(!turn.has("Done.", true) && turn.has("Done.", false) && turn.has("First.", true));
     }
 
     /// The message one rollout line comes to on its own.

@@ -43,7 +43,7 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> D<'_> {
     host.answer(crate::cmd::ENSURE_CLAUDE_SESSION, crate::demo::attached("", 1));
     host.answer(crate::cmd::ENSURE_CODEX_SESSION, crate::demo::attached("", 1));
     first(&host);
-    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
+    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1, ..Default::default() };
     host.answer(crate::cmd::CORE_STATE, serde_json::to_value(up).unwrap());
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
@@ -629,7 +629,10 @@ fn a_completed_snapshot_and_the_original_create_reply_share_one_notice(cx: &mut 
             d.host.reconnect(4);
             d.cx.update(|_, cx| {
                 d.models.core.update(cx, |core, cx| {
-                    core.take(CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 2 }, cx);
+                    core.take(
+                        CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 2, ..Default::default() },
+                        cx,
+                    );
                 });
             });
         }
@@ -3504,6 +3507,21 @@ fn the_helpers_popover_lists_a_chats_helpers_and_nothing_else(cx: &mut TestAppCo
     assert_eq!(d.name(), None);
 }
 
+/// A core's count of the messages it left out stops at its end, however many
+/// the window drops besides.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_helpers_count_of_what_is_left_out_does_not_overflow(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let many = vec![json!({ "role": "user", "text": "x" }); super::helpers::VIEW_KEEP + 1];
+    d.host.answer(cmd::BACKGROUND_TRANSCRIPT, json!({ "messages": many, "leftOut": u64::MAX }));
+    d.cx.update(|window, cx| super::open_helpers(Some("c-parser"), window, cx));
+    d.settle();
+    d.drive("helpers", "watch h-review");
+    assert!(!d.calls(cmd::BACKGROUND_TRANSCRIPT).is_empty());
+    assert_eq!(d.name(), Some("helpers"));
+}
+
 /// A pane's badge hangs the popover just under itself, an edge on its own;
 /// the status bar's count stands it over itself; a click on a card stays in
 /// it, one past it closes it and reaches nothing under the scrim.
@@ -3697,7 +3715,7 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
         host.answer(
             cmd::BACKGROUND_PROMOTE,
             json!({ "id": "h-done", "provider": "codex", "accountPath": "C:\\accounts\\openai\\personal", "folder": "C:\\work\\parser", "worktreePath": null,
-                    "sessionId": "s-1", "name": "write-tests", "settings": { "model": "gpt-6-mini", "approval": "never" }, "tools": true }),
+                    "sessionId": "s-1", "name": "write-tests", "nameGiven": true, "settings": { "model": "gpt-6-mini", "approval": "never" }, "tools": true }),
         );
         host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
     });
@@ -3713,7 +3731,7 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
     let state = d.state();
     let chat = state.find("h-done").expect("a row with the helper's own id").clone();
     assert_eq!((chat.provider, chat.account.as_str()), (Provider::Codex, "personal"));
-    assert_eq!(chat.name, "write-tests");
+    assert_eq!(chat.given_name(), Some("write-tests"));
     assert_eq!(chat.session_id.as_deref(), Some("s-1"));
     assert!(chat.tools);
     // What it ran with: no sandbox named, so none is passed.
@@ -3743,7 +3761,8 @@ fn an_opening_begun_before_the_freeze_is_rolled_back_and_waited_for(cx: &mut Tes
     d.settle();
     d.drive("helpers", "open h-done");
     d.drive("helpers", "yes");
-    assert!(d.state().find("h-done").is_some(), "listed while the core settles it");
+    let listed = d.state().find("h-done").cloned().expect("listed while the core settles it");
+    assert_eq!((listed.name.as_str(), listed.given_name()), ("write-tests", None), "nobody is said to have named it");
     d.models.workspace.update(d.cx, |w, cx| w.freeze(cx));
     let saved = Rc::new(RefCell::new(None));
     let told = saved.clone();
@@ -3806,7 +3825,7 @@ fn new_core(d: &mut D, revision: u64) {
 }
 
 fn core_up_as(d: &mut D, core: crate::dto::Core, revision: u64) {
-    let up = CoreState { state: LinkState::Up, core: Some(core), error: None, revision };
+    let up = CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(up).unwrap()));
     d.settle();
 }
@@ -4099,7 +4118,7 @@ fn an_unanswered_first_list_of_helpers_is_asked_for_again(cx: &mut TestAppContex
 #[gpui::test]
 fn delete_says_when_the_core_is_down(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |_| {});
-    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2, ..Default::default() };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(down).unwrap()));
     d.settle();
     let seam = d.models.workspace.read_with(d.cx, |w, _| w.seams.delete_chat.clone()).expect("the dialog plugs in");
@@ -4813,7 +4832,7 @@ fn a_request_shows_over_new_chat_with_its_time_and_gives_the_draft_back(cx: &mut
 fn a_target_that_comes_back_reaches_new_chat_under_a_request(cx: &mut TestAppContext) {
     let mut d = open(cx);
     d.new_chat();
-    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2, ..Default::default() };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(down).unwrap()));
     d.settle();
     d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));

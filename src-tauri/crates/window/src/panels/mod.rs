@@ -421,12 +421,53 @@ impl From<Provider> for crate::term::paste::Provider {
     }
 }
 
+/// Whether `why` is one of Luna's refusals, a thing asked for that was not done
+/// and that the person read where they asked: something holds it, it is not as
+/// they confirmed it, or Luna will not give it. Errors cross as words, so a
+/// refusal is the whole message its producer sends (each producer's tests hold
+/// that it is known here): a failure that only quotes one is still a failure.
+/// Anything else is for someone to look into.
+pub fn refusal(why: &str) -> bool {
+    // The core's: `environments/update.rs` (`BUSY`, `UNNAMED`, `MOMENTARY`, which
+    // a test of its `environments/control.rs` holds these to), `environments/host_read.rs`
+    // (the folders it will not give a guest), `pty/control.rs` (`UNCONFIRMED`).
+    const REFUSALS: [&str; 10] = [
+        "This environment is in use. An open chat counts, even an idle one: end it with /exit. Let sign-ins, helpers, and removals \
+         finish. If Luna cannot open its chats, stop its container in Docker Desktop instead.",
+        "This environment is in use. Try again in a moment. If it still is, a program left running in it, such as an ssh-agent, may hold \
+         it: end that program, or stop the environment's container in Docker Desktop, which ends everything in it. Its ~/.luna/luna.log \
+         says why if its core is newer than 0.32.0.",
+        "This environment is in use. Try again in a moment.",
+        "This environment is in use. Luna is still writing the Library there. Try again in a moment.",
+        "Luna protects the Windows user profile because it can contain personal files and credentials.",
+        "Luna protects its data folder because it holds private settings and session data.",
+        "Luna protects CLI account folders because they can contain sign-in credentials.",
+        "Luna protects the test build's account folders because they can contain sign-in credentials.",
+        "Luna refuses a whole Windows drive because it can contain private files and credentials.",
+        "a session runs that the update's confirmation did not count among those it stops, so none is stopped: look again before installing",
+    ];
+    // `OUTSIDE_WORK` of `environments/update.rs`, which names the process.
+    why.starts_with("A process outside Luna's sessions is still running: ")
+        || why == crate::environments::ENVIRONMENT_CHANGED
+        || why == crate::status::vitals::SESSIONS_CHANGED
+        || REFUSALS.contains(&why)
+}
+
+/// A command that failed: a refusal is information, the rest a warning.
+pub(crate) fn log_failure(cmd: &str, why: &str) {
+    if refusal(why) {
+        log::info!("{cmd}: {why}");
+    } else {
+        log::warn!("{cmd}: {why}");
+    }
+}
+
 /// A command's answer, read as `T`, off the window's thread.
 pub(crate) fn ask<T: DeserializeOwned + 'static>(host: &impl crate::host::CommandSource, cmd: &str, args: Value) -> crate::host::Answer<T> {
     let answer = host.command(cmd, args);
     let cmd = cmd.to_owned();
     Box::pin(async move {
-        let value = answer.await.inspect_err(|e| log::warn!("{cmd}: {e}"))?;
+        let value = answer.await.inspect_err(|e| log_failure(&cmd, e))?;
         serde_json::from_value(value).map_err(|e| {
             log::warn!("{cmd}: {e}");
             format!("{cmd} answered what the window cannot read: {e}")
@@ -439,26 +480,160 @@ pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// A moment as the clock on the wall says it: the time alone today, the day
-/// with it on another. Said once, as the panel draws, it stays true while
-/// the panel is up: nothing counts down.
-fn wall(t: chrono::DateTime<chrono::Local>) -> String {
-    if t.date_naive() == chrono::Local::now().date_naive() {
-        t.format("%H:%M").to_string()
-    } else {
-        t.format("%a %-d %b %H:%M").to_string()
-    }
+// A time Luna shows comes from a core as a number or a text: each step from it
+// to the screen answers None for what is no instant, and what draws then
+// leaves the time out.
+
+/// A number of milliseconds since the epoch; None for NaN and the infinities.
+/// One beyond an i64 stops at its end, which is no instant either.
+pub(crate) fn millis(ms: f64) -> Option<i64> {
+    ms.is_finite().then_some(ms as i64)
 }
 
+/// The instant `ms` after the epoch; None where there is no such instant.
+pub(crate) fn instant(ms: i64) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_millisecond(ms).ok()
+}
+
+/// An RFC 3339 instant; None for any other text.
+pub(crate) fn text_instant(at: &str) -> Option<jiff::Timestamp> {
+    at.parse().ok()
+}
+
+/// The zone `at` is shown in. Windows is asked for it: it goes by the person's
+/// settings (daylight saving turned off among them) and takes no `TZ`.
+#[cfg(windows)]
+pub(crate) fn zone_at(at: jiff::Timestamp) -> Option<jiff::tz::TimeZone> {
+    offset_in(None, at).map(jiff::tz::TimeZone::fixed)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn zone_at(_: jiff::Timestamp) -> Option<jiff::tz::TimeZone> {
+    Some(jiff::tz::TimeZone::system())
+}
+
+/// What Windows' rules for `zone` (None: the PC's own) add to UTC at `at`.
+#[cfg(windows)]
+fn offset_in(zone: Option<&windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>, at: jiff::Timestamp) -> Option<jiff::tz::Offset> {
+    use windows::Win32::{Foundation::SYSTEMTIME, System::Time::SystemTimeToTzSpecificLocalTimeEx};
+    let utc = jiff::tz::TimeZone::UTC.to_datetime(at).with().subsec_nanosecond(0).build().ok()?;
+    let asked = SYSTEMTIME {
+        wYear: u16::try_from(utc.year()).ok()?,
+        wMonth: utc.month() as u16,
+        wDay: utc.day() as u16,
+        wHour: utc.hour() as u16,
+        wMinute: utc.minute() as u16,
+        wSecond: utc.second() as u16,
+        ..Default::default()
+    };
+    let mut got = SYSTEMTIME::default();
+    // SAFETY: each pointer is to a value that outlives the call.
+    unsafe { SystemTimeToTzSpecificLocalTimeEx(zone.map(std::ptr::from_ref), &asked, &mut got) }.ok()?;
+    let (month, day) = (got.wMonth as i8, got.wDay as i8);
+    let local = jiff::civil::DateTime::new(got.wYear as i16, month, day, got.wHour as i8, got.wMinute as i8, got.wSecond as i8, 0);
+    jiff::tz::Offset::from_seconds(i32::try_from(utc.duration_until(local.ok()?).as_secs()).ok()?).ok()
+}
+
+/// `at` on the clock of `zone`, laid out as `format` says.
+pub(crate) fn on_clock(at: jiff::Timestamp, zone: &jiff::tz::TimeZone, format: &str) -> Option<String> {
+    jiff::fmt::strtime::format(format, &at.to_zoned_datetime(zone.clone())).ok()
+}
+
+/// A moment as the clock on the wall says it, laid out as `today` says where
+/// its day is today's and as `other` on another. `zone` gives each instant its
+/// own: summer time may lie between the two.
+pub(crate) fn wall(
+    at: jiff::Timestamp,
+    zone: impl Fn(jiff::Timestamp) -> Option<jiff::tz::TimeZone>,
+    [today, other]: [&str; 2],
+) -> Option<String> {
+    let there = zone(at)?;
+    let now = jiff::Timestamp::now();
+    let same = at.to_zoned_datetime(there.clone()).date() == now.to_zoned_datetime(zone(now)?).date();
+    on_clock(at, &there, if same { today } else { other })
+}
+
+/// The time alone today, the day with it on another. Said once, as the panel
+/// draws, it stays true while the panel is up: nothing counts down.
+const SHORT: [&str; 2] = ["%H:%M", "%a %-d %b %H:%M"];
+
 /// `ms` since the epoch, on the wall clock.
-pub(crate) fn local_time(ms: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_millis_opt(ms).earliest().map(wall).unwrap_or_else(|| "-".into())
+pub(crate) fn local_time(ms: i64) -> Option<String> {
+    wall(instant(ms)?, zone_at, SHORT)
 }
 
 /// An RFC 3339 instant (a limit's reset), on the wall clock.
 pub(crate) fn local_reset(at: &str) -> Option<String> {
-    chrono::DateTime::parse_from_rfc3339(at).ok().map(|t| wall(t.with_timezone(&chrono::Local)))
+    wall(text_instant(at)?, zone_at, SHORT)
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use jiff::tz::{TimeZone, offset};
+
+    fn zones() -> [TimeZone; 2] {
+        [TimeZone::fixed(offset(14)), TimeZone::fixed(offset(-12))]
+    }
+
+    #[test]
+    fn a_number_that_is_no_instant_is_no_time() {
+        let (first, last) = (jiff::Timestamp::MIN.as_millisecond(), jiff::Timestamp::MAX.as_millisecond());
+        for zone in zones() {
+            let say = |ms: Option<i64>| ms.and_then(instant).and_then(|at| wall(at, |_| Some(zone.clone()), SHORT));
+            for ms in [f64::MAX, f64::MIN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e18, -1e18] {
+                assert_eq!(say(millis(ms)), None, "{ms} in {zone:?}");
+            }
+            for ms in [i64::MAX, i64::MIN, last + 1, first - 1] {
+                assert_eq!(say(Some(ms)), None, "{ms} in {zone:?}");
+            }
+            // The first and last instants there are have a time in any zone.
+            for ms in [first, last, 0, -1] {
+                assert!(say(Some(ms)).is_some(), "{ms} in {zone:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_is_said_on_the_clock_of_its_zone() {
+        let at = instant(0).unwrap();
+        let [east, west] = zones();
+        assert_eq!(on_clock(at, &east, "%a %-d %b %H:%M").as_deref(), Some("Thu 1 Jan 14:00"));
+        assert_eq!(on_clock(at, &west, "%a %-d %b %H:%M").as_deref(), Some("Wed 31 Dec 12:00"));
+    }
+
+    #[test]
+    fn a_text_that_is_no_instant_is_no_time() {
+        for at in ["", "tomorrow", "9999-12-31T23:59:59Z", "+999999-01-01T00:00:00Z", "-999999-01-01T00:00:00Z"] {
+            assert_eq!(local_reset(at), None, "{at}");
+        }
+    }
+
+    /// The offset is Windows' own for the zone asked about, the sign and a
+    /// change of day and year with it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_what_a_zone_adds() {
+        use windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION;
+        let minutes = |key: &str, at: &str| {
+            // Windows finds a zone's rules in its registry by this name alone.
+            let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            zone.TimeZoneKeyName.iter_mut().zip(key.encode_utf16()).for_each(|(to, unit)| *to = unit);
+            offset_in(Some(&zone), at.parse().unwrap()).map(|o| o.seconds() / 60)
+        };
+        for at in ["2026-12-31T23:30:00Z", "2026-01-01T00:30:00Z"] {
+            let (east, west) = (minutes("Line Islands Standard Time", at), minutes("Dateline Standard Time", at));
+            assert_eq!((east, west), (Some(14 * 60), Some(-12 * 60)), "{at}");
+        }
+        // Summer time where the rules have it, none where they have not.
+        let (january, july) = ("2026-01-15T12:00:00Z", "2026-07-15T12:00:00Z");
+        let both = |key: &str| (minutes(key, january), minutes(key, july));
+        assert_eq!(both("W. Europe Standard Time"), (Some(60), Some(120)));
+        assert_eq!(both("India Standard Time"), (Some(330), Some(330)));
+        // The PC's own rules answer, and an instant Windows has no date for is no time.
+        assert!(zone_at(jiff::Timestamp::now()).is_some());
+        assert_eq!(local_time(jiff::Timestamp::MIN.as_millisecond()), None);
+    }
 }
 
 /// Which panel.

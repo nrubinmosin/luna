@@ -456,6 +456,7 @@ pub(super) async fn spawn(
     // Before the launch, whose registration clears the chat's last exit: an
     // earlier session's exit is said by now or never (`next_generation`).
     let generation = state.next_generation(&id);
+    let numbered = Numbered { id: &id, generation };
     // Capture the configured launch. A fresh Claude conversation gets its
     // process-local transcript ID below.
     let launch = launch()?.finished();
@@ -620,18 +621,20 @@ pub(super) async fn spawn(
     if let Some(job) = &job {
         crate::procs::marked(job, job_id.as_ref());
     }
-    let mut killer = child.clone_killer();
+    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job, account_sign_in)));
     // Without both ends there is no session to run, and a CLI already started
-    // would run on with nothing tracking it: end it before giving up.
+    // would run on with nothing tracking it: end it before giving up, and
+    // reap it on a thread of its own, as that may take a moment.
     let ends = pair.master.take_writer().and_then(|w| pair.master.try_clone_reader().map(|r| (w, r)));
     let (mut writer, mut reader) = match ends {
         Ok(ends) => ends,
         Err(e) => {
-            let _ = killer.kill();
+            crate::cli::session_stopped(&id);
+            child.lock().unwrap_or_else(|e| e.into_inner()).end();
+            std::thread::spawn(move || exit_code(&child));
             return Err(e.to_string());
         }
     };
-    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), account_sign_in)));
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -715,6 +718,8 @@ pub(super) async fn spawn(
     let reader_end = Arc::new(ReaderEnd::default());
     let removing = Arc::new(AtomicBool::new(false));
 
+    // From here the number is the reader's to give up, as it says the exit.
+    numbered.kept();
     {
         let id = id.clone();
         let removing = Arc::clone(&removing);
@@ -893,7 +898,8 @@ pub(super) async fn spawn(
                 });
             let sandbox_unavailable = guest_words.as_ref().is_some_and(|words| words.namespace_bootstrap);
             crate::cli::session_ended(&id, code != Some(0), || guest_words.unwrap_or_else(last_words));
-            crate::log::info("pty", &format!("session {} exited, code {code:?}", crate::agents::label(&id)));
+            let of = code.map_or_else(|| "unknown".into(), |code| code.to_string());
+            crate::log::info("pty", &format!("session {} exited, code {of}", crate::agents::label(&id)));
             let pm = manager();
             if sandbox_unavailable {
                 reader_end.finish(|| exit_word_with_sandbox(&id, generation, code, true));
@@ -918,7 +924,8 @@ pub(super) async fn spawn(
         });
     }
 
-    crate::log::info("pty", &format!("spawned {} ({}) pid {pid:?} {describe} in {cwd}", crate::agents::label(&id), provider.as_str()));
+    let of = pid.map_or_else(|| "unknown".into(), |pid| pid.to_string());
+    crate::log::info("pty", &format!("spawned {} ({}) pid {of} {describe} in {cwd}", crate::agents::label(&id), provider.as_str()));
 
     // A CLI that quits on its own (`/exit`, a crash) ends its process, but
     // on Windows the pty's output stays open for as long as the pseudoconsole
@@ -952,7 +959,6 @@ pub(super) async fn spawn(
             skills_unhidden,
             reader_end,
             input_tx,
-            killer,
             child,
             scrollback,
             drawn,
@@ -968,7 +974,6 @@ pub(super) async fn spawn(
             pending_claude_id: None,
             account_path,
             account_dir,
-            job,
             size,
             typed_ms: Arc::new(AtomicU64::new(0)),
             draft: Arc::new(AtomicU64::new(0)),
@@ -1111,13 +1116,44 @@ pub(super) fn say_exit(
 /// explicit stops all poll it under the same lock. Until it has reaped the
 /// CLI its PID cannot belong to another child of the core.
 pub(super) struct ChatExit {
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-    job: Option<Arc<crate::procs::Job>>,
+    /// None once the CLI is reaped and its job swept: only the status is of
+    /// use from then on. What the sweep left running (a sign-in's browser, a
+    /// program with a window) runs on without a handle of Luna's.
+    running: Option<Running>,
     id: String,
     login: bool,
     status: Option<portable_pty::ExitStatus>,
     #[cfg(unix)]
     lost_child: bool,
+}
+
+/// The number of a start under way: a start that fails, for whatever reason,
+/// takes it back as this is dropped, so ids that never came to a session do
+/// not add up.
+struct Numbered<'a> {
+    id: &'a str,
+    generation: u64,
+}
+
+impl Numbered<'_> {
+    fn kept(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Numbered<'_> {
+    fn drop(&mut self) {
+        manager().unnumber(self.id, self.generation);
+    }
+}
+
+/// What a CLI's process takes of the core while it runs.
+struct Running {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    /// The job the CLI was put in at spawn, for listing what it has running
+    /// under it (procs/). None where Windows refused.
+    job: Option<Arc<crate::procs::Job>>,
 }
 
 impl ChatExit {
@@ -1127,9 +1163,9 @@ impl ChatExit {
         job: Option<Arc<crate::procs::Job>>,
         login: bool,
     ) -> Self {
+        let killer = child.clone_killer();
         Self {
-            child,
-            job,
+            running: Some(Running { child, killer, job }),
             id: id.to_string(),
             login,
             status: None,
@@ -1142,54 +1178,86 @@ impl ChatExit {
         if let Some(status) = &self.status {
             return Ok(Some(status.clone()));
         }
+        let status = self.reap()?;
+        if status.is_some() {
+            self.status = status.clone();
+            self.running = None;
+        }
+        Ok(status)
+    }
+
+    /// The job of a CLI not seen to have gone.
+    pub(super) fn job(&self) -> Option<Arc<crate::procs::Job>> {
+        self.running.as_ref()?.job.clone()
+    }
+
+    /// Ends the CLI with its tree, unless it is gone: its pid may be another
+    /// process's by then, another child of the core's among them, which both
+    /// the tree walk and, off Windows, the killer (a signal to the pid by
+    /// number) would take for this one. The caller holds the lock every reap
+    /// goes through, so a process found unreaped stays so, its pid its own,
+    /// until this is through.
+    pub(super) fn end(&mut self) {
+        // Where it cannot be told, the handle still held on Windows keeps
+        // the pid from anyone else; nothing does off it.
+        let there = match self.try_wait() {
+            Ok(status) => status.is_none(),
+            Err(_) => cfg!(windows),
+        };
+        if let Some(running) = self.running.as_mut().filter(|_| there) {
+            super::kill_tree(running.child.process_id());
+            let _ = running.killer.kill();
+        }
+    }
+
+    fn reap(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        let Some(running) = self.running.as_mut() else { return Ok(None) };
         // Off Windows a group still belongs to this CLI while it is
         // unreaped. Holding the launch lock also keeps stop signals on the
         // original child, whether they are sent by keys or by signal.
         #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
+        if let Some(pid) = running.child.process_id() {
             if self.lost_child {
                 return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
             }
             match exited_unreaped(pid) {
                 Ok(false) => return Ok(None),
-                Ok(true) => self.sweep(Some(pid)),
+                Ok(true) => sweep(&self.id, self.login, running.job.as_deref(), Some(pid)),
                 Err(err) => {
                     self.lost_child = err.raw_os_error() == Some(libc::ECHILD);
                     return Err(err);
                 }
             }
-            let status = self.child.wait().inspect_err(|_| self.lost_child = true)?;
-            self.status = Some(status.clone());
-            return Ok(Some(status));
+            return running.child.wait().inspect_err(|_| self.lost_child = true).map(Some);
         }
-        let status = self.child.try_wait()?;
+        let status = running.child.try_wait()?;
         if status.is_some() {
-            self.sweep(self.child.process_id());
+            sweep(&self.id, self.login, running.job.as_deref(), running.child.process_id());
         }
-        self.status = status.clone();
         Ok(status)
     }
+}
 
-    fn sweep(&self, pid: Option<u32>) {
-        if self.login {
-            return;
+/// Ends what session `who`'s CLI, exited as `pid`, left running in its job; a
+/// sign-in's is the person's (its browser).
+fn sweep(who: &str, login: bool, job: Option<&crate::procs::Job>, pid: Option<u32>) {
+    if login {
+        return;
+    }
+    let Some((job, pid)) = job.zip(pid) else {
+        crate::log::warn("pty", &format!("{who}: its CLI exited without a job to clean up"));
+        return;
+    };
+    let swept = crate::procs::end_exited_chat(job, pid);
+    if !swept.ended.is_empty() {
+        crate::log::info("pty", &format!("{who}: ended what its CLI left running: {}", swept.ended.join(", ")));
+    }
+    match swept.remaining {
+        Some(remaining) if !remaining.is_empty() => {
+            crate::log::warn("pty", &format!("{who}: its CLI exited with processes still in its job: {}", remaining.join(", ")));
         }
-        let who = &self.id;
-        let Some((job, pid)) = self.job.as_deref().zip(pid) else {
-            crate::log::warn("pty", &format!("{who}: its CLI exited without a job to clean up"));
-            return;
-        };
-        let swept = crate::procs::end_exited_chat(job, pid);
-        if !swept.ended.is_empty() {
-            crate::log::info("pty", &format!("{who}: ended what its CLI left running: {}", swept.ended.join(", ")));
-        }
-        match swept.remaining {
-            Some(remaining) if !remaining.is_empty() => {
-                crate::log::warn("pty", &format!("{who}: its CLI exited with processes still in its job: {}", remaining.join(", ")));
-            }
-            None => crate::log::warn("pty", &format!("{who}: its CLI exited but its job could not be listed safely for cleanup")),
-            _ => {}
-        }
+        None => crate::log::warn("pty", &format!("{who}: its CLI exited but its job could not be listed safely for cleanup")),
+        _ => {}
     }
 }
 
@@ -1361,8 +1429,11 @@ fn split_dsr(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
     }
     let tail = &data[start..];
     let keep = (1..DSR.len()).rev().find(|&n| tail.ends_with(&DSR[..n])).unwrap_or(0);
-    pieces.push(tail[..tail.len() - keep].to_vec());
-    *carry = tail[tail.len() - keep..].to_vec();
+    // The last piece is what was read, cut down where it stands: a read with
+    // no query in it, as nearly all are, is copied once.
+    *carry = data.split_off(data.len() - keep);
+    data.drain(..start);
+    pieces.push(data);
     pieces
 }
 
@@ -1452,6 +1523,8 @@ mod tests {
         watch_exit(&child, "exited-child-test", &AtomicBool::new(true), || closed = true);
         assert!(closed);
         assert_eq!(exit_code(&child), Some(7));
+        assert!(child.lock().unwrap().running.is_none(), "the CLI's handles are let go, its exit kept");
+        assert_eq!(Arc::strong_count(&job), 1, "its job too: the one left is this test's");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !crate::procs::gone(left.pid, left.started_ms) || !members().is_empty() {
             assert!(Instant::now() < deadline, "the chat's job must be empty after its CLI exits");
@@ -1699,13 +1772,8 @@ mod tests {
             let (pid, job, end, input, cli) = {
                 let sessions = manager().sessions.lock().unwrap();
                 let session = &sessions[&id];
-                (
-                    session.pid,
-                    session.job.clone().unwrap(),
-                    Arc::clone(&session.reader_end),
-                    Arc::clone(&session.input_tx),
-                    Arc::clone(&session.child),
-                )
+                let job = session.child.lock().unwrap().job().unwrap();
+                (session.pid, job, Arc::clone(&session.reader_end), Arc::clone(&session.input_tx), Arc::clone(&session.child))
             };
             input.send(Input::Bytes(b"start\n".to_vec())).unwrap();
             let mut leftover = None;

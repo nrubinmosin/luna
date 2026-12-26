@@ -10,7 +10,7 @@ use crate::agents::persist::{core_up_ms, returning};
 use crate::agents::read::{failure_of, transcript_end, transcript_found, transcript_path};
 use crate::agents::registry::{is_descendant, label, reg, waits_on_helpers, Known, Registry};
 use crate::agents::said::{
-    answer_file, answer_text, answer_where, begins, fresh_status, inline_answer, note_file, report_span, said_since, says_status,
+    answer_file, answer_file_of, answer_where, begins, fresh_status, inline_answer, note_file, report_span, said_since, says_status,
     written_range, Request, Said, Status,
 };
 use crate::agents::wait::REPLY_GRACE_MS;
@@ -614,7 +614,7 @@ fn notice_line_inner(
                     failed_requests(o, ended, &requests, &lost_ids, false)
                 };
                 let quoted = if failed.is_some() { String::new() } else { begins_re(&said, o.told_pending) };
-                let n = said.len();
+                let n = said.total();
                 let messages = if n == 1 { "1 message".to_string() } else { format!("{n} messages") };
                 // Short enough, what it said is the notice's, and no file.
                 let said = match (n, inline_answer(&said)) {
@@ -730,17 +730,17 @@ fn notice_line_inner(
                 return Some((None, silent_or_untaken(o, ended, &requests, !replies.is_empty(), read_to)));
             }
         }
-        let text = match (replies.is_empty(), lost.is_empty()) {
-            (true, true) => None,
-            (true, false) => Some(undelivered_text(&lost)),
-            (false, true) => Some(answer_text(&replies)),
-            (false, false) => Some(format!("{}\n\n---\n\n{}", answer_text(&replies), undelivered_text(&lost))),
-        };
         // All it said, short enough for the notice itself: no file to read.
         // Not answers to several requests, which the file sets apart.
         let inline =
             if lost.is_empty() && failed.is_none() && !cut && replies.requests().len() <= 1 { inline_answer(&replies) } else { None };
-        let file = text.as_deref().filter(|_| inline.is_none()).and_then(|t| note_file(Reader(caller), id, t));
+        let file = match (replies.is_empty(), lost.is_empty()) {
+            _ if inline.is_some() => None,
+            (true, true) => None,
+            (true, false) => note_file(Reader(caller), id, &undelivered_text(&lost)),
+            (false, true) => answer_file_of(Reader(caller), id, &replies, ""),
+            (false, false) => answer_file_of(Reader(caller), id, &replies, &format!("\n\n---\n\n{}", undelivered_text(&lost))),
+        };
         let span = report_span(&replies);
         *evidence = LineEvidence {
             requests: requests.clone(),
@@ -752,8 +752,11 @@ fn notice_line_inner(
             batch_failed: false,
             job: None,
         };
-        let reply = match replies.len() {
+        let reply = match replies.total() {
             0 if !found => ", but Luna cannot find its transcript, so whether it replied is unknown".to_string(),
+            0 if replies.passed_over_line().is_some() => {
+                format!(" without a reply Luna could read ({})", replies.passed_over_line().unwrap_or_default().trim_end_matches('.'))
+            }
             0 => " without a reply".to_string(),
             n if inline.is_some() => {
                 let messages = if n == 1 { "1 message".to_string() } else { format!("{n} messages") };

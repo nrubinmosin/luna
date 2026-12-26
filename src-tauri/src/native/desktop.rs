@@ -246,10 +246,11 @@ pub(super) fn finish(way: Way, leaving: crate::lifecycle::Leaving, guests: Vec<c
     let ending = crate::sysmenu::session_ending();
     match way {
         Way::Quit => {
-            crate::lifecycle::exiting(crate::lifecycle::QUIT_REASON);
+            crate::lifecycle::mark_exit(crate::lifecycle::QUIT_REASON, Instant::now());
             if !ending && !crate::corelink::quit_all(guests) {
                 crate::log::warn("core", "Quit was not confirmed by This PC.");
             }
+            crate::lifecycle::exit_written();
         }
         Way::Restart(exe) => {
             crate::lifecycle::exiting(crate::lifecycle::RESTART_REASON);

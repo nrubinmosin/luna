@@ -25,6 +25,7 @@ pub mod held;
 pub(crate) mod helpers;
 pub(crate) mod keys;
 mod new_chat;
+pub(crate) mod restart;
 pub mod rows;
 
 #[cfg(test)]
@@ -143,6 +144,7 @@ pub(crate) enum Dialog {
     Held(Entity<held::View>),
     HelperApproval(Entity<approval::View>),
     Defaults(Entity<defaults::View>),
+    Restart(Entity<restart::View>),
 }
 
 impl Dialog {
@@ -157,6 +159,7 @@ impl Dialog {
             Dialog::Held(v) => v.clone().into(),
             Dialog::HelperApproval(v) => v.clone().into(),
             Dialog::Defaults(v) => v.clone().into(),
+            Dialog::Restart(v) => v.clone().into(),
         }
     }
 
@@ -171,6 +174,7 @@ impl Dialog {
             Dialog::Held(_) => "docker-held",
             Dialog::HelperApproval(_) => "helper-approval",
             Dialog::Defaults(_) => "defaults-ask",
+            Dialog::Restart(_) => "restart-ask",
         }
     }
 
@@ -616,7 +620,8 @@ impl DialogLayer {
                 | Dialog::HelperApproval(_)
                 | Dialog::Environment(_)
                 | Dialog::NewEnvironment(_)
-                | Dialog::Defaults(_),
+                | Dialog::Defaults(_)
+                | Dialog::Restart(_),
             ) => !self.settling(cx),
             None => false,
         };
@@ -727,7 +732,15 @@ pub fn openers_of(owner: &'static str, cx: &mut App) {
     });
 }
 
-/// Whether an opener is noted as `name` at all, there or not, for the tests.
+/// What the question before a restart of the core says, while it is up.
+#[cfg(test)]
+pub(crate) fn restart_says(cx: &App) -> Option<String> {
+    match &cx.try_global::<Layer>()?.0.upgrade()?.read(cx).open {
+        Some(Dialog::Restart(v)) => Some(v.read(cx).says(cx).0),
+        _ => None,
+    }
+}
+
 /// What the question before the defaults says, while it is up.
 #[cfg(test)]
 pub(crate) fn defaults_say(cx: &App) -> Option<&'static [&'static str]> {
@@ -737,6 +750,7 @@ pub(crate) fn defaults_say(cx: &App) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Whether an opener is noted as `name` at all, there or not, for the tests.
 #[cfg(test)]
 pub(crate) fn opener_noted(name: &str) -> bool {
     OPENERS.with(|o| o.borrow().contains_key(name))
@@ -912,10 +926,10 @@ pub(crate) fn describe(cx: &App) -> String {
 
 /// The driver's lines for the dialogs (drive.rs, and the shots' scenes):
 /// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>|<chat>|all
-/// [<opener>]]|crash|defaults|none` (the nth chat of the list, as `row` counts; the
+/// [<opener>]]|crash|defaults|restart|none` (the nth chat of the list, as `row` counts; the
 /// popover hung from the control noted as `opener`), `newchat target <name>|start|folder <path>|account
 /// <n>|worktree|tools|trust|model <label>|effort <level>|menu <setting>|create`,
-/// `deletechat helpers|stop|yes`, `helpers tab
+/// `deletechat helpers|stop|yes`, `restart-answer yes|no`, `helpers tab
 /// working|idle`, `helpers watch|stop|delete|open|yes|task <id>`: each doing
 /// what its click does. True when the line was one of these.
 #[cfg(any(test, luna_test, feature = "shots"))]
@@ -963,6 +977,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     )
                 }),
                 "defaults" => defaults::ask(|_| {}, window, cx),
+                "restart" => restart::ask(window, cx),
                 "docker-held" => layer.update(cx, |l, cx| {
                     l.held.push_back(held::example(crate::host::Attachment::capture(&l.models.host)));
                     l.next_question(window, cx);
@@ -1005,6 +1020,13 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 v.update(cx, |v, _| v.arm());
             }
             layer.update(cx, |l, cx| l.decide_held(rest == "yes", window, cx));
+            true
+        }
+        ("restart-answer", Some(Dialog::Restart(v))) if matches!(rest, "yes" | "no") => {
+            match rest {
+                "yes" => v.update(cx, |v, cx| v.submit(window, cx)),
+                _ => layer.update(cx, |l, cx| l.close(window, cx)),
+            }
             true
         }
         ("environment-confirm", Some(Dialog::Environment(v))) if rest == "yes" => {

@@ -38,6 +38,7 @@ pub(crate) fn start_on(
         held: VecDeque::new(),
         calls: VecDeque::new(),
         error: None,
+        cli_error: None,
         cut_short: false,
         interruption_warned: false,
         resume_waits: false,
@@ -162,6 +163,7 @@ pub(super) fn run_turn_with(id: &str, reporting_to_send: Option<&str>, start: im
                 e.observed.stopped = e.error.clone().filter(|why| stopped && is_stop(why)).map(|why| (e.turns_ended, why));
             }
         }
+        keep_for_deleted(id);
         reg().1.notify_all();
         save();
         changed();
@@ -224,6 +226,18 @@ const DRAINED_AFTER: std::time::Duration = std::time::Duration::from_millis(500)
 /// disk behind the registry lock, a job writing to the pipe without end).
 const DRAIN_AT_MOST: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The longest line taken off a turn's stdout: a message with every image and
+/// tool result in it comes nowhere near, and a Codex server that hands back a
+/// resumed thread's whole history in one has room for months of it. Past it
+/// the turn ends, saying so (`TOO_LONG`), instead of growing with what comes.
+const LINE_MAX: usize = 256 * 1024 * 1024;
+
+const TOO_LONG: &str = "its CLI sent one message of over 256 MB, more than Luna reads, so Luna ended the turn. If it comes again, the \
+                        conversation has grown too long to go on with here: start a new helper";
+
+/// The longest line taken off a turn's stderr; the rest of one is not kept.
+const STDERR_LINE_MAX: usize = 1024 * 1024;
+
 /// How the reader of a turn's stdout stands, for the thread that sees the turn
 /// out: the turn is over when the CLI is, not when the pipe closes, as a job it
 /// left running can have inherited the pipe. What the CLI wrote before it went
@@ -257,12 +271,13 @@ impl OutReader {
         let bounded = std::cell::Cell::new(provider == Provider::Codex);
         self.read_bounded_lines(
             out,
-            || if bounded.get() { MAX_FRAME } else { usize::MAX },
+            || if bounded.get() { MAX_FRAME } else { LINE_MAX },
             |line| {
                 let received = std::time::Instant::now();
                 let mut invalid = |why| on_frame(Err(why), received);
                 let (read_on, validated) = match line {
-                    None => invalid("the app-server's startup frame exceeded 8 MiB"),
+                    None if bounded.get() => invalid("the app-server's startup frame exceeded 8 MiB"),
+                    None => invalid(TOO_LONG),
                     Some(line) if bounded.get() && !line.ends_with(b"\n") => {
                         invalid("the app-server closed stdout with an unterminated startup frame")
                     }
@@ -283,14 +298,28 @@ impl OutReader {
 
     /// Reads `out` to its end as bytes, handing each line to `on_line`, which
     /// says whether to go on; the last one too, should it come with no line end.
-    fn read_lines(&self, out: impl std::io::Read, mut on_line: impl FnMut(&[u8]) -> bool) {
-        self.read_bounded_lines(out, || usize::MAX, |line| line.is_none_or(&mut on_line));
+    /// One over `max` is left out, as the log says, and read past: a pipe
+    /// nobody drains blocks the CLI.
+    fn read_lines(&self, out: impl std::io::Read, max: usize, mut on_line: impl FnMut(&[u8]) -> bool) {
+        self.read_bounded_lines(
+            out,
+            || max,
+            |line| {
+                if line.is_none() {
+                    crate::log::warn("background", &format!("a line of over {} KB on a helper's stderr was left out", max / 1024));
+                }
+                line.is_none_or(&mut on_line)
+            },
+        );
     }
 
+    /// Hands over each line, or None for one longer than `max`, of which no more
+    /// is held; `on_line` says whether to go on past it.
     fn read_bounded_lines(&self, mut out: impl std::io::Read, max: impl Fn() -> usize, mut on_line: impl FnMut(Option<&[u8]>) -> bool) {
         let reading = || self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = vec![0u8; 64 * 1024];
         let mut line = Vec::new();
+        let mut passing_over = false;
         loop {
             {
                 // The clock under the lock: a wait for it is no time in the read.
@@ -303,16 +332,29 @@ impl OutReader {
                 break;
             }
             for chunk in buf[..n].split_inclusive(|b| *b == b'\n') {
+                let ends = chunk.last() == Some(&b'\n');
+                if passing_over {
+                    passing_over = !ends;
+                    continue;
+                }
                 if line.len().saturating_add(chunk.len()) > max() {
-                    on_line(None);
-                    return;
+                    line = Vec::new();
+                    if !on_line(None) {
+                        return;
+                    }
+                    passing_over = !ends;
+                    continue;
                 }
                 line.extend_from_slice(chunk);
-                if chunk.last() == Some(&b'\n') {
+                if ends {
                     if !on_line(Some(&line)) {
                         return;
                     }
                     line.clear();
+                    // One long line is no reason to hold its room for the run.
+                    if line.capacity() > crate::pty::BUFFER_KEPT {
+                        line = Vec::new();
+                    }
                 }
             }
         }
@@ -359,6 +401,26 @@ fn take_event(id: &str, provider: Provider, reader: &OutReader, v: &Value) -> bo
     take_frame(id, provider, reader, Ok(v), std::time::Instant::now(), None).0
 }
 
+/// Takes a turn off whose CLI Luna can read no further, for `why`: it ends as
+/// one that failed, what is queued behind it going on to the next turn. What
+/// its CLI had not said it took in goes back to who sent it, as one it may have
+/// got: the word on that would have come after. Returns the process to end.
+fn give_up_on(e: &mut Entry, why: &str) -> Option<TurnProcess> {
+    note(e, &format!("error: {}", one_line(why)));
+    // A turn Luna stopped already ends on its stop.
+    if !stopped(e) {
+        e.error = Some(why.to_string());
+    }
+    let given = [std::mem::take(&mut e.in_flight), std::mem::take(&mut e.fed)].concat();
+    e.undelivered.extend(given.into_iter().map(|q| Queued { maybe_reached: true, ..q }));
+    e.held.clear();
+    let run = e.run.as_mut()?;
+    run.feed = None;
+    run.luna_stopped = true;
+    let pid = run.pid?;
+    Some(TurnProcess::of(e, pid))
+}
+
 fn take_frame(
     id: &str,
     provider: Provider,
@@ -389,6 +451,21 @@ fn take_frame(
             (heard.landed, heard)
         }
     };
+    // Nothing more is read of this process: it is ended, and its turn with it.
+    if let (Provider::Claude, Err(why)) = (provider, frame) {
+        let Some(e) = r.entries.get_mut(id) else { return (false, false) };
+        let process = give_up_on(e, why);
+        drop(r);
+        crate::log::warn("background", &format!("{}: {why}", crate::agents::label(id)));
+        // Luna's doing, not its CLI version's.
+        crate::cli::session_stopped(id);
+        if let Some(process) = process {
+            process.end();
+        }
+        reg().1.notify_all();
+        changed();
+        return (false, false);
+    }
     // Under the lock that read it, so that the pid is still this turn's.
     let refused = match frame.ok().filter(|_| provider == Provider::Claude).and_then(mode_said) {
         Some((mode, opening)) => {
@@ -398,12 +475,14 @@ fn take_frame(
         None => heard.refused,
     };
     if let Some(Refused(pid)) = refused {
-        let _pin = pid.map(crate::procs::pin);
+        let process = r.entries.get(id).zip(pid).map(|(e, pid)| TurnProcess::of(e, pid));
         drop(r);
         crate::log::warn("background", &format!("{}: its CLI ran a turn unrestricted; ending it", crate::agents::label(id)));
         // Luna's doing, not its CLI version's.
         crate::cli::session_stopped(id);
-        crate::pty::kill_tree(pid);
+        if let Some(process) = process {
+            process.end();
+        }
         reg().1.notify_all();
         changed();
         return (true, heard.config_validated);
@@ -483,11 +562,23 @@ fn take_frame(
 }
 
 /// The end of a turn's stderr kept, as lines, at most `STDERR_KEPT` bytes of
-/// it: what the canary reads of a turn that ended early (cli/canary.rs).
+/// it: what the canary reads of a turn that ended early (cli/canary.rs), each
+/// line `redact_lines`' before it comes here and is cut.
 #[derive(Default)]
 struct Stderr {
     lines: VecDeque<(std::time::Instant, String)>,
     bytes: usize,
+    /// How many lines came, those since let go too.
+    came: usize,
+}
+
+/// Where the reader of a turn's stderr is between two lines.
+#[derive(Default)]
+struct StderrAt {
+    /// The next word is one that the last line named as a secret.
+    next_is_secret: bool,
+    /// The last line was of a Codex server's start.
+    startup: bool,
 }
 
 impl Stderr {
@@ -495,6 +586,7 @@ impl Stderr {
         let line = String::from_utf8_lossy(line);
         let from = (line.len().saturating_sub(STDERR_KEPT - 1)..=line.len()).find(|&i| line.is_char_boundary(i)).unwrap();
         let line = format!("{}\n", &line[from..]);
+        self.came += 1;
         self.bytes += line.len();
         self.lines.push_back((at, line));
         while self.bytes > STDERR_KEPT {
@@ -507,92 +599,104 @@ impl Stderr {
     }
 }
 
-fn take_turn_stderr(
-    id: &str,
-    provider: Provider,
-    reader: &OutReader,
-    kept: &Mutex<Stderr>,
-    next_is_secret: &mut bool,
-    line: &[u8],
-) -> bool {
+fn take_turn_stderr(id: &str, provider: Provider, reader: &OutReader, kept: &Mutex<Stderr>, at: &mut StderrAt, line: &[u8]) -> bool {
     let received = std::time::Instant::now();
     let startup = if provider == Provider::Codex {
         lock().entries.get(id).and_then(|e| {
             let rpc = e.run.as_ref()?.rpc.as_ref()?;
-            (!rpc.thread_opened || *next_is_secret).then(|| e.spec.token.clone())
+            (!rpc.thread_opened || at.startup && at.next_is_secret).then(|| e.spec.token.clone())
         })
     } else {
         None
     };
-    if let Some(token) = startup {
-        let text = crate::codex::snapshot::without_excerpts(&String::from_utf8_lossy(line));
-        let text = match token.as_deref().filter(|token| !token.is_empty()) {
-            Some(token) => text.replace(token, "<redacted>"),
-            None => text,
-        };
-        let diagnostic = redact_lines(&text, next_is_secret);
-        if !diagnostic.is_empty() {
-            kept.lock().unwrap_or_else(|e| e.into_inner()).push(diagnostic.as_bytes(), received);
-            let mut entries = lock();
-            if let Some(e) = entries.entries.get_mut(id).filter(|_| !reader.over.load(std::sync::atomic::Ordering::SeqCst)) {
-                note(e, &format!("startup stderr: {}", one_line(&diagnostic)));
-            }
+    at.startup = startup.is_some();
+    // Before anything is cut or let go: what names a secret may stand far
+    // before it, or a line above.
+    let text = String::from_utf8_lossy(line);
+    let Some(token) = startup else {
+        let kept_line = redact_lines(&text, &mut at.next_is_secret);
+        kept.lock().unwrap_or_else(|e| e.into_inner()).push(kept_line.as_bytes(), received);
+        return take_stderr(id, reader, line);
+    };
+    let text = crate::codex::snapshot::without_excerpts(&text);
+    let text = match token.as_deref().filter(|token| !token.is_empty()) {
+        Some(token) => text.replace(token, "<redacted>"),
+        None => text,
+    };
+    let diagnostic = redact_lines(&text, &mut at.next_is_secret);
+    if !diagnostic.is_empty() {
+        kept.lock().unwrap_or_else(|e| e.into_inner()).push(diagnostic.as_bytes(), received);
+        let mut entries = lock();
+        if let Some(e) = entries.entries.get_mut(id).filter(|_| !reader.over.load(std::sync::atomic::Ordering::SeqCst)) {
+            note(e, &format!("startup stderr: {}", one_line(&diagnostic)));
         }
-        return true;
     }
-    kept.lock().unwrap_or_else(|e| e.into_inner()).push(line, received);
-    take_stderr(id, reader, line)
+    true
 }
 
 const STDERR_KEPT: usize = 4096;
 
-/// How much of the end of a failed turn's stderr goes into Luna's log.
-const STDERR_LOGGED: usize = 1000;
-
-/// How many characters of what a failed turn's stream said go into Luna's log:
-/// an error is short, and a `result` that carries the model's words is cut.
-const ERROR_LOGGED: usize = 200;
-
 /// A turn whose process went with anything but success, or whose stream said
-/// it failed, in Luna's log with its cause: what its stream said
-/// (`Entry::error`: a `result`'s error, Codex's `turn.failed`, or Luna's own
-/// stop), at most `ERROR_LOGGED` characters, and the last `STDERR_LOGGED`
-/// bytes of its stderr, on one line and each `redacted`, so that a caller's
-/// "failed" has a cause on record. Luna's own stop is not a failure of the
-/// CLI's.
-fn log_failed_end(id: &str, provider: Provider, code: Option<i32>, stderr: &str) {
-    let Some((error, stopped)) = lock()
+/// it failed, in Luna's log: how the process went, and why the turn failed.
+/// Of Luna's own words for that, all (a stop, a server that hung). Of the
+/// CLI's, which can hold the conversation's, the kind of failure
+/// (`Entry::cli_error`), the cause outside the CLI they name if Luna knows it
+/// (`cli::cause_outside`), and how much it wrote on stderr. The words are in
+/// the helper's own record (`note`), where whoever may read the helper finds
+/// them. Luna's own stop is not a failure of the CLI's.
+fn log_failed_end(id: &str, provider: Provider, code: Option<i32>, stderr: &Stderr) {
+    match failed_end(id, provider, code, stderr) {
+        Some((line, true)) => crate::log::info("background", &line),
+        Some((line, false)) => crate::log::warn("background", &line),
+        None => {}
+    }
+}
+
+/// What kind of failure `e`'s error is, where that is in its CLI's words
+/// (`Entry::cli_error`).
+fn cli_kind(e: &Entry) -> Option<String> {
+    e.cli_error.as_ref().filter(|(said, _)| e.error.as_ref() == Some(said)).map(|(_, kind)| kind.clone())
+}
+
+/// A helper's last error (`last_error`) as the log may have it: Luna's own
+/// words, or the kind of failure where the words are its CLI's.
+pub(crate) fn error_for_log(id: &str) -> Option<String> {
+    let r = lock();
+    let e = r.entries.get(id)?;
+    let error = e.error.as_ref()?;
+    Some(cli_kind(e).unwrap_or_else(|| one_line(&redacted(error))))
+}
+
+/// `log_failed_end`'s line, and whether Luna stopped the turn.
+fn failed_end(id: &str, provider: Provider, code: Option<i32>, stderr: &Stderr) -> Option<(String, bool)> {
+    let (error, kind, stopped) = lock()
         .entries
         .get(id)
-        .map(|e| (e.error.clone(), e.run.as_ref().is_some_and(|run| run.luna_stopped)))
-        .filter(|(error, _)| code != Some(0) || error.is_some())
-    else {
-        return;
-    };
+        .map(|e| (e.error.clone(), cli_kind(e), e.run.as_ref().is_some_and(|run| run.luna_stopped)))
+        .filter(|(error, ..)| code != Some(0) || error.is_some())?;
     let how = match code {
         Some(c) => format!("exited with code {c}"),
         None => "was killed".to_string(),
     };
-    let said = error.map_or_else(|| "its stream said nothing of it".to_string(), |e| first_chars(&one_line(&redacted(&e)), ERROR_LOGGED));
+    let known = crate::cli::cause_outside(&crate::cli::LastWords {
+        said: stderr.text(None),
+        failure: error.clone().filter(|_| kind.is_some()),
+        account_diagnostics: None,
+        namespace_bootstrap: false,
+    });
+    let said = match (kind, error) {
+        (Some(kind), _) => kind,
+        (None, Some(error)) => one_line(&redacted(&error)),
+        (None, None) => "its stream said nothing of it".into(),
+    };
     let line = format!(
-        "{}: its turn's {} {how}: {said}; stderr: {}",
+        "{}: its turn's {} {how}: {said}{}; lines on stderr: {}; its own words are in the helper's record",
         crate::agents::label(id),
         provider.as_str(),
-        stderr_tail(&redacted(stderr), STDERR_LOGGED)
+        known.map(|cause| format!(" ({cause})")).unwrap_or_default(),
+        stderr.came
     );
-    if stopped {
-        crate::log::info("background", &line);
-    } else {
-        crate::log::warn("background", &line);
-    }
-}
-
-/// `text`'s first `n` characters, marked where cut.
-fn first_chars(text: &str, n: usize) -> String {
-    if text.chars().count() <= n {
-        return text.to_string();
-    }
-    format!("{}…", text.chars().take(n).collect::<String>())
+    Some((line, stopped))
 }
 
 /// Keys whose value `redacted` takes out wherever they stand: `"token":"…"`,
@@ -626,16 +730,25 @@ fn secret_value_at(lower: &str) -> Option<usize> {
 }
 
 /// `text`, its lines kept and their spaces made one, with what may be a
-/// secret taken out, for Luna's log: a
-/// `SECRET_KEYS` key's value (in the same word or the next), the word after
-/// `Bearer`, a URL's user info and its path and query (a hook URL carries its
-/// chat's secret there), and any run of 24 or more letters, digits, `-` and
-/// `_` with a digit in it (a token, a key, a hash). Taken out before any cut,
-/// so a cut never keeps a value without what named it. Luna gives a helper no
-/// secret it could print (its MCP token goes by environment, F3; it has no
-/// hook URL), so this is for the CLI's own.
-pub(super) fn redacted(text: &str) -> String {
+/// secret taken out: a `SECRET_KEYS` key's value (in the same word or the
+/// next), the word after `Bearer` or `Basic`, a URL's user info and its path
+/// and query (a hook URL carries its chat's secret there), and any run of 24
+/// or more letters, digits, `-` and `_` with a digit in it (a token, a key, a
+/// hash). Taken out before any cut, so a cut never keeps a value without what
+/// named it. Luna gives a helper no secret it could print (its MCP token goes
+/// by environment, F3; it has no hook URL), so this is for the CLI's own.
+pub(crate) fn redacted(text: &str) -> String {
     redact_lines(text, &mut false)
+}
+
+/// Whether `lower` (a word, lower case) ends in the name of an authorization
+/// scheme, so that the word after it is the secret: `bearer`, `"basic`, not a
+/// longer name that only ends so.
+fn ends_in_scheme(lower: &str) -> bool {
+    let word = lower.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    ["bearer", "basic"].iter().any(|scheme| {
+        word.strip_suffix(scheme).is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    })
 }
 
 /// Keep the redaction state between lines when the caller reads a stream.
@@ -647,22 +760,19 @@ fn redact_lines(text: &str, next_is_secret: &mut bool) -> String {
         let mut out: Vec<String> = Vec::new();
         for word in line.split_whitespace() {
             let lower = word.to_ascii_lowercase();
-            let bare = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            // `Bearer` names what follows it, whatever came before.
-            if bare == "bearer" || lower.ends_with("bearer") {
-                *next_is_secret = true;
-                out.push(word.to_string());
-                continue;
-            }
-            if *next_is_secret {
-                *next_is_secret = false;
+            // A word of prose after `basic` is a cheap loss.
+            let scheme = ends_in_scheme(&lower);
+            // The word that is due is taken whatever it looks like: a secret
+            // may end as a scheme does. Where it is one (`Authorization:
+            // Basic …`), what follows it is due too.
+            if std::mem::replace(next_is_secret, scheme) {
                 out.push("<redacted>".into());
                 continue;
             }
             if let Some(at) = secret_value_at(&lower) {
                 let value = lower[at..].trim_matches(|c: char| !c.is_ascii_alphanumeric());
                 // Its value is the next word: `"token": "…"`, `Authorization: …`.
-                *next_is_secret = value.is_empty();
+                *next_is_secret |= value.is_empty();
                 out.push(if value.is_empty() { word.to_string() } else { format!("{}<redacted>", &word[..at]) });
                 continue;
             }
@@ -693,18 +803,6 @@ fn redact_lines(text: &str, next_is_secret: &mut bool) -> String {
         lines.push(out.join(" "));
     }
     lines.join("\n")
-}
-
-/// The last `at_most` bytes of `stderr`, from a character's start, its lines
-/// on one line; "(none)" for nothing.
-fn stderr_tail(stderr: &str, at_most: usize) -> String {
-    let start = (stderr.len().saturating_sub(at_most)..=stderr.len()).find(|&i| stderr.is_char_boundary(i)).unwrap_or(stderr.len());
-    let tail = stderr[start..].lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
-    if tail.is_empty() {
-        "(none)".into()
-    } else {
-        tail
-    }
 }
 
 /// A line off a turn's stderr, into its helper's log, under the same flag as
@@ -950,20 +1048,28 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
                     let (helper, on_it, kept) = (id.clone(), err_reader.clone(), said.clone());
                     let read = std::thread::Builder::new().name(format!("luna-bg-err-{id}")).spawn(move || {
                         let _drained = err_drained;
-                        let mut next_is_secret = false;
-                        on_it.read_lines(err, |line| take_turn_stderr(&helper, provider, &on_it, &kept, &mut next_is_secret, line));
+                        let mut at = StderrAt::default();
+                        on_it.read_lines(err, STDERR_LINE_MAX, |line| take_turn_stderr(&helper, provider, &on_it, &kept, &mut at, line));
                     });
                     if let Err(e) = read {
                         crate::log::warn("background", &format!("cannot read what {} says on stderr: {e}", crate::agents::label(&id)));
                     }
                 }
                 let pid = child.id();
-                let code = child.wait().ok().and_then(|s| s.code());
-                let standing =
-                    lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)).and_then(|run| {
+                crate::procs::await_exit(&mut child);
+                // Reaped under the lock that marks it: while a run is not
+                // marked, its pid is nobody else's (appserver.rs `end_server`).
+                let (code, standing) = {
+                    let mut r = lock();
+                    // Never a wait here: it has exited.
+                    let code = child.try_wait().ok().flatten().and_then(|s| s.code());
+                    let run = r.entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid));
+                    let standing = run.and_then(|run| {
                         run.exited = true;
                         run.standing.clone()
                     });
+                    (code, standing)
+                };
                 if let Some(standing) = standing {
                     crate::agents::turn_exited(&id, &standing);
                 }
@@ -972,7 +1078,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
                 err_reader.await_last_words(&err_out, DRAINED_AFTER, DRAIN_AT_MOST);
                 reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
                 err_reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
-                log_failed_end(&id, provider, code, &said.lock().unwrap_or_else(|e| e.into_inner()).text(None));
+                log_failed_end(&id, provider, code, &said.lock().unwrap_or_else(|e| e.into_inner()));
                 // For the canary over a new CLI version's first sessions: the
                 // end of its stderr, and what its own stream said the turn
                 // failed on (a `result`, a Codex server's `error`), where a usage
@@ -1109,9 +1215,10 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
     if let (Provider::Codex, Some(pid)) = (provider, pid) {
         watch(id, pid);
     }
+    let of = pid.map_or_else(|| "unknown".into(), |pid| pid.to_string());
     crate::log::info(
         "background",
-        &format!("{} turn started, pid {pid:?}: {} {}", crate::agents::label(id), provider.as_str(), args_for_log(id, &args)),
+        &format!("{} turn started, pid {of}: {} {}", crate::agents::label(id), provider.as_str(), args_for_log(id, &args)),
     );
     // The reader waits on the other end; should it be gone, the turn still
     // ends here rather than with nobody to say so.
@@ -1167,12 +1274,36 @@ fn put_in_job(e: &mut Entry, id: &str, pid: u32) -> bool {
     e.job.is_some()
 }
 
-/// A turn's arguments as the log keeps them. The chat's hook URL carries its
-/// secret (an argument that held it would be a `-c` override) and goes in as
-/// what it is.
+/// A turn's arguments as the log keeps them: what differs between helpers and
+/// turns. What every turn of its CLI carries, and where Luna's own files for it
+/// are, is left out. The chat's hook URL carries its secret (an argument that
+/// held it would be a `-c` override) and goes in as what it is.
 fn args_for_log(id: &str, args: &[String]) -> String {
-    let urls: Vec<(String, &str)> = crate::hub::hook_url(id).map(|url| (url, "<hook-url>")).into_iter().collect();
-    args.iter().map(|a| urls.iter().fold(a.clone(), |s, (url, to)| s.replace(url.as_str(), to))).collect::<Vec<_>>().join(" ")
+    let url = crate::hub::hook_url(id);
+    let mut shown = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-p" | "--verbose" | "--replay-user-messages" | "app-server" => {}
+            "--input-format"
+            | "--output-format"
+            | "--permission-prompt-tool"
+            | "--allowedTools"
+            | "--mcp-config"
+            | "--settings"
+            | "--add-dir"
+            | "--listen" => {
+                args.next();
+            }
+            "-c" => {
+                if let Some(value) = args.next().filter(|value| *value != crate::codex::snapshot::NO_STARTUP_PLUGINS) {
+                    shown.extend([arg, value]);
+                }
+            }
+            _ => shown.push(arg),
+        }
+    }
+    shown.iter().map(|a| url.iter().fold((*a).clone(), |s, url| s.replace(url.as_str(), "<hook-url>"))).collect::<Vec<_>>().join(" ")
 }
 
 /// The turn has taken in its opening batch. Returns whether it held any text.
@@ -1306,6 +1437,68 @@ mod tests {
         }
     }
 
+    /// A line past the bound is let go as it comes, whoever sent it, and what
+    /// follows is read where the reader says to go on.
+    #[test]
+    fn a_line_too_long_is_not_held_and_the_next_is_read() {
+        let input = format!("one\n{}\ntwo\n{}", "x".repeat(200 * 1024), "y".repeat(70 * 1024));
+        let mut seen = Vec::new();
+        OutReader::default().read_bounded_lines(
+            input.as_bytes(),
+            || 64 * 1024,
+            |line| {
+                seen.push(line.map(|line| String::from_utf8_lossy(line).trim_end().to_string()));
+                true
+            },
+        );
+        assert_eq!(seen, [Some("one".into()), None, Some("two".into()), None]);
+        let mut lines = 0;
+        OutReader::default().read_bounded_lines(
+            input.as_bytes(),
+            || 64 * 1024,
+            |line| {
+                lines += 1;
+                line.is_some()
+            },
+        );
+        assert_eq!(lines, 2, "it stops where it is told to");
+    }
+
+    /// A Claude Code line too long to read ends its turn, its error for whoever
+    /// waits on it, and nothing more of the process is read. No text goes
+    /// unsaid: what the CLI had not said it took in is its sender's again, as
+    /// one it may have got, and what was queued starts the next turn.
+    #[test]
+    fn a_claude_line_too_long_ends_the_turn_saying_so() {
+        let id = "claude-long-line";
+        let mut e = entry(Provider::Claude);
+        let lines = feeding(&mut e);
+        e.in_flight = vec![pending("batch", "started on")];
+        e.fed = vec![pending("joined", "joined it")];
+        e.queue = vec!["for the next".into()];
+        lock().entries.insert(id.to_owned(), e);
+        let on = take_frame(id, Provider::Claude, &OutReader::default(), Err(TOO_LONG), std::time::Instant::now(), None);
+        assert_eq!(on, (false, false));
+        assert!(matches!(lines.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)), "its stdin is closed");
+        let told = undelivered_for(id, "x", false);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.iter().all(|text| text.contains("MAY have reached it")), "{told:?}");
+        assert!(told[0].ends_with("started on") && told[1].ends_with("joined it"), "{told:?}");
+        {
+            let r = lock();
+            let e = &r.entries[id];
+            assert!(e.error.as_deref().is_some_and(|why| why.contains("over 256 MB")), "{:?}", e.error);
+            assert!(e.run.as_ref().is_some_and(|run| run.luna_stopped));
+        }
+        let mut next = String::new();
+        turn_over_with(id, None, |_, text| {
+            next = text.into();
+            Ok(())
+        });
+        assert_eq!(next, "for the next");
+        assert_eq!(lock().entries.remove(id).unwrap().undelivered.len(), 2, "still its sender's");
+    }
+
     #[test]
     fn startup_stderr_keeps_diagnostics_without_tokens_or_source_excerpts() {
         let id = "codex-startup-stderr";
@@ -1316,13 +1509,13 @@ mod tests {
         lock().entries.insert(id.to_owned(), e);
         let reader = OutReader::default();
         let kept = Mutex::new(Stderr::default());
-        let mut next_is_secret = false;
-        let mut read = |line: &[u8]| take_turn_stderr(id, Provider::Codex, &reader, &kept, &mut next_is_secret, line);
+        let mut at = StderrAt::default();
+        let mut read = |line: &[u8]| take_turn_stderr(id, Provider::Codex, &reader, &kept, &mut at, line);
         read(b"login rejected: Authorization: Bearer short");
         read(b"  2 | a private config value");
         read(b"Authorization: Bearer");
         read(b"split-secret and exact-secret");
-        let safe = ["login rejected: Authorization: Bearer <redacted>", "Authorization: Bearer", "<redacted> and <redacted>"];
+        let safe = ["login rejected: Authorization: <redacted> <redacted>", "Authorization: <redacted>", "<redacted> and <redacted>"];
         assert_eq!(kept.lock().unwrap().text(None), format!("{}\n", safe.join("\n")));
         {
             let mut entries = lock();
@@ -1334,6 +1527,10 @@ mod tests {
         }
         assert!(read(b"last words after thread open"));
         assert!(kept.lock().unwrap().text(None).ends_with("last words after thread open\n"));
+        // A secret that a later line names is no line of the start.
+        assert!(read(b"password:") && read(b"short tail"));
+        assert!(kept.lock().unwrap().text(None).ends_with("password:\n<redacted> tail\n"));
+        assert_eq!(lock().entries[id].log.back().map(String::as_str), Some("stderr: short tail"), "its own record has it as it came");
         lock().entries.remove(id);
     }
 
@@ -1344,6 +1541,17 @@ mod tests {
         let args: Vec<String> = ["-c".into(), format!("hooks.Stop=[{{command='curl {hook}'}}]"), "--model".into(), "opus".into()].into();
         let shown = args_for_log("log-1", &args);
         assert!(shown == "-c hooks.Stop=[{command='curl <hook-url>'}] --model opus", "only the hook URL is redacted");
+    }
+
+    #[test]
+    fn a_turns_line_keeps_the_arguments_that_vary() {
+        let shown = |line: &str| args_for_log("log-2", &line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let claude = "-p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --model opus \
+                      --resume a1 --permission-prompt-tool stdio --mcp-config m.json --allowedTools a,b --settings s.json --add-dir d";
+        let claude: Vec<&str> = claude.split_whitespace().collect();
+        assert_eq!(shown(&claude.join(" ")), "--model opus --resume a1");
+        let codex = format!("app-server --listen stdio:// -c {} -c approval_policy=\"never\"", crate::codex::snapshot::NO_STARTUP_PLUGINS);
+        assert_eq!(shown(&codex), "-c approval_policy=\"never\"");
     }
 
     #[test]
@@ -1575,22 +1783,31 @@ mod tests {
         assert!(!take_event(id, Provider::Codex, &reader, &failed), "the helper is gone: no more to read for");
     }
 
-    /// What a failed turn's log line keeps takes out what may be a secret:
-    /// a bearer token, a URL's path, a long run that looks like a key.
+    /// What may be a secret is taken out of a CLI's words: what a scheme or a
+    /// key names, a URL's path, a long run that looks like a key.
     #[test]
-    fn a_failed_turns_log_line_holds_no_secret_shaped_words() {
+    fn a_clis_words_are_kept_without_what_may_be_a_secret() {
         assert_eq!(redacted("API Error: 401 authentication_error"), "API Error: 401 authentication_error");
         assert_eq!(redacted("https://api.anthropic.com"), "https://api.anthropic.com");
         for (case, raw, want) in [
-            ("authorization header", "Authorization: Bearer abc.def", "Authorization: Bearer <redacted>"),
+            ("authorization header", "Authorization: Bearer abc.def", "Authorization: <redacted> <redacted>"),
+            ("a scheme alone", "sent Bearer abc.def then", "sent Bearer <redacted> then"),
             (
                 "hook URL",
                 "posting to http://127.0.0.1:50101/hook/c1/0123456789abcdef?x=1 failed",
                 "posting to http://127.0.0.1:50101/<redacted> failed",
             ),
+            ("basic header", "Authorization: Basic dTpw", "Authorization: <redacted> <redacted>"),
+            ("JSON basic", r#"{"authorization":"Basic dTpw","a":1}"#, r#"{"authorization":<redacted> <redacted>"#),
+            ("basic, its value on the next line", "authorization: basic\ndTpw rest", "authorization: <redacted>\n<redacted> rest"),
+            ("a secret that ends as a scheme does", "Authorization: Basic abcbasic next", "Authorization: <redacted> <redacted> next"),
+            ("one that is due, then a key", r#"Basic "token":"dTpw" next"#, "Basic <redacted> next"),
+            ("a value that ends as a scheme does", "token=abcbasic next", "token=<redacted> next"),
+            ("a value that is a scheme's name", "password: basic next", "password: <redacted> <redacted>"),
+            ("a scheme at a URL's end", "https://u:p@proxy.example/basic dTpw", "https://<redacted>@proxy.example/<redacted> <redacted>"),
             ("API key", "key sk-ant-api03-abcdefgh12345678XYZ, then", "key <redacted>, then"),
             ("token assignment", "token=0123456789abcdef0123456789abcdef01234567;", "token=<redacted>"),
-            ("JSON bearer", r#"headers {"authorization":"Bearer abc123"}"#, r#"headers {"authorization":"Bearer <redacted>"#),
+            ("JSON bearer", r#"headers {"authorization":"Bearer abc123"}"#, r#"headers {"authorization":<redacted> <redacted>"#),
             ("JSON token", r#"{"token":"short","model":"x"}"#, r#"{"token":<redacted>"#),
             ("JSON access token", r#""access_token": "short", next"#, r#""access_token": <redacted> next"#),
             ("HTTPS proxy", "https://user:pass@proxy.example:8080/x?y", "https://<redacted>@proxy.example:8080/<redacted>"),
@@ -1600,30 +1817,88 @@ mod tests {
         }
         assert_eq!(redacted("tokens: 5 used"), "tokens: 5 used", "a word that only begins like a key");
         assert_eq!(redacted("a_long_identifier_without_digits_at_all"), "a_long_identifier_without_digits_at_all");
-        assert_eq!(first_chars("abcdef", 3), "abc…");
-        assert_eq!(first_chars("abc", 3), "abc");
+        assert_eq!(redacted("abcbasic next"), "abcbasic next", "a word that only ends like a scheme");
     }
 
-    /// Redacted before it is cut: a cut never keeps a value without what
+    /// Redacted before it is cut or let go: neither keeps a value without what
     /// named it.
     #[test]
-    fn a_failed_turns_stderr_is_redacted_before_it_is_cut() {
-        // `Bearer` at one line's end, its value on the next, past the cut.
-        let stderr = format!("{}\nAuthorization: Bearer\nshort-secret-value tail", "x".repeat(60));
-        let cut = stderr_tail(&redacted(&stderr), 20);
-        assert!(!cut.contains("short-secret-value") && cut.ends_with("<redacted> tail"), "multiline bearer is redacted before truncation");
+    fn a_turns_stderr_is_redacted_before_it_is_cut() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let id = format!("stderr-cut-{}", provider.as_str());
+            lock().entries.insert(id.clone(), entry(provider));
+            let (reader, kept, mut at) = (OutReader::default(), Mutex::new(Stderr::default()), StderrAt::default());
+            let mut read = |line: &str| assert!(take_turn_stderr(&id, provider, &reader, &kept, &mut at, line.as_bytes()));
+            // What names it is cut off its own line's start.
+            read(&format!("Bearer {} end", "s!".repeat(STDERR_KEPT)));
+            assert_eq!(kept.lock().unwrap().text(None), "Bearer <redacted> end\n");
+            // And what names it is on a line that is let go.
+            read("password:");
+            read(&format!("short-value {}", "x ".repeat(STDERR_KEPT / 2 - 10)));
+            let text = kept.lock().unwrap().text(None);
+            assert!(text.starts_with("<redacted> x") && !text.contains("password"), "only its own line is left");
+            assert_eq!(kept.lock().unwrap().came, 3);
+            lock().entries.remove(&id);
+        }
     }
 
-    /// What a failed turn's log line keeps of its stderr: the end, from a
-    /// character's start, its lines on one.
+    /// Luna's log says of a failed turn what kind of failure it was; the CLI's
+    /// words, which can be the conversation's, are in the helper's record.
     #[test]
-    fn a_failed_turns_stderr_is_logged_by_its_end_on_one_line() {
-        assert_eq!(stderr_tail("", 10), "(none)");
-        assert_eq!(stderr_tail("\n  \n", 10), "(none)");
-        assert_eq!(stderr_tail("first\n\n  second  \n", 100), "first | second");
-        assert_eq!(stderr_tail("dropped\nkept end\n", 9), "kept end");
-        // "é" is two bytes: a cut inside it starts after it.
-        assert_eq!(stderr_tail("aéb", 2), "b");
+    fn a_failed_turns_log_line_has_none_of_the_clis_words() {
+        let id = "failed-words";
+        let mut stderr = Stderr::default();
+        stderr.push(b"stderr words of a private plan", std::time::Instant::now());
+        // As each CLI says it: its words, and what the log has instead.
+        let claude = |said: &str| json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "result": said });
+        let codex = |error: Value| json!({ "method": "error", "params": { "error": error, "willRetry": false } });
+        for (provider, event, kind) in [
+            (Provider::Claude, claude("words of a private plan"), "a result that says it failed: error_during_execution"),
+            (
+                Provider::Claude,
+                claude("API Error: 529 words of a private plan"),
+                "a result that says it failed: error_during_execution, API error 529",
+            ),
+            (
+                Provider::Claude,
+                json!({ "type": "result", "subtype": "success", "is_error": true, "result": "words of a private plan" }),
+                "a result that says it failed; lines",
+            ),
+            (Provider::Claude, claude("Please run /login, words of a private plan"), "a sign-in missing or expired"),
+            (Provider::Codex, codex(json!({ "message": "words of a private plan" })), "its server said the turn failed"),
+            (
+                Provider::Codex,
+                codex(
+                    json!({ "message": "words of a private plan", "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": 502 } } }),
+                ),
+                "its server said the turn failed: response_stream_disconnected, HTTP 502",
+            ),
+            (
+                Provider::Codex,
+                codex(json!({ "message": "words of a private plan", "codexErrorInfo": "a private plan" })),
+                "its server said the turn failed; lines",
+            ),
+        ] {
+            let mut e = entry(provider);
+            e.run = Some(Run::claimed(Some(1), 0));
+            lock().entries.insert(id.into(), e);
+            let reader = OutReader::default();
+            take_event(id, provider, &reader, &event);
+            assert!(last_error(id).unwrap().contains("words of a private plan"), "whoever asks for its error gets it all");
+            let (line, stopped) = failed_end(id, provider, Some(1), &stderr).unwrap();
+            assert!(!line.contains("private plan") && line.contains(kind) && !stopped, "{line}");
+            assert!(line.contains("exited with code 1") && line.contains("lines on stderr: 1"), "{line}");
+            assert!(lock().entries[id].log.iter().any(|said| said.contains("words of a private plan")), "and so does its own record");
+            // Luna's own words, put in the place of the CLI's, are logged.
+            let mut r = lock();
+            let e = r.entries.get_mut(id).unwrap();
+            e.error = Some(INTERRUPTED.into());
+            e.run.as_mut().unwrap().luna_stopped = true;
+            drop(r);
+            let (line, stopped) = failed_end(id, provider, None, &stderr).unwrap();
+            assert!(line.contains(INTERRUPTED) && line.contains("was killed") && stopped, "{line}");
+            lock().entries.remove(id);
+        }
     }
 
     /// Nobody reading stdin holds the writer and nothing else; what got in stays

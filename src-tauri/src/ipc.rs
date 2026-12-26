@@ -299,10 +299,13 @@ fn docker_core_copy_tracks_the_release_even_with_the_same_fingerprint() {
 
 pub(crate) fn prepare_core_dir() -> io::Result<PathBuf> {
     static CORE_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    made_once(&CORE_DIR, || {
-        let dir = core_dir();
-        crate::secret::private_dir(&dir).map(|()| dir)
-    })
+    made_once(&CORE_DIR, make_core_dir)
+}
+
+/// `prepare_core_dir`, made private once more where it was already.
+pub(crate) fn make_core_dir() -> io::Result<PathBuf> {
+    let dir = core_dir();
+    crate::secret::private_dir(&dir).map(|()| dir)
 }
 
 /// What `make` made, once it has. A failure may pass, and is tried again.

@@ -20,6 +20,7 @@ use crate::models::Models;
 use crate::panels::{ask, now_ms};
 use crate::scale::u;
 use crate::selector::Selector;
+use crate::state::NameSource;
 use crate::term::paste::Provider;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
@@ -86,6 +87,8 @@ pub struct Promoted {
     pub worktree_path: Option<String>,
     pub session_id: Option<String>,
     pub name: Option<String>,
+    /// Whether an agent gave it that name, or it is its prompt's opening.
+    pub name_given: bool,
     /// The flags it ran with, in the CLI's own words.
     pub settings: serde_json::Map<String, Value>,
     pub tools: bool,
@@ -371,9 +374,9 @@ impl HelpersView {
                                     w.scroll.set_offset(point(w.scroll.offset().x, gpui::px(y)));
                                 }
                                 w.messages.drain(..cut);
-                                w.left_out += cut as u64;
+                                w.left_out = w.left_out.saturating_add(cut as u64);
                             }
-                            w.left_out += t.left_out;
+                            w.left_out = w.left_out.saturating_add(t.left_out);
                             w.passed_over |= t.passed_over;
                             w.running = t.running;
                             w.loading = false;
@@ -624,6 +627,7 @@ async fn promote_admitted(models: &Models, host: &Attachment, id: &str, cx: &mut
         make.worktree = p.worktree_path.is_some();
         make.tools = p.tools;
         make.name = p.name.clone();
+        make.name_source = if p.name_given { NameSource::User } else { NameSource::Prompt };
         make.in_worktree = p.worktree_path.clone();
         make.from_helper = true;
         make.read_only = p.settings.get("readOnly").and_then(Value::as_bool) == Some(true);

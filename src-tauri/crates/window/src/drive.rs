@@ -30,7 +30,8 @@
 //! - `notice save retry`: a notice's button pressed (`retry`, `ok`, or
 //!   `quit` for Quit anyway, or a choice of its own: `notice gsync
 //!   turn-off`).
-//! - `core-restart`: the banner's Restart the core.
+//! - `core-restart`: the banner's Restart the core, which may ask first:
+//!   `restart-answer yes` or `no` (dialogs/mod.rs `drive`).
 //! - `settings-unread`: what the banner says of settings that do not read, into
 //!   Luna's log; `settings-unread open`, `retry` and `defaults`: its buttons.
 //! - `status`: the status bar's state into Luna's log (counts, accounts and
@@ -300,8 +301,8 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             #[cfg(luna_test)]
             "tray-quit" => view.read(cx).models().host.test_tray_quit(),
             "core-restart" => {
-                let models = view.read(cx).models().clone();
-                models.restart_core(cx);
+                let banner = view.read(cx).banner.clone();
+                banner.update(cx, |b, cx| b.restart(window, cx));
             }
             "settings-unread" => {
                 let banner = view.read(cx).banner.clone();

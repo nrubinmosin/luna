@@ -451,7 +451,7 @@ impl Render for StatusBar {
             .items_center()
             .gap(u(gap))
             .px(u(pad))
-            .bg(head(&p))
+            // Its ground is the root's, which shades it under the bar's words.
             .text_color(p.text)
             .when(grouped, |bar| {
                 bar.child(

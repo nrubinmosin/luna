@@ -1,51 +1,55 @@
 # Vendored crates
 
-`gpui-pre-windows` 0.3.12 (Apache-2.0), GPUI's Windows platform crate, is
-vendored here and patched in through `[patch.crates-io]` in
-`src-tauri/Cargo.toml`. Its first commit in this repository is the crate exactly
-as its `.crate` file on crates.io holds it. Source changes are marked
-`luna patch` (`git grep "luna patch" -- src-tauri/vendor`). The source
-files are kept byte for byte (`-text` in
-`.gitattributes`).
+`gpui_platform_windows` 0.3.0, GPUI's Windows platform crate, and
+`gpui_renderer_d3d11` 0.3.0, the Direct3D 11 renderer it draws with (both
+Apache-2.0), are vendored here and patched in through `[patch.crates-io]` in
+`src-tauri/Cargo.toml`. Their first commit in this repository is the crates
+exactly as their `.crate` files on crates.io hold them. Source changes are
+marked `luna patch` (`git grep "luna patch" -- src-tauri/vendor`). The source
+files are kept byte for byte (`-text` in `.gitattributes`).
 
-26 markers cover seven Rust source files.
+75 markers cover thirteen Rust source files and the renderer's `Cargo.toml`.
 
 The first three patches were made and measured in a spike before they came
-here (frames, latency and idle CPU on this crate with and without them); they
-changed nothing but their marker and the frame-demand property's name on the
-way. The fourth came with 0.20.1, the fifth after 0.24.1.
+here (frames, latency and idle CPU on this crate with and without them). The
+fourth came with 0.20.1, the fifth after 0.24.1. All were first made on
+`gpui-pre-windows` 0.3.12, the snapshot these two crates grew out of, and
+carried over to 0.3.0, which has none of them.
 
-On macOS and Linux the crate is not in the graph at all.
+On macOS and Linux the crates are not in the graph at all.
 
-Luna's builds and package tests resolve the patched crate through the workspace
-lockfile, `src-tauri/Cargo.lock`. The published crate's standalone `Cargo.lock`
-describes its upstream resolution.
+Luna's builds and package tests resolve the patched crates through the
+workspace lockfile, `src-tauri/Cargo.lock`. The published crates' standalone
+`Cargo.lock` describes their upstream resolution.
 
-A further patch or a new snapshot of gpui-pre is a decision of its own. For a
-new snapshot, extract the published crate manually, omit its `Cargo.lock`, and
+A further patch or a new release of GPUI is a decision of its own. For a new
+release, extract both published crates manually, omit their `Cargo.lock`, and
 commit that copy before carrying the patches over in the next commit. The repo
-ignores the standalone lockfile in case it is extracted with the crate.
+ignores the standalone lockfiles in case they are extracted with the crates.
+
+Paths below are in `gpui_platform_windows/src/` unless they name the renderer.
 
 ## 1. Shaders at runtime
 
-`src/directx_renderer.rs`, 1 marker. Upstream's release build includes
-bytecode that `build.rs` makes with `fxc.exe`, and only when the *build host*
-is Windows (its `cfg` is the host's), so a Linux cross-build of a release has
-no `shaders_bytes.rs` and fails; its debug build compiles the `.hlsl` at
-runtime from the build host's path. The patch replaces the `shader_resources`
-module: the HLSL is embedded (`include_str!`) and compiled at startup with
-`D3DCompile` (`d3dcompiler_47.dll`, shipped with every Windows 10/11, the
-compiler `fxc.exe` wraps), same profiles and `/O3`. `build.rs` needs no patch:
-on a Linux host it does nothing. gpui-pre-platform's `runtime_shaders` feature
-does not help: it only forwards to the macOS and iOS crates.
+`gpui_renderer_d3d11`: `src/directx_renderer.rs`, `Cargo.toml`, and `build.rs`
+removed. Upstream's release build includes bytecode that `build.rs` makes with
+`fxc.exe`, which runs on a Windows build host only, or takes from a folder
+`GPUI_SHADERS_DIR` names; on Luna's Linux cross-build of a release it panics
+for want of either. Its debug build compiles the `.hlsl` at runtime from the
+build host's path. The patch replaces the `shader_resources` module: the HLSL
+is embedded (`include_str!`) and compiled at startup with `D3DCompile`
+(`d3dcompiler_47.dll`, shipped with every Windows 10/11, the compiler
+`fxc.exe` wraps), same profiles and `/O3`, once per process. gpui_platform's
+`runtime_shaders` feature does not help: it only forwards to the macOS and iOS
+crates.
 
 ## 2. Unattended windows
 
-`src/window.rs` 4 markers, `src/events.rs` 1, `src/gpui_windows.rs` 1.
+`window.rs`, `events.rs`, `gpui_platform_windows.rs`.
 Upstream already shows a window opened with `focus: false` with
 `SW_SHOWNOACTIVATE`, and gpui itself never calls `activate()` on open. The
-patch adds a process-wide switch, `gpui_windows::set_unattended_windows`, off
-until a caller turns it on. With it on, a window opened with `focus: false` is
+patch adds a process-wide switch,
+`gpui_platform_windows::set_unattended_windows`, off until a caller turns it on. With it on, a window opened with `focus: false` is
 unattended: it is `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` instead of
 `WS_EX_APPWINDOW` (off the taskbar and Alt+Tab); it keeps the bounds it was
 given even off every display (upstream moves them to the primary's
@@ -67,17 +71,16 @@ Left as it is, since nothing in that mode resizes the window:
 
 ## 3. Frames on demand
 
-`src/window.rs` 2 markers, `src/platform.rs` 3, `src/events.rs` 4,
-`src/direct_manipulation.rs` 1. Upstream's vsync thread `RedrawWindow`s every
+`window.rs`, `platform.rs`, `events.rs`, `direct_manipulation.rs`. Upstream's vsync thread `RedrawWindow`s every
 visible window on every vsync, so an idle window's main thread wakes that
 often to find nothing to draw: 1.2-2% of a core per process idle. gpui core
 already supports demand-driven platforms (`PlatformWindow::frame_waker`, called
 when a window becomes dirty, and `schedule_frame`, for follow-up frames);
-gpui-pre-windows leaves both at their no-op defaults. The patch:
+gpui_platform_windows leaves both at their no-op defaults. The patch:
 
 - A request is a property on the window's own HWND (`rm-luna-frame-demand`) plus a
   signal of one auto-reset event (`window.rs`). The vsync thread sleeps on the
-  event with no timeout, redraws at once the windows whose property it takes,
+  event, with no timeout but for the case below, redraws at once the windows whose property it takes,
   then waits for a vsync only to pace the next round (`platform.rs`). Signals
   that coalesce still find every property, and a request made during a scan
   leaves the event signaled for the next round. Stopping signals the event too
@@ -99,6 +102,12 @@ gpui-pre-windows leaves both at their no-op defaults. The patch:
 - A window restored from minimized asks for a forced frame (`events.rs`
   `handle_size_msg`): a request made while it was minimized found no callback
   to draw with and was spent, and gpui, no longer dirty, asks for none.
+- Upstream's vsync thread also tells a window when it became presentable or
+  stopped being so, which it finds by looking on every vsync. Hiding,
+  minimizing and showing come with messages that ask for a frame; DWM showing
+  a window again that it had hidden on another virtual desktop does not. So
+  while a window is hidden that way, and only then, the thread wakes every
+  250 ms to look (`window.rs` `LOOK_AGAIN_MS`).
 - DirectManipulation (touchpad gestures) is pumped only in a drawn frame, so a
   touchpad contact asks for a frame, and so does every pump for 250 ms after it
   and while the gesture or its inertia runs (`direct_manipulation.rs`).
@@ -107,7 +116,7 @@ Untested: a real touchpad, high-rate input, device loss, mixed DPI.
 
 ## 4. Frames through input
 
-`src/window.rs` 2 markers, `src/events.rs` 2. With frames on demand (patch 3)
+`window.rs`, `events.rs`. With frames on demand (patch 3)
 a window presents only when something changed. A variable-refresh monitor
 (G-SYNC, FreeSync) whose refresh follows the window's presents then falls to
 its floor between them (48 Hz on the 48-165 Hz monitor it was seen on), and
@@ -139,7 +148,7 @@ the behavior on a VRR monitor unmeasured.
 
 ## 5. An opaque swap chain
 
-`src/directx_renderer.rs`, 1 marker. Upstream makes the DirectComposition
+`gpui_renderer_d3d11`: `src/directx_renderer.rs`. Upstream makes the DirectComposition
 swap chain `DXGI_ALPHA_MODE_PREMULTIPLIED`, so a pixel's alpha reaches the
 desktop compositor. Luna's frames draw every
 pixel opaque, but an overlay that hooks into `Present` (NVIDIA's, opened and
@@ -152,8 +161,89 @@ alpha never reaches the compositor.
 
 ## 6. Draw and Present breadcrumbs
 
-`src/diagnostics.rs`, `src/gpui_windows.rs`, `src/window.rs`, and
-`src/directx_renderer.rs` add an optional callback around synchronous
+`gpui_renderer_d3d11`: `src/diagnostics.rs` (Luna's own file),
+`src/directx_renderer.rs`, `src/gpui_renderer_d3d11.rs`. An optional callback
+(`observe_draws`, which `gpui_platform_windows` passes on) around synchronous
 DirectX Draw and Present calls. The window watchdog can name the active
 call when the event loop stalls. The upstream device-loss and draw errors
 still go through the existing logger.
+
+## 7. Presents that do not wait
+
+`gpui_renderer_d3d11`: `src/directx_renderer.rs`; `gpui_platform_windows`:
+`put_off.rs` (Luna's own file), `window.rs`, `events.rs`, `graphics.rs`.
+Upstream presents with `Present(0, 0)` on the window's thread, and DXGI may
+hold that call while the GPU is behind: the window then takes no input until
+the GPU has caught up. The patch presents with `Present1` and
+`DXGI_PRESENT_DO_NOT_WAIT`, which fails with `DXGI_ERROR_WAS_STILL_DRAWING`
+instead of waiting:
+
+- That is no error but a frame put off (`Presented::PutOff`). The frame stays
+  in the back buffer, and the window asks the vsync thread for its next round,
+  so there is one try per vsync, outside patch 3's budget of eight: gpui takes
+  the frame for shown and will not ask.
+- Only the paint the vsync thread asks for tries. The timer of a move, resize
+  or menu loop, which runs faster than the display, leaves a window with a
+  frame that waits alone.
+- Refused for half a second, a frame may be so for long, with a display that is
+  off or a remote session that is gone. Each try is then twice as far from the
+  last one, from 16 ms up to 250 ms. A window timer asks the vsync thread for
+  it. A frame shown, or the person's input in the window, brings back one try
+  per vsync.
+- The next `draw_window` first presents the frame that waits, without drawing
+  it again (`present_waiting_frame`). While it still waits nothing new is
+  drawn, so a GPU that is behind gets no more work, and a forced render asked
+  for meanwhile is kept. Once it has gone through, the same `draw_window` goes
+  on to gpui and draws the newest state.
+- A resize or a lost device takes the back buffer and the frame in it. The
+  window still owes one (`PutOff::owed`), so gpui is asked to present whether
+  anything changed or not.
+- The state is each window's own. A window that is minimized, hidden or cloaked
+  (on another virtual desktop) does not try the frame that waits. Shown again,
+  it does at once, or within the 250 ms patch 3 takes to see that it is no
+  longer cloaked. A cloaked window with no frame waiting draws as before. An
+  occluded window's present is a success, as before.
+- A frame put off for half a second is told to an optional observer
+  (`observe_frames_put_off`), once, and again when the window shows a frame.
+
+DXGI does not document that the back buffer keeps its content after the
+refusal, only that the operation was neither executed nor scheduled. Not
+covered: the renderer's other calls that a driver may block in (`Map` of the
+instance buffers, texture uploads, `ResizeBuffers`), which patch 6 still names
+as Draw or not at all.
+
+## 8. Bounds on what the backend keeps
+
+- Glyphs: `gpui_renderer_d3d11`, `src/directx_atlas.rs`,
+  `src/directx_renderer.rs`; `gpui_platform_windows`, `events.rs`,
+  `graphics.rs`. A window's atlas keeps every glyph and icon it ever drew, in
+  textures of 1 or 4 MiB. gpui removes them when the scale factor changes, and
+  images when they are dropped, and an empty texture is freed; nothing removes
+  them by volume, so each font size, weight and character shown adds to them.
+  Before a draw, a window whose glyphs and icons take more than 64 MiB
+  (`GLYPH_BUDGET`) evicts them all, and the draw is a forced one, so that no
+  cached view replays a tile that is gone. Evicting all is what gpui itself
+  does on a new scale factor. The budget is looked at between frames and not
+  enforced when a tile is made, so one frame may go over it. A scene that needs
+  more than the budget by itself is drawn anew once: the next eviction waits
+  until the glyphs take 16 MiB more than that frame did (`GlyphRoom`). A lost
+  device resets that with the textures.
+- Refused tasks: `refused.rs` (Luna's own file), `dispatcher.rs`. When the
+  thread pool refuses a task or a timer, upstream leaks it (knowingly, for a
+  pool that is shutting down) and whoever awaits it waits for good. The patch
+  runs it once on one of four workers, which start at the first refusal and
+  take from one queue ordered by time. Where no worker can be started either,
+  the tasks stay in the queue and every later dispatch tries again. Priorities
+  are not kept.
+
+DirectWrite's maps (`direct_write.rs`) are left as they are. They hold one
+entry per font asked for, per font and size laid out, and per fallback face,
+a few dozen bytes each.
+
+## 9. A missing monitor, said once
+
+`events.rs`, `window.rs`. Upstream logs `No monitor detected!` as an error at
+every `WM_DISPLAYCHANGE` that finds the window on no monitor, so monitors
+asleep or a remote session ended repeat it. The patch logs it once, as a
+warning, and again only after a change has found the window a monitor in
+between.

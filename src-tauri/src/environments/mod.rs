@@ -15,6 +15,7 @@ pub(crate) mod inspect;
 pub(crate) mod monitor;
 mod net_join;
 mod process;
+mod said;
 pub(crate) use process::wait_for_desktop_engine_stop;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;

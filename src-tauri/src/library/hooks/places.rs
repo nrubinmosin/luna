@@ -57,13 +57,31 @@ enum Went {
     Lost,
 }
 
-static TOLD: Mutex<BTreeMap<String, Told>> = Mutex::new(BTreeMap::new());
+/// What one environment told. None: not read yet.
+type Place = std::sync::Arc<Mutex<Option<Told>>>;
+
+/// Each has a lock of its own, as its answers are saved under it: a disk that
+/// is slow over one holds up no other.
+static TOLD: Mutex<BTreeMap<String, Place>> = Mutex::new(BTreeMap::new());
+
+fn place(id: &str) -> Place {
+    TOLD.lock().unwrap_or_else(|e| e.into_inner()).entry(id.into()).or_default().clone()
+}
+
+/// `run` while what `id` told is another's to change.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hooks_held_for_test(id: &str, run: impl FnOnce()) {
+    let place = place(id);
+    let _held = place.lock().unwrap();
+    run();
+}
 
 /// Looks at what came of the last list, of any connection and any run of
 /// Luna, and changes it.
 fn tell<T>(store: &Store, id: &str, change: impl FnOnce(&mut Told) -> T) -> T {
-    let mut all = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    let told = all.entry(id.into()).or_insert_with(|| Told { answer: store.answer(id).unwrap_or_default(), ..Told::default() });
+    let place = place(id);
+    let mut held = place.lock().unwrap_or_else(|e| e.into_inner());
+    let told = held.get_or_insert_with(|| Told { answer: store.answer(id).unwrap_or_default(), ..Told::default() });
     let before = told.clone();
     let out = change(told);
     if told.answer != before.answer {
@@ -73,7 +91,7 @@ fn tell<T>(store: &Store, id: &str, change: impl FnOnce(&mut Told) -> T) -> T {
         }
     }
     let changed = *told != before;
-    drop(all);
+    drop(held);
     if changed {
         crate::emit::to_ui("library://hooks", serde_json::json!({ "id": id }));
     }
@@ -143,13 +161,15 @@ pub(crate) struct HookLink {
     number: u64,
     sent: Option<HookList>,
     at: Instant,
+    /// It had a turn, so something may be told on it.
+    used: bool,
 }
 
 impl HookLink {
     pub(crate) fn new(id: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { id: id.into(), number, sent: None, at: Instant::now() }
+        Self { id: id.into(), number, sent: None, at: Instant::now(), used: false }
     }
 
     /// The last turn ran out of time: the scripts left go with the next.
@@ -172,6 +192,7 @@ impl HookLink {
         if self.sent.as_ref() == Some(&list) && self.at.elapsed() < AGAIN {
             return Ok(());
         }
+        self.used = true;
         sends(store, &self.id, &list);
         let last = told(store, &self.id).answer;
         // Of one that This PC sent, and that may have something left there.
@@ -234,9 +255,14 @@ impl HookLink {
 
 impl Drop for HookLink {
     fn drop(&mut self) {
-        let of_this = |told: &Told| told.link == Some(self.number);
-        let mine =
-            TOLD.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.id).filter(|told| of_this(told)).map(|told| told.link = None);
+        // The observer's own never has a turn, and waits for no lock here.
+        if !self.used {
+            return;
+        }
+        let place = place(&self.id);
+        let mut held = place.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = held.as_mut().filter(|told| told.link == Some(self.number)).map(|told| told.link = None);
+        drop(held);
         if mine.is_some() {
             crate::emit::to_ui("library://hooks", serde_json::json!({ "id": self.id }));
         }
@@ -254,8 +280,13 @@ pub(crate) fn hooks_environment_gone(id: &str) {
         if index != before {
             store.save(&index)?;
         }
+        let place = place(id);
+        let mut held = place.lock().unwrap_or_else(|e| e.into_inner());
+        *held = None;
+        let removed = std::fs::remove_file(store.answer_file(id));
+        drop(held);
         TOLD.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        match std::fs::remove_file(store.answer_file(id)) {
+        match removed {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
         }

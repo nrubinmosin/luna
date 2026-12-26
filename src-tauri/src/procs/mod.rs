@@ -38,12 +38,15 @@
 //!   reads, ends and windows on Windows (win.rs), the keeper's tie off it
 //!   (unix.rs).
 //! - `leftovers`: what a session's turns left running past their end.
+//! - `pidfd`: a process held whatever becomes of its number (Linux).
 //! - `testkit`: real processes for tests across the crate (Windows).
 
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(not(windows), path = "unix.rs")]
 mod imp;
 mod leftovers;
+#[cfg(target_os = "linux")]
+pub(crate) mod pidfd;
 mod work;
 pub(crate) use work::{Desktop, Work};
 #[cfg(all(test, windows))]
@@ -57,11 +60,11 @@ pub use imp::close_as_in_a_death;
 #[cfg(windows)]
 pub(crate) use imp::resume_primary;
 pub use imp::{
-    adopt, alive, also_marked, await_environment, end, end_last_ties, gone, join, keeper_from_args, let_go, marked, pin, started_of, tie,
-    Job, Pin,
+    adopt, alive, also_marked, await_environment, await_exit, end, end_last_ties, gone, join, keeper_from_args, let_go, marked, started_of,
+    tie, Job,
 };
 #[cfg(windows)]
-pub use imp::{keep_job, resume, JobSession, KeeperRelease, KeptJob, KillJob, Pickup, KEPT_JOBS_DIR};
+pub use imp::{keep_job, pin, resume, JobSession, KeeperRelease, KeptJob, KillJob, Pickup, Pin, KEPT_JOBS_DIR};
 
 /// When a process was created, epoch ms, where the platform says.
 #[cfg(windows)]

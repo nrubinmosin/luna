@@ -394,13 +394,7 @@ fn commands(text: &str) -> Vec<&str> {
     inline.chain(fenced).map(|(command, _)| command.trim_matches(ends)).filter(|command| !command.is_empty()).collect()
 }
 
-/// `escaped`, and the letters and signs that are drawn as nothing.
-fn visible(text: &str) -> String {
-    let blank = |c| matches!(c, '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}');
-    escaped(text).chars().map(|c| if blank(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
-}
-
-/// A line with all that would not show spelled out: `visible`, long gaps
+/// A line with all that would not show spelled out: `escaped`, long gaps
 /// counted, and the spaces at its end too, where `ends`.
 fn spell(line: &str, ends: bool) -> String {
     let mut out = String::new();
@@ -408,7 +402,7 @@ fn spell(line: &str, ends: bool) -> String {
     while let Some(at) = rest.find(' ') {
         let after = rest[at..].trim_start_matches(' ');
         let gap = rest.len() - at - after.len();
-        out.push_str(&visible(&rest[..at]));
+        out.push_str(&escaped(&rest[..at]));
         match gap {
             1 if ends && after.is_empty() => out.push_str("[1 space]"),
             _ if gap > GAP || ends && after.is_empty() => out.push_str(&format!("[{gap} spaces]")),
@@ -416,7 +410,7 @@ fn spell(line: &str, ends: bool) -> String {
         }
         rest = after;
     }
-    out + &visible(rest)
+    out + &escaped(rest)
 }
 
 /// What `text` says, cut. A break between two lines, and a space after a `\` at
@@ -451,7 +445,7 @@ impl Runs {
             let markdown = at.ends_with(".md");
             let codex = at == "agents/openai.yaml" || at.ends_with("/agents/openai.yaml");
             if !codex {
-                let script = Script { path: visible(path), digest: sha256_hex(bytes), inert: markdown || picture(at, bytes) };
+                let script = Script { path: escaped(path), digest: sha256_hex(bytes), inert: markdown || picture(at, bytes) };
                 runs.scripts.insert(at.clone(), script);
             }
             if in_manifest(at) || plugin && at.ends_with(".json") {
@@ -479,7 +473,7 @@ impl Runs {
     }
 
     fn add(&mut self, part: Part, at: &str, path: &str, says: &[u8], shown: &str) {
-        self.found.insert((part, at.into(), sha256_hex(says)), Finding { part, path: visible(path), said: said(shown), count: 1 });
+        self.found.insert((part, at.into(), sha256_hex(says)), Finding { part, path: escaped(path), said: said(shown), count: 1 });
     }
 
     /// Nobody knows what it allows: anything in the folder may start.
@@ -526,7 +520,7 @@ impl Runs {
         if !commands.is_empty() {
             let digest = |command: &str| Sha256::digest(command.as_bytes())[..16].try_into().expect("half of a digest");
             let each = commands.into_iter().map(|command| (digest(command), said(command))).collect();
-            self.commands_in.insert(at.into(), Commands { path: visible(path), each });
+            self.commands_in.insert(at.into(), Commands { path: escaped(path), each });
         }
     }
 
@@ -700,7 +694,7 @@ impl Added {
     /// Whether what Review names of the file is less than what the file says:
     /// a value cut or not shown as it stands, or none given where there is one.
     pub(super) fn says_less_than(&self, path: &str) -> bool {
-        let path = visible(path);
+        let path = escaped(path);
         let less = |f: &Finding| match f.part {
             Part::Fork | Part::Script => false,
             _ => f.said.text.is_empty() || f.said.length > SHOWN || f.said.spelled,

@@ -550,11 +550,15 @@ impl NewChat {
                     .tip(
                         tips,
                         p,
-                        [Some(format!("{} · {}", provider_label(a.provider), a.name)), whole]
-                            .into_iter()
-                            .flatten()
-                            .map(Into::into)
-                            .collect(),
+                        [
+                            Some(format!("{} · {}", provider_label(a.provider), a.name)),
+                            whole,
+                            usage(a).and_then(|u| u.refusal()).map(|r| r.0),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(Into::into)
+                        .collect(),
                     )
                     .on_click(move |_, window, cx| pick(window, cx))
                     .child(ui::capsule_gel(gel, false, provider_label(a.provider)).relative().flex_none().w(u(90.)).justify_center())
@@ -566,9 +570,15 @@ impl NewChat {
             .small()
             .on_click_rc(self.act(cx, |v, window, cx| v.leave_for(Panel::Accounts, window, cx)))
             .render(p);
-        let under = self.account.as_ref().and_then(usage).and_then(|u| say::starts_over(u, now)).map(|(full, short)| {
-            ui::note(p, if compact { short } else { full.clone() }).truncate().id("newchat-limit").tip(tips, p, vec![full.into()])
-        });
+        // A refusal says more than when an old figure starts over, and is said
+        // short: its whole sentence does not fit under the list.
+        let chosen = self.account.as_ref().and_then(usage);
+        let under = chosen
+            .and_then(|u| match u.refusal() {
+                Some((full, short)) => Some((short, full)),
+                None => say::starts_over(u, now).map(|(full, short)| (if compact { short } else { full.clone() }, full)),
+            })
+            .map(|(shown, full)| ui::note(p, shown).truncate().id("newchat-limit").tip(tips, p, vec![full.into()]));
         div()
             .flex()
             .flex_col()

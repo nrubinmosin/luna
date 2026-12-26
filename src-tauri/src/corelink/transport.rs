@@ -9,6 +9,8 @@ use std::time::Duration;
 
 const HELLO_MAX: usize = 16 * 1024;
 const STDERR_MAX: usize = 4096;
+/// How long the end of a killed relay's stderr is waited for, for its reason.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(super) enum AttachError {
@@ -30,7 +32,7 @@ impl From<crate::environments::driver::RelayError> for AttachError {
 }
 
 /// Shared with the switching thread, which can close the local child while
-/// the reader or writer is blocked. Only one caller can take and reap it.
+/// the reader or writer is blocked. Only one caller can take it.
 #[derive(Clone)]
 pub(crate) struct RelayStop(Arc<Mutex<Option<Process>>>);
 
@@ -38,6 +40,9 @@ struct Process {
     child: Child,
     #[cfg(windows)]
     job: crate::procs::KillJob,
+    /// What the reaping of a test's child waits for.
+    #[cfg(test)]
+    held: Option<mpsc::Receiver<()>>,
 }
 
 impl Process {
@@ -70,9 +75,13 @@ impl Process {
             child,
             #[cfg(windows)]
             job,
+            #[cfg(test)]
+            held: None,
         })
     }
 
+    /// Kills it and waits for nothing: a killed process can take long to end,
+    /// and the caller may hold a lock. A thread of its own reaps it.
     fn close(mut self) {
         #[cfg(windows)]
         drop(self.job);
@@ -83,7 +92,14 @@ impl Process {
             libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
         }
         let _ = self.child.kill();
-        if let Err(e) = self.child.wait() {
+        let reap = move || {
+            #[cfg(test)]
+            let _ = self.held.map(|held| held.recv());
+            if let Err(e) = self.child.wait() {
+                crate::log::warn("core", &format!("cannot reap the Docker relay: {e}"));
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("luna-relay-reap".into()).spawn(reap) {
             crate::log::warn("core", &format!("cannot reap the Docker relay: {e}"));
         }
     }
@@ -96,8 +112,8 @@ impl RelayStop {
     }
 
     pub(crate) fn close(&self) {
-        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(process) = slot.take() {
+        let process = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(process) = process {
             process.close();
         }
     }
@@ -106,7 +122,8 @@ impl RelayStop {
 pub(crate) struct Relay {
     stop: RelayStop,
     diagnostics: Arc<Mutex<Vec<u8>>>,
-    err: Option<std::thread::JoinHandle<()>>,
+    /// Disconnected once stderr has ended.
+    err: Option<mpsc::Receiver<()>>,
 }
 
 impl Relay {
@@ -119,7 +136,9 @@ impl Relay {
             return Err(io::Error::other("Docker relay did not have three pipes"));
         };
         let diagnostics = Arc::clone(&relay.diagnostics);
-        relay.err = Some(std::thread::Builder::new().name("luna-relay-stderr".into()).spawn(move || {
+        let (reading, ended) = mpsc::channel();
+        std::thread::Builder::new().name("luna-relay-stderr".into()).spawn(move || {
+            let _reading: mpsc::Sender<()> = reading;
             let mut chunk = [0; 1024];
             while let Ok(n) = err.read(&mut chunk) {
                 if n == 0 {
@@ -129,7 +148,8 @@ impl Relay {
                 let room = STDERR_MAX - retained.len();
                 retained.extend_from_slice(&chunk[..n.min(room)]);
             }
-        })?);
+        })?;
+        relay.err = Some(ended);
         Ok((relay, output, input))
     }
 
@@ -148,7 +168,7 @@ impl Relay {
         within: Duration,
     ) -> Result<(ChildStdout, ChildStdin, Welcome), AttachError> {
         let (send, receive) = mpsc::sync_channel(1);
-        let task = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("luna-relay-hello".into())
             .spawn(move || {
                 let welcome = greet(&mut reader, &mut writer, guest);
@@ -163,9 +183,11 @@ impl Relay {
             }),
         };
         if result.is_err() {
-            self.close();
+            self.stop.close();
+            if let Some(err) = self.err.take() {
+                let _ = err.recv_timeout(LAST_WORDS);
+            }
         }
-        let _ = task.join();
         result.map_err(|error| match error {
             AttachError::Hello { message, reason } => {
                 let bytes = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,18 +198,11 @@ impl Relay {
             other => other,
         })
     }
-
-    fn close(&mut self) {
-        self.stop.close();
-        if let Some(drain) = self.err.take() {
-            let _ = drain.join();
-        }
-    }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.close();
+        self.stop.close();
     }
 }
 
@@ -276,6 +291,24 @@ mod tests {
         assert!(matches!(result, Err(AttachError::Hello { reason: "the relay hello timed out", .. })));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(relay.stop.0.lock().unwrap().is_none());
+    }
+
+    /// It is ended under locks that others wait for, and a killed process may
+    /// not go for as long as the system holds it.
+    #[test]
+    fn a_relay_is_ended_without_a_wait_for_its_process_to_go() {
+        let (relay, _r, _w) = Relay::spawn(child_command(true)).unwrap();
+        let (go, held) = mpsc::channel();
+        relay.stop.0.lock().unwrap().as_mut().unwrap().held = Some(held);
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            relay.stop().close();
+            drop(relay);
+            done.send(()).unwrap();
+        });
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+        go.send(()).expect("it is reaped all the same");
+        ended.expect("ending the relay waited for its process");
     }
 
     #[test]

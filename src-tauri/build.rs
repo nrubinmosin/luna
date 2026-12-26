@@ -79,9 +79,9 @@ fn leave_core_fingerprint(fp: &str) {
 /// (the first, which Explorer and the shortcuts show, and the one gpui loads
 /// for the window's class), and its version resource, this build's version
 /// and its flavor's names (identity.rs). Compiled by embed-resource, which
-/// gpui-pre's build script already uses for its manifest, with the
+/// gpui's build script already uses for its manifest, with the
 /// toolchain's llvm-rc, so a Linux host cross-builds it as it builds the
-/// rest. No manifest here: gpui-pre's is linked in (it asks for per-monitor
+/// rest. No manifest here: gpui's is linked in (it asks for per-monitor
 /// DPI awareness and Common Controls 6), and two would be a duplicate
 /// resource, which the linker refuses.
 fn windows_resources(flavor: &str) {

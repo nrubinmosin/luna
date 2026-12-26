@@ -86,5 +86,5 @@ body:
     id: log
     attributes:
       label: Log
-      description: Relevant lines from `luna.log`, next to the exe. It holds no chat text, but check it for paths you would rather not share.
+      description: Relevant lines from `luna.log`, next to the exe. Luna writes no prompts or answers into it, but it has names you gave to chats, account names and paths, and lines from before you updated can have more. Read the lines first and take out what you would rather not share.
       render: text

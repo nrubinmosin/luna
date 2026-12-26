@@ -23,8 +23,8 @@ use crate::scale::u;
 use crate::theme::gb;
 use gpui::{
     App, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Edges, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
-    Position, Style, Window, fill, hsla, point, px, quad, size, transparent_black,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Position, Style,
+    Window, fill, hsla, point, px, quad, size, transparent_black,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -243,14 +243,6 @@ impl Face {
     /// Pops when it turns from not chosen to `on` (a segment, a mark).
     pub fn pops(mut self, on: bool) -> Self {
         self.pop = Some(on);
-        self
-    }
-}
-
-impl IntoElement for Face {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
         self
     }
 }

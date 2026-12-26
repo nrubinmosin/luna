@@ -182,12 +182,39 @@ pub fn sddl_is_private(sddl: &str, user: &str) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn sddl_allows_only(sddl: &str, user: &str) -> bool {
     let Some((flags, aces)) = sddl_aces(sddl) else { return false };
-    !flags.contains("NO_ACCESS_CONTROL")
-        && aces.iter().all(|ace| match ace.as_slice() {
-            ["D", ..] => true,
-            ["A", _, _, _, _, who] => *who == user || MACHINE_TRUSTEES.contains(who),
-            _ => false,
-        })
+    !flags.contains("NO_ACCESS_CONTROL") && aces.iter().all(|ace| ace_allows_only(ace, user))
+}
+
+/// Whether an ACE of `sddl_aces` lets in nobody but `user`, SYSTEM and
+/// Administrators.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ace_allows_only(ace: &[&str], user: &str) -> bool {
+    match ace {
+        ["D", ..] => true,
+        ["A", _, _, _, _, who] => *who == user || MACHINE_TRUSTEES.contains(who),
+        _ => false,
+    }
+}
+
+/// Whether an ACE of `sddl_aces` came from the folder above.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ace_inherited(ace: &[&str]) -> bool {
+    ace.get(1).is_some_and(|flags| flags.contains("ID"))
+}
+
+/// Whether `sddl` takes something from its parent, and that lets nobody in but
+/// `user`, SYSTEM and Administrators. An inherited ACE is what the folder
+/// above handed down when it was written, not what that folder has now: one
+/// from before the folder was made private, or from the folder a file was
+/// moved out of, stays until it is written again. No list at all
+/// (`NO_ACCESS_CONTROL`) takes nothing and lets everyone in. What is not
+/// inherited is for the caller to look at.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn sddl_inherits_private(sddl: &str, user: &str) -> bool {
+    sddl_aces(sddl).is_some_and(|(flags, aces)| {
+        let inherited: Vec<_> = aces.iter().filter(|ace| ace_inherited(ace)).collect();
+        !flags.contains('P') && !inherited.is_empty() && inherited.iter().all(|ace| ace_allows_only(ace, user))
+    })
 }
 
 /// Whether `sddl` is what Chromium leaves on the WebView's files once it has
@@ -197,13 +224,14 @@ pub fn sddl_allows_only(sddl: &str, user: &str) -> bool {
 /// sandboxed network service, which it adds back at every start. Such a
 /// grant lets in only an AppContainer process given that capability, and
 /// then only as far as the rest of the DACL lets its user in too; only a
-/// process holding WRITE_DAC there, this user's, could have added it.
+/// process holding WRITE_DAC there, this user's, could have added it. What
+/// it takes from above is `sddl_inherits_private`'s.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn sddl_is_chromiums(sddl: &str) -> bool {
     sddl_aces(sddl).is_some_and(|(flags, aces)| {
         !flags.contains('P')
             && aces.iter().all(|ace| match ace.as_slice() {
-                [_, inherit, ..] if inherit.contains("ID") => true,
+                ace if ace_inherited(ace) => true,
                 ["D", ..] => true,
                 ["A", _, _, _, _, who] => who.starts_with("S-1-15-3-1024-"),
                 _ => false,
@@ -212,31 +240,35 @@ pub fn sddl_is_chromiums(sddl: &str) -> bool {
 }
 
 /// Whether `sddl` takes everything from its parent: not protected, and every
-/// ACE inherited (`ID`). What is not gets reset by `acl::protect_tree`, since
-/// an explicit ACE outlives any change to the folder above it.
+/// ACE inherited (`ID`), whoever those let in (`sddl_inherits_private`). What
+/// is not gets reset by `acl::protect_tree`, since an explicit ACE outlives
+/// any change to the folder above it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn sddl_inherits_only(sddl: &str) -> bool {
-    sddl_aces(sddl).is_some_and(|(flags, aces)| !flags.contains('P') && aces.iter().all(|ace| ace.get(1).is_some_and(|f| f.contains("ID"))))
+    sddl_aces(sddl).is_some_and(|(flags, aces)| !flags.contains('P') && aces.iter().all(|ace| ace_inherited(ace)))
 }
 
 /// Windows' side of `private_dir`, and of the data dir's protection
 /// (paths.rs `protect_data_dir`).
 #[cfg(windows)]
 pub mod acl {
+    use crate::held::{self, EntryKind};
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use windows::core::{BOOL, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenOwner, TokenUser, ACL, DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_INFORMATION_CLASS, TOKEN_OWNER,
-        TOKEN_QUERY, TOKEN_USER, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        GetSecurityDescriptorDacl, GetTokenInformation, SetKernelObjectSecurity, TokenOwner, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     /// Who may own what is in a private folder: this user, Administrators (an
@@ -247,29 +279,31 @@ pub mod acl {
         owner == user || ["S-1-5-32-544", "S-1-5-18", TRUSTED_INSTALLER].contains(&owner)
     }
 
-    /// Gives `dir` the protected DACL of `super::private_sddl`, after
-    /// `check_root`. For a token folder (`private_dir`), whose files Luna
-    /// writes itself; a tree that may hold anything is `protect_tree`'s.
+    /// Gives `dir` the protected DACL of `super::private_sddl`, through a handle
+    /// on the folder itself that also says it is one, no link or junction, and
+    /// whose it is (`claim_by_handle`). What is in it takes the change as
+    /// Windows hands it down, by name: the folder is held against a rename or
+    /// removal until that is done. For a token folder (`private_dir`), whose
+    /// files Luna writes itself; a tree that may hold anything is
+    /// `protect_tree`'s.
     pub fn claim(dir: &Path) -> io::Result<()> {
-        let user = check_root(dir, true)?;
-        set_dacl(dir, &super::private_sddl(&user), PROTECTED_DACL_SECURITY_INFORMATION)
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let held = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | WRITE_DAC.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(dir)?;
+        if held::kind(&held)? != EntryKind::Directory {
+            return Err(not_a_folder(dir));
+        }
+        claim_by_handle(&held).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
     }
 
-    /// What every root is refused for: a link or junction, which a DACL would
-    /// be written through to wherever it points; something other than a
-    /// folder where one is `want_dir`; and an owner `owner_ok` does not name,
-    /// who could rewrite any DACL on it at will. This user's SID.
-    fn check_root(path: &Path, want_dir: bool) -> io::Result<String> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || (want_dir && !meta.is_dir()) {
-            return Err(io::Error::other(format!("{} is not a folder (a link or a file is there)", path.display())));
-        }
-        let user = user_sid()?;
-        let owner = owner_sid(path)?;
-        if !owner_ok(&owner, &user) {
-            return Err(io::Error::other(format!("{} belongs to someone else ({owner})", path.display())));
-        }
-        Ok(user)
+    fn not_a_folder(path: &Path) -> io::Error {
+        io::Error::other(format!("{} is not a folder (a link or a file is there)", path.display()))
     }
 
     /// Whether `path` belongs to someone `owner_ok` names.
@@ -298,90 +332,340 @@ pub mod acl {
         Ok(super::sddl_is_private(&dacl_sddl(path)?, &trustee(&user_sid()?)?))
     }
 
-    /// Makes `root` (a folder or a file) and everything in it private:
-    /// everything below reset to inherit, since an explicit ACE (or a
-    /// protected DACL) below outlives any change to the root; a file owned by
-    /// someone `owner_ok` does not name taken over, since its owner could open
-    /// it again; links and junctions left alone and not gone into. The root
-    /// gets its protected DACL last, so a pass that fails halfway leaves it
-    /// as it was and is gone through again; `verify` says whether one held.
-    /// What was taken over or left alone is returned, for the log and
-    /// Settings' checks: a file taken over may have been changed by its owner.
-    pub fn protect_tree(root: &Path) -> io::Result<Vec<String>> {
-        let user = check_root(root, false)?;
-        let mut odd = Vec::new();
-        if std::fs::symlink_metadata(root)?.is_dir() {
-            reset_below(root, root, &user, &mut odd)?;
+    /// What `protect_tree` and `verify` are asked of: a folder held open
+    /// (`whole`), or a file or folder right in it (`inside`). It is reached
+    /// from that handle alone, each time, so what the path to it leads to
+    /// meanwhile is of no matter: a data folder may be reached through a link
+    /// which is then made to lead somewhere else. `path` is for what is said
+    /// of it, and to know the WebView's folder by.
+    pub struct Tree<'a> {
+        base: &'a held::Dir,
+        name: Vec<u16>,
+        path: std::path::PathBuf,
+    }
+
+    impl<'a> Tree<'a> {
+        /// The folder `base` is open on, which `path` led to.
+        pub fn whole(base: &'a held::Dir, path: &Path) -> Tree<'a> {
+            Tree { base, name: Vec::new(), path: path.to_path_buf() }
         }
-        set_dacl(root, &super::private_sddl(&user), PROTECTED_DACL_SECURITY_INFORMATION)?;
+
+        /// `name` in it.
+        pub fn inside(base: &'a held::Dir, path: &Path, name: &std::ffi::OsStr) -> Tree<'a> {
+            Tree { base, name: name.encode_wide().collect(), path: path.join(name) }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn place(&self) -> Place<'_> {
+            Place { parent: self.base.handle(), name: &self.name }
+        }
+
+        /// The folder or file itself, for a change to be made to it: no link,
+        /// and owned by someone `owner_ok` names.
+        fn root(&self, access: u32, user: &str) -> io::Result<Thing> {
+            match self.place().look(access)? {
+                Seen::Link => Err(not_a_folder(&self.path)),
+                Seen::Thing(it) if !owner_ok(&it.owner, user) => {
+                    Err(io::Error::other(format!("{} belongs to someone else ({})", self.path.display(), it.owner)))
+                }
+                Seen::Thing(it) => Ok(it),
+            }
+        }
+
+        /// What `protect_tree` would say of it before it goes into it, and
+        /// whether its own DACL is a private one: for a volume that keeps
+        /// none, where every file would be found open.
+        pub fn root_private(&self) -> io::Result<bool> {
+            let user = user_sid()?;
+            Ok(super::sddl_is_private(&self.root(0, &user)?.dacl, &trustee(&user)?))
+        }
+
+        /// Gives the folder a protected DACL of its own, once a pass has been
+        /// through it: what is in it has from the data folder what it would
+        /// have from this one, so nothing is left to be handed down.
+        pub fn protect_root(&self) -> io::Result<()> {
+            let user = user_sid()?;
+            let it = self.root(WRITE_DAC.0, &user)?;
+            if !it.folder {
+                return Err(not_a_folder(&self.path));
+            }
+            set_security(&it.file, &super::private_sddl(&user), PROTECTED)
+        }
+    }
+
+    /// Something in a tree, by where it is: `name` in the folder `parent` is
+    /// open on, or that folder itself where the name is empty. Every open of
+    /// it is of the thing itself, never of what a link there leads to.
+    struct Place<'a> {
+        parent: &'a std::fs::File,
+        name: &'a [u16],
+    }
+
+    /// What is at a `Place`, all of it read through the one handle it is then
+    /// changed through.
+    enum Seen {
+        /// A link or a junction: not to be changed or gone into.
+        Link,
+        Thing(Thing),
+    }
+
+    struct Thing {
+        file: std::fs::File,
+        folder: bool,
+        owner: String,
+        dacl: String,
+    }
+
+    impl Place<'_> {
+        /// Opened with `access` beside what a look takes.
+        fn look(&self, access: u32) -> io::Result<Seen> {
+            let open = |access: u32| held::open_itself(self.parent, self.name, access | FILE_READ_ATTRIBUTES.0);
+            let file = match open(access | READ_CONTROL.0) {
+                // A link is told all the same where its own access list may
+                // not be read.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    let link = open(0).and_then(|file| held::kind(&file)).is_ok_and(|kind| kind == EntryKind::Link);
+                    return if link { Ok(Seen::Link) } else { Err(e) };
+                }
+                file => file?,
+            };
+            let kind = held::kind(&file)?;
+            if kind == EntryKind::Link {
+                return Ok(Seen::Link);
+            }
+            let (owner, dacl) = owner_and_dacl(&file)?;
+            Ok(Seen::Thing(Thing { file, folder: kind == EntryKind::Directory, owner, dacl }))
+        }
+    }
+
+    /// `look` at everything in the folder at `place`, whose path is `at`, and,
+    /// where it says so, at everything in that. Each folder is held open while
+    /// what is in it is reached through its handle: with `pinned`, for a walk
+    /// that changes things, so that it stays where it is until then, and what
+    /// is in it with it, as a folder moved out of the tree would be changed
+    /// where it went. One somebody else is moving or deleting just then is
+    /// passed over and named in `pinned`. What is gone meanwhile is passed
+    /// over: a running WebView comes and goes with files.
+    fn walk(
+        place: &Place,
+        at: &Path,
+        mut pinned: Option<&mut Vec<String>>,
+        look: &mut dyn FnMut(&Place, &Path) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let named = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let listed = patiently(|| held::open_listed(place.parent, place.name, pinned.is_some()));
+        let (dir, names) = match (listed, pinned.as_deref_mut()) {
+            (Err(e), _) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            (Err(e), Some(left)) if in_use(&e) => {
+                left.push(format!("{}: another program is moving or deleting it, left alone", at.display()));
+                return Ok(());
+            }
+            (listed, _) => listed.map_err(|e| named(at, e))?,
+        };
+        for name in names {
+            let path = at.join(std::ffi::OsString::from_wide(&name));
+            let place = Place { parent: &dir, name: &name };
+            match look(&place, &path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(named(&path, e)),
+                Ok(true) => walk(&place, &path, pinned.as_deref_mut(), look)?,
+                Ok(false) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an open was refused for how somebody else has the thing open.
+    fn in_use(e: &io::Error) -> bool {
+        e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+    }
+
+    /// `open`, tried again for a moment while somebody else has the thing open
+    /// in its way: whoever moves or deletes a folder is soon done.
+    pub fn patiently<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        for _ in 0..10 {
+            match open() {
+                Err(e) if in_use(&e) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                opened => return opened,
+            }
+        }
+        open()
+    }
+
+    /// Makes `tree` (a folder or a file) and everything in it private:
+    /// everything below set to what it inherits alone, since an explicit ACE
+    /// (or a protected DACL) below outlives any change to the root; a file
+    /// owned by someone `owner_ok` does not name taken over, since its owner
+    /// could open it again; links and junctions left alone and not gone into.
+    /// Each owner and DACL is set through a handle on the thing itself which
+    /// also said what it is, so on nothing else, whatever is put at its path
+    /// meanwhile; and set as it is to be, as nothing is handed down by a set
+    /// through a handle. Each folder is held where it is while the pass is in
+    /// it (`walk`). The root gets its protected DACL last, so a pass that
+    /// fails halfway leaves it as it was and is gone through again; `verify`
+    /// says whether one held. What was taken over or left alone is returned,
+    /// for the log and Settings' checks: a file taken over may have been
+    /// changed by its owner.
+    pub fn protect_tree(tree: &Tree) -> io::Result<Vec<String>> {
+        let (place, root) = (tree.place(), tree.path());
+        let user = user_sid()?;
+        let folder = tree.root(0, &user)?.folder;
+        let handed = Handed::down_to(&user)?;
+        let (mut odd, mut left) = (Vec::new(), Vec::new());
+        if folder {
+            walk(&place, root, Some(&mut left), &mut |place, path| {
+                let done = reset(root, place, path, &user, &handed)?;
+                odd.extend(done.odd);
+                Ok(done.folder)
+            })?;
+        }
+        set_security(&tree.root(WRITE_DAC.0, &user)?.file, &super::private_sddl(&user), PROTECTED)?;
+        if folder {
+            // What was made right in the root since it was listed took the
+            // access it had then: once more, into what had to be set alone.
+            walk(&place, root, Some(&mut left), &mut |place, path| {
+                let done = reset(root, place, path, &user, &handed)?;
+                Ok(done.folder && done.set)
+            })?;
+        }
+        odd.append(&mut left);
         Ok(odd)
     }
 
-    /// What keeps `root` from being private down to the last file: none when
+    const PROTECTED: OBJECT_SECURITY_INFORMATION =
+        OBJECT_SECURITY_INFORMATION(DACL_SECURITY_INFORMATION.0 | PROTECTED_DACL_SECURITY_INFORMATION.0);
+    const INHERITING: OBJECT_SECURITY_INFORMATION =
+        OBJECT_SECURITY_INFORMATION(DACL_SECURITY_INFORMATION.0 | UNPROTECTED_DACL_SECURITY_INFORMATION.0);
+
+    /// What `reset` came to.
+    #[derive(Default)]
+    struct Reset {
+        /// A folder, to be gone into.
+        folder: bool,
+        /// Its DACL was not as it is to be.
+        set: bool,
+        odd: Option<String>,
+    }
+
+    /// What is at `place` (`path`) as `protect_tree` leaves it. A link, or one
+    /// put there between two looks, is left alone.
+    fn reset(root: &Path, place: &Place, path: &Path, user: &str, handed: &Handed) -> io::Result<Reset> {
+        let link = || Reset { odd: Some(format!("{}: a link or junction, left alone", path.display())), ..Default::default() };
+        let mut done = Reset::default();
+        let Seen::Thing(mut it) = place.look(0)? else { return Ok(link()) };
+        if !owner_ok(&it.owner, user) {
+            #[cfg(test)]
+            swapped::between(path);
+            let Seen::Thing(theirs) = place.look(WRITE_OWNER.0)? else { return Ok(link()) };
+            set_security(&theirs.file, &format!("O:{user}"), OWNER_SECURITY_INFORMATION)?;
+            done.odd = Some(format!("{}: was owned by {}, taken over", path.display(), theirs.owner));
+            let Seen::Thing(ours) = place.look(0)? else { return Ok(link()) };
+            it = ours;
+        }
+        let keeps = |dacl: &str| in_webview(root, path) && super::sddl_is_chromiums(dacl);
+        done.folder = it.folder;
+        if handed.wanted(&it, keeps).is_some() {
+            #[cfg(test)]
+            swapped::between(path);
+            let Seen::Thing(it) = place.look(WRITE_DAC.0)? else { return Ok(link()) };
+            // By what this handle shows, not by what the look before did.
+            if !owner_ok(&it.owner, user) {
+                return Err(io::Error::other(format!("it became {}'s while it was made private", it.owner)));
+            }
+            if let Some(sddl) = handed.wanted(&it, keeps) {
+                set_security(&it.file, &sddl, INHERITING)?;
+            }
+            (done.folder, done.set) = (it.folder, true);
+        }
+        Ok(done)
+    }
+
+    /// What the private root's DACL (`super::private_sddl`) hands down, as
+    /// Windows writes it: the ACEs of a folder and of a file below it.
+    struct Handed {
+        folder: Vec<String>,
+        file: Vec<String>,
+    }
+
+    impl Handed {
+        fn down_to(user: &str) -> io::Result<Handed> {
+            let aces = |flags: &str| {
+                let sddl = as_written(&format!("D:(A;{flags};FA;;;{user})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)"))?;
+                let (_, aces) = super::sddl_aces(&sddl).ok_or_else(|| io::Error::other(format!("no DACL in {sddl}")))?;
+                Ok::<_, io::Error>(aces.iter().map(|ace| ace.join(";")).collect())
+            };
+            Ok(Handed { folder: aces("OICIID")?, file: aces("ID")? })
+        }
+
+        /// The DACL to give `it`, None where it has it: what is handed down to
+        /// it, after its own ACEs where it `keeps` them.
+        fn wanted(&self, it: &Thing, keeps: impl Fn(&str) -> bool) -> Option<String> {
+            let (flags, now) = super::sddl_aces(&it.dacl).unwrap_or_default();
+            let mut want: Vec<String> = Vec::new();
+            if now.iter().any(|ace| !super::ace_inherited(ace)) && keeps(&it.dacl) {
+                want.extend(now.iter().filter(|ace| !super::ace_inherited(ace)).map(|ace| ace.join(";")));
+            }
+            want.extend(if it.folder { &self.folder } else { &self.file }.iter().cloned());
+            // In whatever order: Windows keeps the one it was given.
+            let sorted = |mut aces: Vec<String>| {
+                aces.sort_unstable();
+                aces
+            };
+            let as_is = !flags.contains('P') && sorted(now.iter().map(|ace| ace.join(";")).collect()) == sorted(want.clone());
+            // `AR` with `AI`: how a DACL is said to be an inheriting one.
+            (!as_is).then(|| format!("D:ARAI({})", want.join(")(")))
+        }
+    }
+
+    /// What keeps `tree` from being private down to the last file: none when
     /// it is. The root's own DACL must be `super::sddl_is_private`; each
-    /// thing below must inherit only, belong to someone `owner_ok` names and
-    /// be no link or junction.
-    pub fn verify(root: &Path) -> io::Result<Vec<String>> {
+    /// thing below must inherit only, and that what lets in nobody else
+    /// (`super::sddl_inherits_private`), belong to someone `owner_ok` names
+    /// and be no link or junction. Walked as `protect_tree` walks it, but in
+    /// nobody's way: a link's target is never taken for what is there.
+    pub fn verify(tree: &Tree) -> io::Result<Vec<String>> {
+        let (place, root) = (tree.place(), tree.path());
         let user = user_sid()?;
         let named = trustee(&user)?;
+        let Seen::Thing(it) = place.look(0)? else { return Ok(vec![format!("{}: a link or junction", root.display())]) };
         let mut problems = Vec::new();
-        let meta = std::fs::symlink_metadata(root)?;
-        if meta.file_type().is_symlink() {
-            problems.push(format!("{}: a link or junction", root.display()));
-            return Ok(problems);
+        if !owner_ok(&it.owner, &user) {
+            problems.push(format!("{}: owned by {}", root.display(), it.owner));
         }
-        let owner = owner_sid(root)?;
-        if !owner_ok(&owner, &user) {
-            problems.push(format!("{}: owned by {owner}", root.display()));
-        }
-        if !super::sddl_is_private(&dacl_sddl(root)?, &named) {
+        if !super::sddl_is_private(&it.dacl, &named) {
             problems.push(format!("{}: open to others", root.display()));
         }
-        if meta.is_dir() {
-            verify_below(root, root, &user, &named, &mut problems)?;
+        if it.folder {
+            walk(&place, root, None, &mut |place, path| verify_one(root, place, path, &user, &named, &mut problems))?;
         }
         Ok(problems)
     }
 
     /// `root` is the folder `verify` was asked of; `user` is this user's SID,
     /// for owners; `named` is the same user as a DACL's SDDL names them
-    /// (`trustee`).
-    fn verify_below(root: &Path, dir: &Path, user: &str, named: &str, problems: &mut Vec<String>) -> io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            match verify_one(root, &path, user, named, problems) {
-                // Gone meanwhile: a running WebView comes and goes with files.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                done => done.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?,
-            }
-        }
-        Ok(())
-    }
-
-    fn verify_one(root: &Path, path: &Path, user: &str, named: &str, problems: &mut Vec<String>) -> io::Result<()> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
+    /// (`trustee`). Whether it is a folder, to be gone into.
+    fn verify_one(root: &Path, place: &Place, path: &Path, user: &str, named: &str, problems: &mut Vec<String>) -> io::Result<bool> {
+        let Seen::Thing(it) = place.look(0)? else {
             problems.push(format!("{}: a link or junction", path.display()));
-            return Ok(());
-        }
-        let owner = owner_sid(path)?;
-        if !owner_ok(&owner, user) {
-            problems.push(format!("{}: owned by {owner}", path.display()));
+            return Ok(false);
+        };
+        if !owner_ok(&it.owner, user) {
+            problems.push(format!("{}: owned by {}", path.display(), it.owner));
         }
         // A token folder keeps the private DACL of its own (`private_dir`).
         // The WebView's files may hold what Chromium adds to its own at every
-        // start (`super::sddl_is_chromiums`).
-        let sddl = dacl_sddl(path)?;
-        if !super::sddl_inherits_only(&sddl)
-            && !super::sddl_is_private(&sddl, named)
-            && !(in_webview(root, path) && super::sddl_is_chromiums(&sddl))
-        {
-            problems.push(format!("{}: has access entries of its own", path.display()));
+        // start (`super::sddl_is_chromiums`), beside what they inherit.
+        if !super::sddl_is_private(&it.dacl, named) {
+            if !super::sddl_inherits_only(&it.dacl) && !(in_webview(root, path) && super::sddl_is_chromiums(&it.dacl)) {
+                problems.push(format!("{}: has access entries of its own", path.display()));
+            } else if !super::sddl_inherits_private(&it.dacl, named) {
+                problems.push(format!("{}: open to others by what it inherited", path.display()));
+            }
         }
-        if meta.is_dir() {
-            verify_below(root, path, user, named, problems)?;
-        }
-        Ok(())
+        Ok(it.folder)
     }
 
     /// Whether `path` is below the WebView's data folder, not that folder
@@ -395,39 +679,6 @@ pub mod acl {
         let webview = if lower(root) == lower(&crate::paths::webview_dir()) { root.to_path_buf() } else { root.join("webview") };
         let (webview, path) = (lower(&webview), lower(path));
         path.strip_prefix(&webview).is_some_and(|rest| rest.len() > 1 && rest.starts_with(std::path::MAIN_SEPARATOR))
-    }
-
-    fn reset_below(root: &Path, dir: &Path, user: &str, odd: &mut Vec<String>) -> io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            match reset(root, &path, user, odd) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                done => done.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?,
-            }
-        }
-        Ok(())
-    }
-
-    fn reset(root: &Path, path: &Path, user: &str, odd: &mut Vec<String>) -> io::Result<()> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            odd.push(format!("{}: a link or junction, left alone", path.display()));
-            return Ok(());
-        }
-        let owner = owner_sid(path)?;
-        if !owner_ok(&owner, user) {
-            set_owner(path, user)?;
-            odd.push(format!("{}: was owned by {owner}, taken over", path.display()));
-        }
-        let sddl = dacl_sddl(path)?;
-        if !super::sddl_inherits_only(&sddl) && !(in_webview(root, path) && super::sddl_is_chromiums(&sddl)) {
-            // An empty DACL, unprotected: what is left is what it inherits.
-            set_dacl(path, "D:", UNPROTECTED_DACL_SECURITY_INFORMATION)?;
-        }
-        if meta.is_dir() {
-            reset_below(root, path, user, odd)?;
-        }
-        Ok(())
     }
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -525,7 +776,7 @@ pub mod acl {
         let mut psid = PSID::default();
         // SAFETY: the SID is made from the string, read and freed once.
         unsafe {
-            ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut psid)?;
+            windows::Win32::Security::Authorization::ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut psid)?;
             let out = sid_text(psid);
             let _ = LocalFree(Some(HLOCAL(psid.0)));
             out
@@ -555,62 +806,42 @@ pub mod acl {
         }
     }
 
-    /// Makes `sid` (text) the owner of `path`: this user may, holding full
-    /// control of it through the folder.
-    fn set_owner(path: &Path, sid: &str) -> io::Result<()> {
-        let name = wide(path.as_os_str());
-        let text: Vec<u16> = sid.encode_utf16().chain(Some(0)).collect();
-        let mut psid = PSID::default();
-        // SAFETY: the SID is made from the string, handed on while it lives,
-        // and freed once.
-        unsafe {
-            ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut psid)?;
-            let set =
-                SetNamedSecurityInfoW(PCWSTR(name.as_ptr()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(psid), None, None, None)
-                    .ok()
-                    .map_err(io::Error::from);
-            let _ = LocalFree(Some(HLOCAL(psid.0)));
-            set
-        }
-    }
-
     /// CI's elevated token can give new files to Administrators. Fixtures
     /// for an ordinary core's files use the user's own SID.
     #[cfg(test)]
     pub(crate) fn own_for_test(path: &Path) -> io::Result<()> {
         let user = user_sid()?;
         if maker_sid()? != user {
-            set_owner(path, &user)?;
+            let (dir, name) = (path.parent().unwrap(), path.file_name().unwrap());
+            let dir = held::Dir::open_followed(dir)?;
+            let name: Vec<u16> = name.encode_wide().collect();
+            set_security(&held::open_itself(dir.handle(), &name, WRITE_OWNER.0)?, &format!("O:{user}"), OWNER_SECURITY_INFORMATION)?;
         }
         Ok(())
     }
 
-    /// Writes `sddl`'s DACL on `path`, `inherit` saying whether it is
-    /// protected from what is above it or takes that in as well.
-    fn set_dacl(path: &Path, sddl: &str, inherit: OBJECT_SECURITY_INFORMATION) -> io::Result<()> {
-        let name = wide(path.as_os_str());
+    /// Gives what is at `path` the DACL `sddl`, as an inheriting one.
+    #[cfg(test)]
+    pub(crate) fn set_for_test(path: &Path, sddl: &str) -> io::Result<()> {
+        let (dir, name) = (held::Dir::open_followed(path.parent().unwrap())?, path.file_name().unwrap());
+        let name: Vec<u16> = name.encode_wide().collect();
+        set_security(&held::open_itself(dir.handle(), &name, WRITE_DAC.0)?, sddl, INHERITING)
+    }
+
+    /// Sets what `which` names of `sddl` (an owner, a DACL and whether it is
+    /// protected) on what `file` is open on, as it is written: nothing is
+    /// handed down to what is in a folder.
+    fn set_security(file: &std::fs::File, sddl: &str, which: OBJECT_SECURITY_INFORMATION) -> io::Result<()> {
         let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: the descriptor is made from the string, its DACL read out of
-        // it and handed on while it lives, and freed once.
+        // SAFETY: the descriptor is made from the string, handed on while it
+        // lives with the File's handle, open through the call, and freed once.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None)?;
-            let (mut present, mut defaulted, mut dacl) = (BOOL::default(), BOOL::default(), std::ptr::null_mut::<ACL>());
-            let set = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted).map_err(io::Error::from).and_then(|()| {
-                SetNamedSecurityInfoW(
-                    PCWSTR(name.as_ptr()),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | inherit,
-                    None,
-                    None,
-                    Some(dacl.cast_const()),
-                    None,
-                )
-                .ok()
-                .map_err(io::Error::from)
-            });
+            let set = SetKernelObjectSecurity(HANDLE(file.as_raw_handle()), which, sd);
             let _ = LocalFree(Some(HLOCAL(sd.0)));
-            set
+            // As the Win32 error it wraps, so its kind is told.
+            set.map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
         }
     }
 
@@ -620,7 +851,7 @@ pub mod acl {
     /// `FILE_GENERIC_WRITE` holds), and `WRITE_DAC` for `tighten`, which an
     /// owner always has.
     pub fn write_access(append: bool) -> u32 {
-        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC};
+        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_WRITE_DATA};
         let write = if append { FILE_GENERIC_WRITE.0 & !FILE_WRITE_DATA.0 } else { FILE_GENERIC_WRITE.0 };
         write | FILE_READ_ATTRIBUTES.0 | WRITE_DAC.0
     }
@@ -703,8 +934,6 @@ pub mod acl {
     /// foreign then too unless this process could have made it (`judge`).
     pub fn found(file: &std::fs::File) -> io::Result<super::Found> {
         use super::Found;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Security::Authorization::GetSecurityInfo;
         use windows::Win32::Storage::FileSystem::{
             FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION,
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
@@ -712,8 +941,7 @@ pub mod acl {
         let handle = HANDLE(file.as_raw_handle());
         let user = user_sid()?;
         // SAFETY: the handle is the File's, open through the calls; each
-        // buffer is of the size the call is told; `owner` points into `sd`,
-        // which is read before it is freed once.
+        // buffer is of the size the call is told.
         unsafe {
             let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
             GetFileInformationByHandleEx(handle, FileAttributeTagInfo, (&raw mut tag).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)?;
@@ -725,9 +953,19 @@ pub mod acl {
             if info.nNumberOfLinks != 1 {
                 return Ok(Found::Foreign(format!("{} names (hard links)", info.nNumberOfLinks)));
             }
-            let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+        }
+        let (owner, sddl) = owner_and_dacl(file)?;
+        judge(&owner, &sddl, &user, &maker_sid()?)
+    }
+
+    /// Who owns what `file` is open on (`READ_CONTROL`), and its DACL as SDDL.
+    fn owner_and_dacl(file: &std::fs::File) -> io::Result<(String, String)> {
+        let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+        // SAFETY: the handle is the File's, open through the call; `owner`
+        // points into `sd`, which is read before it is freed once.
+        unsafe {
             GetSecurityInfo(
-                handle,
+                HANDLE(file.as_raw_handle()),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 Some(&mut owner),
@@ -739,8 +977,7 @@ pub mod acl {
             .ok()?;
             let read = sid_text(owner).and_then(|owner| sd_text(sd).map(|sddl| (owner, sddl)));
             let _ = LocalFree(Some(HLOCAL(sd.0)));
-            let (owner, sddl) = read?;
-            judge(&owner, &sddl, &user, &maker_sid()?)
+            read
         }
     }
 
@@ -774,8 +1011,6 @@ pub mod acl {
     /// The SID of the owner of what `file` is open on, read through the
     /// handle (`READ_CONTROL`).
     pub(crate) fn owner_sid_by_handle(file: &std::fs::File) -> io::Result<String> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Security::Authorization::GetSecurityInfo;
         let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
         // SAFETY: the handle is the File's, open through the call; `owner`
         // points into `sd`, which is read before it is freed once.
@@ -827,11 +1062,12 @@ pub mod acl {
     /// Writes `sddl`'s DACL, protected, on what `file` is open on, through
     /// its handle (`WRITE_DAC`).
     fn set_dacl_by_handle(file: &std::fs::File, sddl: &str) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
         use windows::Win32::Security::Authorization::SetSecurityInfo;
         let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: as in `set_dacl`, on the File's handle, open through the call.
+        // SAFETY: the descriptor is made from the string, its DACL read out of
+        // it and handed on with the File's handle, open through the call, while
+        // it lives, and freed once.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)?;
             let (mut present, mut defaulted, mut dacl) = (BOOL::default(), BOOL::default(), std::ptr::null_mut::<ACL>());
@@ -868,8 +1104,6 @@ pub mod acl {
     }
 
     pub(crate) fn file_dacl(file: &std::fs::File) -> io::Result<Option<String>> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Security::Authorization::GetSecurityInfo;
         let path = crate::desktop::volume::final_path(file)?;
         if !crate::desktop::volume::of(file, &path)?.persistent_acls() {
             return Ok(None);
@@ -889,8 +1123,7 @@ pub mod acl {
     /// Copies the DACL of a held file to its empty replacement before any
     /// text is written. Both handles refer to plain files in the same folder.
     pub(crate) fn copy_dacl(source: &std::fs::File, replacement: &std::fs::File) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo};
+        use windows::Win32::Security::Authorization::SetSecurityInfo;
         use windows::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
 
         let path = crate::desktop::volume::final_path(source)?;
@@ -933,6 +1166,24 @@ pub mod acl {
             });
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             result.map_err(io::Error::from)
+        }
+    }
+
+    /// What a test has happen between a look at a path and the open its
+    /// change goes through.
+    #[cfg(test)]
+    pub(crate) mod swapped {
+        use std::path::Path;
+        type Act = Box<dyn FnMut(&Path)>;
+        thread_local! {
+            pub static MEANWHILE: std::cell::RefCell<Option<Act>> = const { std::cell::RefCell::new(None) };
+        }
+        pub(crate) fn between(path: &Path) {
+            let act = MEANWHILE.with_borrow_mut(Option::take);
+            if let Some(mut act) = act {
+                act(path);
+                MEANWHILE.set(Some(act));
+            }
         }
     }
 }
@@ -1373,11 +1624,19 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private_as(path, bytes, ".tmp")
 }
 
+/// `write_private` of what `write` puts into the file, for one too large to
+/// hold.
+pub fn write_private_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    write_through(path, &path.with_file_name(format!("{name}.{}.tmp", random_hex(8))), write, false)
+}
+
 /// `write_private` with a temporary name that ends in `suffix`, for a folder
 /// whose reader knows its writer's temps by their end (library/files.rs).
 pub fn write_private_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<()> {
+    use std::io::Write;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), bytes, false)
+    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), |file| file.write_all(bytes), false)
 }
 
 /// `write_private`, on disk before it is in place: the new file is flushed
@@ -1391,8 +1650,9 @@ pub fn write_private_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// `write_private_synced` with `write_private_as`'s temporary name.
 pub fn write_private_synced_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<()> {
+    use std::io::Write;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), bytes, true)?;
+    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), |file| file.write_all(bytes), true)?;
     match path.parent() {
         Some(dir) => sync_dir(dir),
         None => Ok(()),
@@ -1419,10 +1679,9 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 /// `write_private` through `tmp`, flushed to disk before the rename where
 /// `sync` says so. What is left of a failed write is removed only once this
 /// call has made `tmp`: a file someone else has there is not ours to delete.
-fn write_through(path: &Path, tmp: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
-    use std::io::Write;
+fn write_through(path: &Path, tmp: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>, sync: bool) -> io::Result<()> {
     let mut file = create_private(tmp)?;
-    let wrote = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+    let wrote = write(&mut file).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     // Closed before the rename, which Windows refuses for a file held open.
     drop(file);
     let written = wrote.and_then(|()| std::fs::rename(tmp, path));
@@ -1513,7 +1772,7 @@ mod tests {
         // A temp name someone else holds: refused, and their file left alone.
         let theirs = dir.join("sub").join("core.json.planted.tmp");
         std::fs::write(&theirs, "theirs").unwrap();
-        assert!(write_through(&path, &theirs, b"three", false).is_err());
+        assert!(write_through(&path, &theirs, |_| Ok(()), false).is_err());
         assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1559,7 +1818,7 @@ mod tests {
             #[cfg(windows)]
             {
                 assert!(acl::is_private(p).unwrap(), "{}: {}", p.display(), acl::dacl_sddl(p).unwrap());
-                assert_eq!(acl::verify(p).unwrap(), Vec::<String>::new());
+                assert_eq!(verify(p).unwrap(), Vec::<String>::new());
             }
             #[cfg(unix)]
             {
@@ -1881,7 +2140,7 @@ mod tests {
         println!("before, root:\n{}before, luna.exe:\n{}", icacls(&root, &[]), icacls(&root.join("luna.exe"), &[]));
         assert!(!acl::is_private(&root).unwrap());
 
-        let odd = acl::protect_tree(&root).unwrap();
+        let odd = protect_tree(&root).unwrap();
         println!("after, root:\n{}after, luna.exe:\n{}", icacls(&root, &[]), icacls(&root.join("luna.exe"), &[]));
         assert!(acl::is_private(&root).unwrap());
         assert_eq!(odd.len(), 1, "{odd:?}");
@@ -1904,12 +2163,12 @@ mod tests {
         icacls(&state, &["/grant", &format!("{cap}:M")]);
         icacls(&state, &["/deny", "*S-1-1-0:(X)"]);
         icacls(&root.join("agents.jsonl"), &["/grant", &format!("{cap}:M")]);
-        let open = acl::verify(&root).unwrap();
+        let open = verify(&root).unwrap();
         assert!(
             open.len() == 2 && open.iter().any(|o| o.contains("agents.jsonl")) && open.iter().any(|o| o.contains("elsewhere")),
             "{open:?}"
         );
-        acl::protect_tree(&root).unwrap();
+        protect_tree(&root).unwrap();
         let kept = acl::dacl_sddl(&state).unwrap();
         assert!(kept.contains("S-1-15-3-1024-1-2-3-4-5-6-7-8") && kept.contains("(D;"), "{kept}");
         assert!(sddl_inherits_only(&acl::dacl_sddl(&root.join("agents.jsonl")).unwrap()));
@@ -1922,13 +2181,13 @@ mod tests {
         let real = crate::paths::webview_dir();
         assert!(acl::in_webview(&real, &real.join("EBWebView")));
         // The junction is what is still in the way, and nothing else.
-        let open = acl::verify(&root).unwrap();
+        let open = verify(&root).unwrap();
         assert!(open.len() == 1 && open[0].contains("elsewhere"), "{open:?}");
         std::fs::remove_dir(&link).unwrap();
-        assert_eq!(acl::verify(&root).unwrap(), Vec::<String>::new());
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
         // A token folder's own private DACL is no problem.
         private_dir(&root.join("core")).unwrap();
-        assert_eq!(acl::verify(&root).unwrap(), Vec::<String>::new());
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
         for d in [&root, &outside] {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -1951,10 +2210,253 @@ mod tests {
         std::fs::write(&stuck, "{}").unwrap();
         let user = acl::user_sid().unwrap();
         icacls(&stuck, &["/grant", "*S-1-5-11:M", "/deny", "*S-1-3-4:(WDAC)", &format!("*{user}:(WDAC)")]);
-        assert!(acl::protect_tree(&root).is_err());
+        assert!(protect_tree(&root).is_err());
         assert!(!acl::is_private(&root).unwrap(), "the root is done last");
-        assert!(!acl::verify(&root).unwrap().is_empty());
+        assert!(!verify(&root).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    fn in_tree<T>(root: &Path, act: impl FnOnce(&acl::Tree) -> T) -> T {
+        let parent = root.parent().unwrap();
+        let held = crate::held::Dir::open_followed(parent).unwrap();
+        act(&acl::Tree::inside(&held, parent, root.file_name().unwrap()))
+    }
+
+    #[cfg(windows)]
+    fn protect_tree(root: &Path) -> io::Result<Vec<String>> {
+        in_tree(root, acl::protect_tree)
+    }
+
+    #[cfg(windows)]
+    fn verify(root: &Path) -> io::Result<Vec<String>> {
+        in_tree(root, acl::verify)
+    }
+
+    /// A folder for `protect_tree`, open to every signed-in user; and icacls.
+    #[cfg(windows)]
+    fn open_tree(name: &str) -> (std::path::PathBuf, impl Fn(&Path, &[&str])) {
+        let icacls = |p: &Path, args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(p).args(args).output().unwrap();
+            assert!(out.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let root = crate::paths::data_dir().join(format!("{name}-{}", random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        icacls(&root, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+        (root, icacls)
+    }
+
+    #[cfg(windows)]
+    fn has_strangers(path: &Path) -> bool {
+        !sddl_allows_only(&acl::dacl_sddl(path).unwrap(), &acl::trustee(&acl::user_sid().unwrap()).unwrap())
+    }
+
+    /// A junction put in a folder's place once the pass has looked at it: what
+    /// it leads to keeps its access list, and the pass goes on past it.
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_changes_nothing_behind_a_link_put_there_meanwhile() {
+        let (root, icacls) = open_tree("swap-in");
+        let (outside, _) = open_tree("swap-out");
+        std::fs::write(outside.join("theirs"), "x").unwrap();
+        icacls(&outside.join("theirs"), &["/grant", "*S-1-5-11:M"]);
+        let was = [&outside, &outside.join("theirs")].map(|p| acl::dacl_sddl(p).unwrap());
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(root.join("zzz"), "x").unwrap();
+        let (at, to) = (sub.clone(), outside.clone());
+        acl::swapped::MEANWHILE.set(Some(Box::new(move |path| {
+            if path == at && std::fs::remove_dir(&at).is_ok() {
+                let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&at).arg(&to).output().unwrap();
+                assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            }
+        })));
+        let odd = protect_tree(&root);
+        acl::swapped::MEANWHILE.set(None);
+        let odd = odd.unwrap();
+        assert!(std::fs::symlink_metadata(&sub).unwrap().file_type().is_symlink(), "it was swapped");
+        assert!(odd.len() == 1 && odd[0].contains("sub: a link or junction, left alone"), "{odd:?}");
+        assert_eq!([&outside, &outside.join("theirs")].map(|p| acl::dacl_sddl(p).unwrap()), was);
+        assert!(!has_strangers(&root) && !has_strangers(&root.join("zzz")), "the rest is private");
+        assert_eq!(verify(&root).unwrap().len(), 1, "and the link is what is in the way");
+        std::fs::remove_dir(&sub).unwrap();
+        for d in [&root, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// What is private once the pass is through: what was made in the root while
+    /// it ran, what a move brought with another folder's access on it, a folder
+    /// whose access list keeps even its owner out, and what Chromium marked,
+    /// with its marks.
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_leaves_nothing_open_whatever_it_came_with() {
+        let (root, icacls) = open_tree("came-with");
+        let (other, _) = open_tree("came-from");
+        let deep = root.join("one").join("two");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("plain"), "x").unwrap();
+        std::fs::write(other.join("moved"), "x").unwrap();
+        std::fs::rename(other.join("moved"), deep.join("moved")).unwrap();
+        let shut = root.join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(shut.join("inside"), "x").unwrap();
+        icacls(&shut, &["/inheritance:r"]);
+        let state = root.join("webview").join("Local State");
+        std::fs::create_dir(root.join("webview")).unwrap();
+        std::fs::write(&state, "{}").unwrap();
+        icacls(&state, &["/deny", "*S-1-1-0:(X)"]);
+        let late = root.join("aaa-late");
+        let made = late.clone();
+        acl::swapped::MEANWHILE.set(Some(Box::new(move |_| {
+            if !made.exists() {
+                std::fs::create_dir(&made).unwrap();
+                std::fs::write(made.join("log"), "x").unwrap();
+            }
+        })));
+        let odd = protect_tree(&root);
+        acl::swapped::MEANWHILE.set(None);
+        assert_eq!(odd.unwrap(), Vec::<String>::new());
+        for p in [&root, &deep, &deep.join("plain"), &deep.join("moved"), &shut, &shut.join("inside"), &state, &late, &late.join("log")] {
+            assert!(!has_strangers(p), "{}: {}", p.display(), acl::dacl_sddl(p).unwrap());
+        }
+        assert!(acl::dacl_sddl(&state).unwrap().contains("(D;"), "Chromium's own is kept");
+        let sddl = acl::dacl_sddl(&deep).unwrap();
+        assert!(sddl.starts_with("D:AI(") && sddl_inherits_only(&sddl), "as Windows hands it down: {sddl}");
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
+        // What is put there from now on is private as well.
+        std::fs::write(shut.join("next"), "x").unwrap();
+        assert!(!has_strangers(&shut.join("next")));
+        for d in [&root, &other] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// What a file only inherited still lets in whom the folder it came from
+    /// let in, as an older Luna's pass left it: found, and set right by the
+    /// next pass, as is a file with no access list and one with an empty one.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_inherited_a_strangers_access_is_not_private() {
+        let (root, _) = open_tree("handed");
+        let (other, _) = open_tree("handed-from");
+        std::fs::create_dir(root.join("webview")).unwrap();
+        for name in ["none", "empty"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        protect_tree(&root).unwrap();
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
+
+        std::fs::create_dir(other.join("moved")).unwrap();
+        std::fs::write(other.join("moved").join("log"), "x").unwrap();
+        std::fs::write(other.join("state"), "x").unwrap();
+        std::fs::rename(other.join("moved"), root.join("moved")).unwrap();
+        let state = root.join("webview").join("state");
+        std::fs::rename(other.join("state"), &state).unwrap();
+        let handed = acl::dacl_sddl(&state).unwrap();
+        assert!(sddl_inherits_only(&handed) && has_strangers(&state), "{handed}");
+        // Beside it what Chromium adds, which is kept.
+        acl::set_for_test(&state, &handed.replacen("(", "(D;;FX;;;WD)(", 1)).unwrap();
+        acl::set_for_test(&root.join("none"), "D:NO_ACCESS_CONTROL").unwrap();
+        acl::set_for_test(&root.join("empty"), "D:").unwrap();
+
+        let all = [root.join("empty"), root.join("moved"), root.join("moved").join("log"), root.join("none"), state.clone()];
+        let open = verify(&root).unwrap();
+        assert_eq!(open.len(), all.len(), "{open:?}");
+        for p in &all {
+            assert!(open.iter().any(|o| o.starts_with(&format!("{}: ", p.display()))), "{}: {open:?}", p.display());
+        }
+        assert_eq!(protect_tree(&root).unwrap(), Vec::<String>::new());
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
+        assert!(all.iter().all(|p| !has_strangers(p)));
+        assert!(acl::dacl_sddl(&state).unwrap().contains("(D;;FX;;;WD)"), "Chromium's own is kept");
+        for d in [&root, &other] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// While the pass is in a folder it stays in the tree: moved out, what is
+    /// in it would be changed where it went. One that somebody else has open to
+    /// move is left alone and said, and the rest is gone through.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_the_pass_is_in_cannot_be_moved_out_of_the_tree() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS};
+        let (root, icacls) = open_tree("held-in");
+        let (outside, _) = open_tree("held-out");
+        let (sub, gone) = (root.join("sub"), outside.join("sub"));
+        std::fs::create_dir(&sub).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(sub.join(name), "x").unwrap();
+            icacls(&sub.join(name), &["/grant", "*S-1-5-11:M"]);
+        }
+        let moved = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (first, from, to, said) = (sub.join("a"), sub.clone(), gone.clone(), moved.clone());
+        acl::swapped::MEANWHILE.set(Some(Box::new(move |path| {
+            if path == first {
+                said.set(Some(std::fs::rename(&from, &to).is_ok()));
+            }
+        })));
+        let odd = protect_tree(&root);
+        acl::swapped::MEANWHILE.set(None);
+        assert_eq!(moved.get(), Some(false), "tried, and refused");
+        assert_eq!(odd.unwrap(), Vec::<String>::new());
+        assert!(!has_strangers(&sub.join("a")) && !has_strangers(&sub.join("b")));
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
+
+        icacls(&sub.join("b"), &["/grant", "*S-1-5-11:M"]);
+        std::fs::write(root.join("zzz"), "x").unwrap();
+        icacls(&root.join("zzz"), &["/grant", "*S-1-5-11:M"]);
+        let moving = std::fs::OpenOptions::new().access_mode(DELETE.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(&sub).unwrap();
+        let odd = protect_tree(&root).unwrap();
+        assert!(odd.len() == 1 && odd[0].contains("sub: another program"), "{odd:?}");
+        assert!(!has_strangers(&root.join("zzz")), "the rest is done");
+        assert_eq!(verify(&root).unwrap().len(), 1, "and what was left is found");
+        drop(moving);
+        protect_tree(&root).unwrap();
+        assert_eq!(verify(&root).unwrap(), Vec::<String>::new());
+        for d in [&root, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The folder is found once: a link on the way to it, made to lead
+    /// somewhere else while the pass runs, takes the pass nowhere else.
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_stays_in_the_folder_it_was_given_whatever_its_path_leads_to() {
+        let link = |at: &Path, to: &Path| {
+            let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        };
+        let (base, icacls) = open_tree("led");
+        let (here, there) = (base.join("here"), base.join("there"));
+        for d in [&here, &there] {
+            std::fs::create_dir_all(d.join("data")).unwrap();
+            std::fs::write(d.join("data").join("a"), "x").unwrap();
+            icacls(&d.join("data").join("a"), &["/grant", "*S-1-5-11:M"]);
+        }
+        let was = [there.join("data"), there.join("data").join("a")].map(|p| acl::dacl_sddl(&p).unwrap());
+        let way = base.join("way");
+        link(&way, &here);
+        let data = way.join("data");
+        let held = crate::held::Dir::open_followed(&data).unwrap();
+        let (at, to) = (way.clone(), there.clone());
+        acl::swapped::MEANWHILE.set(Some(Box::new(move |_| {
+            std::fs::remove_dir(&at).unwrap();
+            link(&at, &to);
+        })));
+        let odd = acl::protect_tree(&acl::Tree::whole(&held, &data));
+        acl::swapped::MEANWHILE.set(None);
+        assert_eq!(odd.unwrap(), Vec::<String>::new());
+        assert_eq!([there.join("data"), there.join("data").join("a")].map(|p| acl::dacl_sddl(&p).unwrap()), was, "led to, not touched");
+        assert_eq!(acl::verify(&acl::Tree::whole(&held, &data)).unwrap(), Vec::<String>::new());
+        assert!(acl::is_private(&here.join("data")).unwrap() && !has_strangers(&here.join("data").join("a")));
+        drop(held);
+        std::fs::remove_dir(&way).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The built-in Administrator's SID reads back from a DACL as `LA`: what
@@ -2011,6 +2513,15 @@ mod tests {
         assert!(!sddl_inherits_only("D:AI(A;;0x1301bf;;;AU)(A;ID;FA;;;SY)"), "an explicit grant");
         assert!(!sddl_inherits_only("D:PAI(A;ID;FA;;;SY)"), "protected");
         assert!(sddl_inherits_only("D:AI"), "nothing but what is inherited, which is nothing");
+
+        assert!(sddl_inherits_private("D:AI(A;ID;FA;;;S-1-5-21-1-2-3-1001)(A;ID;FA;;;SY)(A;OICIID;FA;;;BA)", user));
+        assert!(sddl_inherits_private("D:AI(A;;FA;;;AU)(A;ID;FA;;;SY)", user), "its own is not this one's to judge");
+        assert!(!sddl_inherits_private("D:AI(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)", user), "handed down, and open all the same");
+        assert!(!sddl_inherits_private("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;S-1-5-21-1-2-3-1002)", user), "another user's");
+        assert!(!sddl_inherits_private("D:PAI(A;ID;FA;;;SY)", user), "protected");
+        for none in ["D:AI", "D:", "D:NO_ACCESS_CONTROL", "D:AI(A;;FA;;;SY)", ""] {
+            assert!(!sddl_inherits_private(none, user), "{none:?} inherits nothing");
+        }
 
         // As Chromium leaves the WebView's Network folder and its databases.
         let cap = "S-1-15-3-1024-3239966617-1410756637-3494353204-65451782-2225605771-3526040376-1730753648-3419555762";

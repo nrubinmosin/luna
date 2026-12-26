@@ -8,7 +8,7 @@ use super::super::{AudienceChange, SystemText};
 use super::*;
 use crate::panels::Provider;
 use gpui_component::input::Editor;
-use gpui_component::text::{FrontmatterPlugin, MarkdownExtensions, TextView};
+use gpui_component::text::{MarkdownExtensions, TextView};
 
 const ONE_PLACE: &str = "Choose at least one place.";
 const ONE_ROLE: &str = "Choose at least one kind of session.";
@@ -446,7 +446,7 @@ impl LibraryPanel {
             ));
             TextView::markdown("lib-markdown", doc.text(cx))
                 .markdown_extensions(MarkdownExtensions::default().frontmatter())
-                .plugin(FrontmatterPlugin::new())
+                .plugin(front_matter::FrontMatter)
                 // Previewing a file must not read its image paths or open its links.
                 .image_source(move |_| gpui::ImageSource::Image(image.clone()))
                 .on_link_click(|_, _, _, _| {})

@@ -264,11 +264,8 @@ fn read(dir: &Path) -> Result<HashMap<String, String>, String> {
     let mut db = DB::open(dir, options).map_err(|e| format!("the old window's store does not open: {e}"))?;
     let mut it = db.new_iter().map_err(|e| format!("the old window's store does not read: {e}"))?;
     let mut by_origin: ByOrigin = HashMap::new();
-    let (mut key, mut value) = (Vec::new(), Vec::new());
     while it.advance() {
-        if !it.current(&mut key, &mut value) {
-            continue;
-        }
+        let Some((key, value)) = it.current() else { continue };
         let Some((origin, name)) = storage_key(&key) else { continue };
         if !name.starts_with("luna.") || !APP_ORIGINS.contains(&origin.as_str()) {
             continue;

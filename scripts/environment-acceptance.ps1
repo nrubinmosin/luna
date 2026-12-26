@@ -620,13 +620,14 @@ services:
     Remove-AcceptanceWorkload
 }
 
+# The observer's relay and the Library's (environments/monitor/library.rs).
 function Get-GuestControlProcess {
     Assert-Engine
     $null = Assert-Container $id $entry.record.id 'container'
     $pattern = '^\s*(\d+)\s+' + [regex]::Escape($guestExe) + ' relay-control\s*$'
     (Docker-Checked @('top', $id, '-eo', 'pid,args')) -split "`n" | ForEach-Object {
-        if ($_ -cmatch $pattern) { $Matches[1] }
-    }
+        if ($_ -cmatch $pattern) { [int]$Matches[1] }
+    } | Sort-Object
 }
 
 function Assert-CorelessReplacement($Updated) {
@@ -810,8 +811,8 @@ function Assert-GuestPower {
 }
 
 function Invoke-AcceptanceChats {
-    Until 'one persistent guest control relay' { @(Get-GuestControlProcess).Count -eq 1 } 60
-    $controlProcess = Get-GuestControlProcess
+    Until 'the two persistent guest control relays' { @(Get-GuestControlProcess).Count -eq 2 } 60
+    $controlProcess = @(Get-GuestControlProcess) -join ','
     $guestSettings = Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json
     $guestLog = Guest @('/usr/bin/cat', "$root/.luna/luna.log")
     $verified = $guestLog.IndexOf('verified guest settings before restore, max helpers 7', [StringComparison]::Ordinal)

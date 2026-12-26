@@ -119,6 +119,13 @@ pub fn new_chat(host: &FakeHost, scene: &str) {
                         "windows": [{ "id": "primary", "label": "week", "used": 0.78, "resetsAt": "2026-11-22T09:00:00Z" }] }),
             );
         }
+        // Usage refused: what was read before stays on the row, marked old.
+        "dialog-new-chat-usage-refused" => host.answer(
+            crate::status::cmd::ACCOUNT_LIMITS,
+            json!({ "signedIn": true, "haveUsage": true, "h5": 0.42, "week": 0.17, "scoped": [], "usageRefused": true,
+                    "resetH5": "2026-11-19T15:05:00Z", "resetWeek": "2026-11-24T12:00:00Z",
+                    "fetchedAtMs": 1_795_078_800_000_u64 }),
+        ),
         "dialog-new-chat-retired" => {
             let mut defaults = claude_defaults();
             defaults["model"] = account(json!("claude-opus-4-1"));
@@ -271,6 +278,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-new-chat-codex-environment", vec!["dialog new-chat ~/projects", "newchat account 2"]),
         ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat account 1"]),
         ("dialog-new-chat-signed-out", vec!["dialog new-chat", "newchat account 2"]),
+        ("dialog-new-chat-usage-refused", vec!["dialog new-chat"]),
         ("dialog-new-chat-no-accounts", vec!["dialog new-chat"]),
         ("dialog-new-chat-settings-unread", vec!["dialog new-chat"]),
         ("dialog-new-chat-no-folder", vec!["dialog new-chat"]),

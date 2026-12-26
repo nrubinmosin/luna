@@ -33,6 +33,9 @@ struct TakenOver {
     parent: Option<String>,
     /// Every session that was owed an answer by it, its parent among them.
     owed: Vec<String>,
+    /// How many constraints its conversation still carries beside its role
+    /// (`started_with`); None where it carries nothing.
+    carries: Option<usize>,
 }
 
 /// Hands helper `id` over to the person. `take_record` takes the helper's record
@@ -54,17 +57,24 @@ pub fn take_over(id: &str, take_record: impl FnOnce() -> Option<Vec<crate::backg
     drained(id);
     tell(id, &taken, unsent);
     crate::agentlog::ended(id, crate::agentlog::TAKEN_OVER);
-    let carried =
-        settings_of(id)[STARTED_WITH]["text"].as_str().map(|t| format!("; its conversation still carries {t}")).unwrap_or_default();
-    crate::log::warn(
-        "agents",
-        &format!(
-            "{} taken over by the person as their own chat; {} no longer has it{carried}",
-            label(id),
-            taken.parent.as_deref().unwrap_or("nobody")
-        ),
-    );
+    crate::log::warn("agents", &taken_over_line(id, &taken));
     Ok(())
+}
+
+/// The log's line of a handover. What its conversation still carries is
+/// counted: the constraints' words are whoever wrote them's, for What Luna
+/// applied alone (`carried_into`).
+fn taken_over_line(id: &str, taken: &TakenOver) -> String {
+    let carried = match taken.carries {
+        None => String::new(),
+        Some(0) => "; its conversation still carries its role as a helper".into(),
+        Some(n) => format!("; its conversation still carries its role as a helper and {n} constraint(s)"),
+    };
+    format!(
+        "{} taken over by the person as their own chat; {} no longer has it{carried}",
+        label(id),
+        taken.parent.as_deref().unwrap_or("nobody")
+    )
 }
 
 /// The settings key of a Codex helper taken over: what its thread was started
@@ -119,6 +129,7 @@ fn change_hands(id: &str) -> Option<TakenOver> {
     let parent = k.parent.take();
     k.orphan = false;
     let carried = started_with(k);
+    let carries = carried.is_some().then(|| crate::agents::spawn::constraints_of(&k.settings).len());
     if let Some(o) = k.settings.as_object_mut() {
         for key in HELPER_SETTINGS {
             o.remove(key);
@@ -158,7 +169,7 @@ fn change_hands(id: &str) -> Option<TakenOver> {
     if let Some(p) = &parent {
         r.taken_over.insert(id.to_string(), p.clone());
     }
-    Some(TakenOver { parent, owed })
+    Some(TakenOver { parent, owed, carries })
 }
 
 /// Its queue taken back out: no text can go in for it as a helper any more. A send
@@ -195,7 +206,7 @@ fn tell(id: &str, taken: &TakenOver, unsent: Vec<crate::background::Queued>) {
         // of, as what never reached it from nobody in particular; a notice no one.
         let from = q.from.clone().or_else(|| taken.parent.clone().filter(|_| !q.text.starts_with(crate::agents::NOTICE_TAG)));
         match from {
-            Some(from) => by_sender.entry(from).or_default().push(q.text),
+            Some(from) => by_sender.entry(from).or_default().push(q.told()),
             None => nobodys.push(q),
         }
     }
@@ -250,9 +261,14 @@ fn dropped_line(caller: Reader, id: &str, dropped: &[crate::background::Queued])
     }
     let texts: Vec<String> = dropped.iter().map(|q| q.text.clone()).collect();
     let n = if texts.len() == 1 { "1 message".to_string() } else { format!("{} messages", texts.len()) };
+    let never = if texts.iter().any(|told| crate::background::may_have_reached(told)) {
+        "Not delivered for certain, and not to be sent again by Luna"
+    } else {
+        "Never delivered, and it will not be"
+    };
     match note_file(caller, id, &undelivered_text(&texts)) {
-        Some(path) => format!(" Never delivered, and it will not be: {n} you had queued for it, word for word in {}", path.display()),
-        None => format!(" Never delivered, and it will not be: {n} you had queued for it."),
+        Some(path) => format!(" {never}: {n} you had queued for it, word for word in {}", path.display()),
+        None => format!(" {never}: {n} you had queued for it."),
     }
 }
 
@@ -296,15 +312,22 @@ mod tests {
     /// A Codex helper's thread keeps the developer message it started with:
     /// the person resuming it is told it still carries its role and
     /// constraints, and only for that thread. Claude Code's reads its layers
-    /// afresh, so nothing is said.
+    /// afresh, so nothing is said. The log counts the constraints and has
+    /// none of their words.
     #[test]
     fn a_codex_helper_taken_over_is_said_to_carry_what_it_was_started_with() {
-        let chain = vec![crate::agents::Constraint { from: "sw-top".into(), text: "No network.".into() }];
+        let run = crate::secret::random_hex(6);
+        let text = format!("No network. {run}-words");
+        let chain = vec![crate::agents::Constraint { from: "sw-top".into(), text: text.clone() }];
         for provider in [Provider::Codex, Provider::Claude] {
-            let id = format!("sw-{}", provider.as_str());
+            let id = format!("sw-{}-{run}", provider.as_str());
             let settings = serde_json::json!({ "model": "m", "constraints": chain });
             register(&id, provider, "C:\\p", "C:\\acc", Some("sw-top"), true, settings);
             take_over(&id, || None).unwrap();
+            let line = crate::agents::test_support::logged(&format!("{id} taken over by the person"));
+            assert_eq!(line.len(), 1, "{line:?}");
+            assert_eq!(line[0].ends_with("its role as a helper and 1 constraint(s)"), provider == Provider::Codex, "{line:?}");
+            assert_eq!(crate::agents::test_support::logged(&format!("{run}-words")), Vec::<String>::new());
             started_in(&id, Some("thread-1"));
             assert!(crate::agents::spawn::constraints_of(&settings_of(&id)).is_empty(), "no helper it starts inherits them");
             // The pane registers it again as it resumes: what is kept stays.
@@ -313,7 +336,7 @@ mod tests {
             match provider {
                 Provider::Codex => {
                     let said = said.expect("said on resuming its thread");
-                    assert!(said.contains("as a lead") && said.contains("its role") && said.contains("No network."), "{said}");
+                    assert!(said.contains("as a lead") && said.contains("its role") && said.contains(&text), "{said}");
                     assert_eq!(carried_into(&id, Some("thread-2")), None, "a thread of its own since carries nothing");
                     assert_eq!(carried_into(&id, None), None, "nor a new one");
                 }
@@ -340,7 +363,7 @@ mod tests {
             register(&parent, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, none.clone());
             register(&peer, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, none);
             helper(&id, &parent, provider);
-            crate::agents::registry::set_name(&id, "the job");
+            crate::agents::registry::set_name(&id, "the job", true);
             reg().lock().unwrap().auto.insert(id.clone(), Auto::default());
             owe_asked(&parent, &id, 1, 10, &Asked { text: "the parent's request", key: None, reply: true });
             owe_asked(&peer, &id, 1, 10, &Asked { text: "the peer's request", key: None, reply: true });

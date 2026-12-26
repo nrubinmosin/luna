@@ -21,7 +21,7 @@ pub(crate) use tools::names as tool_names;
 use crate::agents;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,11 +54,37 @@ pub struct Call {
     undo: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The Luna id a CLI id resolved to, for the log after the call ends.
     resolved: OnceLock<String>,
+    /// The call was refused for what the caller asked, before anything was
+    /// done: its mistake, not a failure of Luna's.
+    refused: AtomicBool,
+    /// What is wrong with its arguments, for the log: by their names, where
+    /// what its caller is told quotes a value.
+    misfit: OnceLock<String>,
+    /// What kind of failure the turn it tells of stopped on, for the log: its
+    /// caller is told the CLI's own words.
+    failed: OnceLock<String>,
 }
 
 impl Call {
     pub(crate) fn new() -> Call {
-        Call { state: AtomicU8::new(RUNNING), undo: Mutex::new(None), resolved: Default::default() }
+        Call {
+            state: AtomicU8::new(RUNNING),
+            undo: Mutex::new(None),
+            resolved: Default::default(),
+            refused: Default::default(),
+            misfit: Default::default(),
+            failed: Default::default(),
+        }
+    }
+
+    /// `checked`, a check of what the caller asked: its error is a refusal.
+    fn checked<T>(&self, checked: Result<T, String>) -> Result<T, String> {
+        checked.inspect_err(|_| self.refused.store(true, Ordering::SeqCst))
+    }
+
+    /// What the log has for the `failed` of this call's answer.
+    pub(crate) fn failed_as(&self, kind: String) {
+        let _ = self.failed.set(kind);
     }
 
     pub fn canceled(&self) -> bool {

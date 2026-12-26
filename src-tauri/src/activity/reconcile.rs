@@ -69,7 +69,30 @@ fn look_at_start(id: &str) -> Option<(AtStart, u64)> {
     crate::pty::manager().at_start(id).map(|start| (start, now_ms()))
 }
 
-fn read_on(p: &crate::pty::ActivityProbe) -> Read {
+/// What the disk says of each of `probes`. The subagents come last, off one
+/// listing of each account's rollouts for all its chats: made after every
+/// chat's own rollout was read, it holds each subagent begun by a turn that
+/// was read as ended.
+///
+/// Which rollout a chat is on is asked once: its turn and its subagents are of
+/// the same conversation. One it is switched to meanwhile (`/new`, `/resume`) is
+/// the next pass's: that takes a key, which is activity (pty/control.rs
+/// `write_for`), so no power-off is decided on the pass before it.
+fn read_all(probes: &[crate::pty::ActivityProbe]) -> Vec<Read> {
+    let own: Vec<_> = probes
+        .iter()
+        .map(|p| (p.provider == Provider::Codex).then(|| crate::codex::session::rollout_for(&codex_live(p))).flatten())
+        .collect();
+    let mut reads: Vec<Read> = probes.iter().zip(&own).map(|(p, own)| read_on(p, own.clone())).collect();
+    let mut listings = crate::codex::session::Listings::default();
+    for ((p, own), read) in probes.iter().zip(&own).zip(&mut reads).filter(|((p, _), _)| p.provider == Provider::Codex) {
+        read.agents = crate::codex::session::children_at_work(&codex_live(p), own.as_deref(), &mut listings);
+    }
+    reads
+}
+
+/// One session's, its subagents aside (`read_all`), a Codex one's off `own`.
+fn read_on(p: &crate::pty::ActivityProbe, own: Option<std::path::PathBuf>) -> Read {
     match p.provider {
         Provider::Claude => {
             if let Some(health) = crate::claude::session::account_health(p) {
@@ -86,14 +109,14 @@ fn read_on(p: &crate::pty::ActivityProbe) -> Read {
         }
         Provider::Codex => {
             let live = codex_live(p);
-            let rollout = crate::codex::session::rollout_read(&live);
+            let rollout = own.and_then(|own| crate::codex::session::rollout_read(&live, own));
             let working = rollout.as_ref().is_some_and(|r| r.working && !r.unreadable);
             let dialog = working && crate::pty::manager().screen(&p.id).is_some_and(|s| crate::codex::session::approval_on(&s));
             // No rollout until the first turn; a resumed thread's holds only
             // the turns before until then.
             let begun = rollout.as_ref().is_some_and(|r| r.unreadable || r.working || r.completed > 0);
             let start = if begun { None } else { look_at_start(&p.id) };
-            Read { rollout, agents: crate::codex::session::children_at_work(&live), dialog, start, ..Default::default() }
+            Read { rollout, dialog, start, ..Default::default() }
         }
     }
 }
@@ -251,7 +274,7 @@ pub(crate) fn fresh() -> Summary {
     // The agents' registry is read before the state's lock is taken, never
     // under it.
     let owing = crate::agents::helpers_owing();
-    let reads: Vec<Read> = probes.iter().map(read_on).collect();
+    let reads = read_all(&probes);
     let mut sessions = Vec::with_capacity(probes.len() + helpers.len());
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
@@ -333,7 +356,7 @@ pub fn start() {
 /// yet, each as a read folds it, the missing evidence made by what the disk
 /// does: a session just started (no registry entry, no rollout), a registry
 /// entry or a `sessions` folder that will not read, a Codex rollout that
-/// holds no turn yet or that will not open. Each is a real read (`read_on`) of
+/// holds no turn yet or that will not open. Each is a real read (`read_all`) of
 /// files in a folder of the test's own. For the power rule's test that
 /// missing evidence never reads as quiet.
 #[cfg(test)]
@@ -361,6 +384,7 @@ pub(crate) fn lives_without_evidence_for_test() -> Vec<SessionLife> {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };
+    let read_one = |p: &crate::pty::ActivityProbe| read_all(std::slice::from_ref(p)).remove(0);
     let mut lives = Vec::new();
     let mut folded = |p: &crate::pty::ActivityProbe, r: Read| {
         let mut t = Track::default();
@@ -371,31 +395,31 @@ pub(crate) fn lives_without_evidence_for_test() -> Vec<SessionLife> {
     // Claude Code: no registry entry yet; an entry that is a folder, which
     // will not read; and a `sessions` that is a file, which will not list.
     let none = probe("claude-none", Provider::Claude, &account("claude-none"), Some(4_001));
-    folded(&none, read_on(&none));
+    folded(&none, read_one(&none));
     let acct = account("claude-entry");
     std::fs::create_dir_all(acct.join("sessions").join("4002.json")).unwrap();
     let entry = probe("claude-entry", Provider::Claude, &acct, Some(4_002));
-    folded(&entry, read_on(&entry));
+    folded(&entry, read_one(&entry));
     let acct = account("claude-dir");
     std::fs::write(acct.join("sessions"), "not a folder").unwrap();
     let dir = probe("claude-dir", Provider::Claude, &acct, Some(4_003));
-    folded(&dir, read_on(&dir));
+    folded(&dir, read_one(&dir));
 
     // Codex: no rollout yet; one with no turn in it; one that will not open.
     let codex_none = probe("codex-none", Provider::Codex, &account("codex"), None);
-    folded(&codex_none, read_on(&codex_none));
+    folded(&codex_none, read_one(&codex_none));
     let acct = account("codex-rollouts");
     crate::codex::session::cli_rollout_for_test(&acct, now - 30_000, "evidence-empty");
     let blank = probe("codex-blank", Provider::Codex, &acct, None);
-    let blank_read = read_on(&blank);
+    let blank_read = read_one(&blank);
     assert!(blank_read.rollout.as_ref().is_some_and(|r| r.len > 0 && !r.seen_turn && !r.unreadable), "a rollout with no turn in it");
     folded(&blank, blank_read);
     let shut = crate::codex::session::cli_rollout_for_test(&acct, now - 20_000, "evidence-shut");
     let unreadable = probe("codex-shut", Provider::Codex, &acct, None);
     // Found while it reads, then kept from being read.
-    assert!(read_on(&unreadable).rollout.is_some_and(|r| !r.unreadable));
+    assert!(read_one(&unreadable).rollout.is_some_and(|r| !r.unreadable));
     if let Some(_held) = deny_reads(&shut) {
-        let r = read_on(&unreadable);
+        let r = read_one(&unreadable);
         assert!(r.rollout.as_ref().is_some_and(|r| r.unreadable), "a rollout that will not open says so");
         folded(&unreadable, r);
     }

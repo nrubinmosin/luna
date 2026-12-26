@@ -3,7 +3,10 @@
 
 use crate::agents::delivery::{make_notes_of, notes_dir, notes_of, Reader};
 use crate::agents::read::{transcript_seen, Message};
+use crate::agents::stretch::{Most, Stretch};
 use crate::provider::Provider;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 /// How much of a report's first line a notice quotes.
 const NOTICE_QUOTE: usize = 150;
@@ -17,18 +20,18 @@ const NOTICE_QUOTE: usize = 150;
 pub(super) fn replies_since(pty: &crate::pty::PtyManager, id: &str, provider: Provider, cursor: u64, stopped: bool) -> Said {
     let (Some(path), moved) = transcript_seen(pty, id) else { return Said::default() };
     let cursor = moved.unwrap_or(cursor);
-    let mut messages = messages_at(&path, provider, cursor);
-    if messages.is_empty() && cursor > 0 {
-        messages = messages_at(&path, provider, 0).into_iter().last().into_iter().collect();
+    let mut found = recent(&path, provider, cursor);
+    if found.messages.is_empty() && cursor > 0 {
+        found = recent(&path, provider, 0).last_alone();
     }
-    own_words(messages, stopped)
+    found.said(stopped)
 }
 
 /// `replies_since` for a caller already told of what came before `cursor`:
 /// nothing past it is nothing to tell, not a resume to look further back for.
 pub(super) fn said_since(pty: &crate::pty::PtyManager, id: &str, provider: Provider, cursor: u64) -> Said {
     let (Some(path), moved) = transcript_seen(pty, id) else { return Said::default() };
-    own_words(messages_at(&path, provider, moved.unwrap_or(cursor)), false)
+    recent(&path, provider, moved.unwrap_or(cursor)).said(false)
 }
 
 /// Read all newly written words, including earlier turns, with the cursor
@@ -41,21 +44,155 @@ pub(super) fn written_range(pty: &crate::pty::PtyManager, id: &str, provider: Pr
     if std::fs::metadata(&path).is_ok_and(|m| m.len() < cursor) {
         return (Said::default(), cursor);
     }
-    let (messages, end) = read_at(&path, provider, cursor);
+    let found = recent(&path, provider, cursor);
+    let end = found.end;
     if end < cursor {
         return (Said::default(), cursor);
     }
-    (own_words(messages, true), end)
+    (found.said(true), end)
 }
 
-pub(super) fn messages_at(path: &std::path::Path, provider: Provider, from: u64) -> Vec<Message> {
-    read_at(path, provider, from).0
+#[cfg(test)]
+pub(super) fn messages_at(path: &Path, provider: Provider, from: u64) -> Vec<Message> {
+    stretch(path, provider, from, Most::ALL).messages
 }
 
-pub(super) fn read_at(path: &std::path::Path, provider: Provider, from: u64) -> (Vec<Message>, u64) {
+pub(super) fn stretch(path: &Path, provider: Provider, from: u64, most: Most) -> Stretch {
     match provider {
-        Provider::Claude => crate::claude::session::messages_from(path, from, false),
-        Provider::Codex => crate::codex::session::messages_from(path, from),
+        Provider::Claude => crate::claude::session::messages_some(path, from, false, most),
+        Provider::Codex => crate::codex::session::messages_some(path, from, most),
+    }
+}
+
+/// How much of what a session said is held at once, a stretch: the newest two
+/// at most (`recent`). Its words alone count, not its tools', so what fills
+/// them is far past any one answer; what is longer still reaches its reader
+/// in a file (`answer_file_of`).
+const STRETCH: usize = 8 * 1024 * 1024;
+
+/// The most kept of a prompt that is no longer held: enough to find the start of
+/// a request in it (`Said::asked_after`), whatever its sender's line before that.
+const PROMPT_KEPT: usize = 4096;
+/// And of how many, the newest.
+const PROMPTS_KEPT: usize = 512;
+
+/// What a session said before the messages held (`recent`): where in which
+/// transcript it is, and how many messages of its own that is. For a file of
+/// the whole, read there again a little at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Earlier {
+    path: PathBuf,
+    provider: Provider,
+    from: u64,
+    to: u64,
+    count: usize,
+}
+
+impl Earlier {
+    /// Its own messages, `count` of them, oldest first: the last one there may
+    /// be held after all (`recent_in`).
+    fn each(&self, mut each: impl FnMut(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+        let (mut at, mut left) = (self.from, self.count);
+        while at < self.to && left > 0 {
+            let read = stretch(&self.path, self.provider, at, Most { to: self.to, ..Most::bytes(1024 * 1024) });
+            if read.cursor <= at {
+                // Gone, cut short or written anew since.
+                return Err(std::io::Error::other("the transcript no longer reads there"));
+            }
+            for message in read.messages.iter().filter(|m| m.role == "assistant").take(left) {
+                each(&message.text)?;
+                left -= 1;
+            }
+            at = read.cursor;
+        }
+        Ok(())
+    }
+}
+
+/// What was said from a point of a transcript on: the newest of it, and where
+/// the rest is.
+#[derive(Default)]
+pub(super) struct Recent {
+    messages: Vec<Message>,
+    pub(super) end: u64,
+    earlier: Option<Earlier>,
+    passed_over: usize,
+}
+
+/// All a session said from byte `from` of its transcript on, holding no more than
+/// two stretches of it.
+pub(super) fn recent(path: &Path, provider: Provider, from: u64) -> Recent {
+    recent_in(path, provider, from, STRETCH)
+}
+
+fn recent_in(path: &Path, provider: Provider, from: u64, bytes: usize) -> Recent {
+    // As the readers have it: a cursor past the end reads from the top.
+    let from = if std::fs::metadata(path).is_ok_and(|m| from > m.len()) { 0 } else { from };
+    let mut held: VecDeque<(u64, Vec<Message>)> = VecDeque::new();
+    let (mut at, mut passed_over) = (from, 0);
+    let mut earlier: Option<Earlier> = None;
+    let mut prompts: VecDeque<Message> = VecDeque::new();
+    let mut last_own: Option<Message> = None;
+    loop {
+        let read = stretch(path, provider, at, Most::bytes(bytes));
+        passed_over += read.passed_over;
+        let start = std::mem::replace(&mut at, read.cursor);
+        held.push_back((start, read.messages));
+        if !read.more {
+            break;
+        }
+        if held.len() < 2 {
+            continue;
+        }
+        let Some((_, gone)) = held.pop_front() else { break };
+        let to = held.front().map_or(at, |(start, _)| *start);
+        let was = earlier.get_or_insert_with(|| Earlier { path: path.to_path_buf(), provider, from, to, count: 0 });
+        was.to = to;
+        for message in gone {
+            if message.role == "assistant" {
+                was.count += 1;
+                last_own = Some(message);
+                continue;
+            }
+            // Its reply is told by it: no turn of these starts on it any more.
+            let text = message.text.chars().take(PROMPT_KEPT).collect();
+            prompts.push_back(Message { text, joined: true, ..message });
+            if prompts.len() > PROMPTS_KEPT {
+                prompts.pop_front();
+            }
+        }
+    }
+    let mut messages: Vec<Message> = prompts.into();
+    let kept = messages.len();
+    messages.extend(held.into_iter().flat_map(|(_, messages)| messages));
+    // It said something, if not lately: that is still its last word.
+    if let Some(own) = last_own.filter(|_| !messages.iter().any(|m| m.role == "assistant")) {
+        messages.insert(kept, own);
+        if let Some(earlier) = &mut earlier {
+            earlier.count -= 1;
+        }
+    }
+    Recent { messages, end: at, earlier: earlier.filter(|e| e.count > 0), passed_over }
+}
+
+impl Recent {
+    pub(super) fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Its last message and nothing else.
+    pub(super) fn last_alone(mut self) -> Recent {
+        self.messages.drain(..self.messages.len().saturating_sub(1));
+        Recent { earlier: None, ..self }
+    }
+
+    pub(super) fn said(self, stopped: bool) -> Said {
+        let mut said = own_words(self.messages, stopped);
+        if !said.is_empty() {
+            said.earlier = self.earlier;
+        }
+        said.passed_over = self.passed_over;
+        said
     }
 }
 
@@ -89,6 +226,11 @@ pub(super) struct Said {
     re: Vec<usize>,
     matches: Vec<Option<usize>>,
     prior: Option<u32>,
+    /// What it said before `texts`, too much to hold.
+    earlier: Option<Earlier>,
+    /// Records among these too long to read, so not in `texts`
+    /// (`Stretch::passed_over`).
+    passed_over: usize,
 }
 
 /// A request of a caller's that a debt covers: its number among the caller's
@@ -150,6 +292,16 @@ impl Request {
 }
 
 impl Said {
+    /// How many messages it wrote, those too many to hold with them.
+    pub(super) fn total(&self) -> usize {
+        self.texts.len() + self.earlier.as_ref().map_or(0, |e| e.count)
+    }
+
+    /// What to say of records too long to read, if there were any.
+    pub(super) fn passed_over_line(&self) -> Option<String> {
+        passed_over_line(self.passed_over)
+    }
+
     /// The words before the first new turn in a read that starts mid-turn.
     pub(super) fn before_next_turn(&self) -> &[String] {
         let prompt = self.turn_prompts.iter().flatten().next().map(|&p| self.prompts[p].0);
@@ -346,8 +498,22 @@ fn own_words(messages: Vec<Message>, stopped: bool) -> Said {
 }
 
 /// `own_words` of messages a reader read itself, its cursor its own.
+#[cfg(test)]
 pub(super) fn said_of(messages: Vec<Message>) -> Said {
     own_words(messages, false)
+}
+
+/// What a reader of a transcript is told of records in it past what Luna reads
+/// (pty/probe.rs `RECORD_MAX`): the error of a message that cannot be given.
+pub(super) fn passed_over_line(records: usize) -> Option<String> {
+    let mb = crate::pty::RECORD_MAX >> 20;
+    let (what, them) = if records == 1 { ("1 record".to_string(), "it") } else { (format!("{records} records"), "they") };
+    (records > 0).then(|| {
+        format!(
+            "Luna could not read {what} of its transcript, over {mb} MB each: most likely a tool's output, but a message, if {them} \
+             held one, is missing here. The log names the place."
+        )
+    })
 }
 
 /// Where a notice says the answer is: a file holding it, report first
@@ -355,12 +521,36 @@ pub(super) fn said_of(messages: Vec<Message>) -> Said {
 /// line (`begins`) — a caller that had a long answer cut read the whole of it
 /// back anyway, and a long notice reaches the CLI as a paste.
 pub(super) fn answer_file(reader: Reader, id: &str, replies: &Said) -> String {
-    let text = answer_text(replies);
-    answer_where(note_file(reader, id, &text).as_deref(), report_span(replies))
+    answer_where(answer_file_of(reader, id, replies, "").as_deref(), report_span(replies))
+}
+
+/// All `replies` say in a file (`answer_text`), `after` behind it, and then what
+/// was too much to hold (`Earlier`), read from the transcript as it is written:
+/// an answer of any length is in one file, whole. That one is named for the
+/// place it was read from, not for its text.
+pub(super) fn answer_file_of(reader: Reader, id: &str, replies: &Said, after: &str) -> Option<PathBuf> {
+    let text = format!("{}{after}", answer_body(replies));
+    // Its conversation has the answer all the same; `after` may be nowhere else.
+    let copy = after.is_empty();
+    let Some(earlier) = &replies.earlier else {
+        return note_at(reader, id, text.as_bytes(), copy, &|path| crate::secret::write_private(path, text.as_bytes()));
+    };
+    let name = format!("{text}\n{}\n{}\n{}", earlier.path.display(), earlier.from, earlier.to);
+    note_at(reader, id, name.as_bytes(), copy, &|path| {
+        crate::secret::write_private_with(path, |file| {
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(file);
+            out.write_all(text.as_bytes())?;
+            write!(out, "\n\n---\n\nWhat it said before all that, in order:")?;
+            let mut first = true;
+            earlier.each(|text| write!(out, "{}{text}", if std::mem::take(&mut first) { "\n\n" } else { "\n\n---\n\n" }))?;
+            out.flush()
+        })
+    })
 }
 
 /// Where the answer is and which lines hold the report.
-pub(super) fn answer_where(file: Option<&std::path::Path>, lines: Option<usize>) -> String {
+pub(super) fn answer_where(file: Option<&Path>, lines: Option<usize>) -> String {
     match (file, lines) {
         (Some(path), Some(lines)) => format!("Report {}:1–{lines}", path.display()),
         (Some(path), None) => format!("File {}", path.display()),
@@ -453,20 +643,39 @@ pub(super) fn fresh_status(said: &Said) -> Option<Status> {
 /// out again at every look, and the same answer is the same file. Two answers are
 /// two files however close together they come, as a name of 128 bits of their
 /// contents cannot land one on the other.
-pub(crate) fn note_file(reader: Reader, id: &str, text: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn note_file(reader: Reader, id: &str, text: &str) -> Option<PathBuf> {
+    note_at(reader, id, text.as_bytes(), false, &|path| crate::secret::write_private(path, text.as_bytes()))
+}
+
+/// `note_file` of what session `id` said, which its conversation holds too: a
+/// copy, and the first to go where they take too much (keep.rs).
+pub(crate) fn copy_file(reader: Reader, id: &str, text: &str) -> Option<PathBuf> {
+    note_at(reader, id, text.as_bytes(), true, &|path| crate::secret::write_private(path, text.as_bytes()))
+}
+
+/// `note_file`, or with `copy` `copy_file`, of what `write` puts there, named by
+/// `what`, which tells it from any other.
+fn note_at(reader: Reader, id: &str, what: &[u8], copy: bool, write: &dyn Fn(&Path) -> std::io::Result<()>) -> Option<PathBuf> {
+    use super::keep;
     use sha2::{Digest, Sha256};
     let dir = notes_of(reader.0);
-    let digest: String = Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();
-    let path = dir.join(format!("{}-{digest}.md", crate::paths::id_file_name(id)));
-    if path.is_file() {
+    let digest: String = Sha256::digest(what).iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let ending = if copy { keep::COPY } else { ".md" };
+    let path = dir.join(format!("{}-{digest}{ending}", crate::paths::id_file_name(id)));
+    if keep::stands(&path) {
         // Named just now, it is not to go with the week's sweep, which goes by
         // when a file was last written.
         let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Some(path);
     }
-    let write = || make_notes_of(&notes_dir(), reader).and_then(|_| crate::secret::write_private(&path, text.as_bytes()));
+    let notes = notes_dir();
+    let make = || make_notes_of(&notes, reader).and_then(|_| write(&path));
     // Again should the sweep have taken the folder, empty, in between.
-    write().or_else(|_| write()).ok().map(|()| path)
+    make().or_else(|_| make()).ok()?;
+    if copy {
+        keep::written(&notes, std::fs::metadata(&path).map_or(0, |m| m.len()));
+    }
+    Some(path)
 }
 
 /// A helper's messages as one answer: the report (`report_of`), ahead of the
@@ -474,11 +683,31 @@ pub(crate) fn note_file(reader: Reader, id: &str, text: &str) -> Option<std::pat
 /// ("that was a stale wakeup, nothing changed") the report must not bury;
 /// then the rest, in order, earlier turns' reports among them.
 pub(super) fn answer_text(replies: &Said) -> String {
+    let mut whole = answer_body(replies);
+    if let Some(earlier) = &replies.earlier {
+        whole.push_str(&format!(
+            "\n\n---\n\n[{} earlier messages are not here: too much for one answer. luna_message_list reads them]",
+            earlier.count
+        ));
+    }
+    whole
+}
+
+/// `answer_text` but for a word of what is not in it.
+fn answer_body(replies: &Said) -> String {
+    let mut whole = answer_parts(replies);
+    if let Some(line) = replies.passed_over_line() {
+        whole.push_str(&format!("\n\n---\n\n[{line}]"));
+    }
+    whole
+}
+
+fn answer_parts(replies: &Said) -> String {
     // Answers to several requests: a section each, the newest first, opened
     // by the request it answers.
     let parts = replies.by_request();
     if !parts.is_empty() {
-        let sections: Vec<String> = parts.iter().map(|(q, part)| format!("Re {}:\n\n{}", q.name(), answer_text(part))).collect();
+        let sections: Vec<String> = parts.iter().map(|(q, part)| format!("Re {}:\n\n{}", q.name(), answer_parts(part))).collect();
         return sections.join("\n\n===\n\n");
     }
     let longest = report_of(replies);
@@ -579,6 +808,9 @@ pub(super) const INLINE_ANSWER: usize = 300;
 /// All `replies` say, on one line for a notice, when it is short enough to
 /// go there whole (`INLINE_ANSWER`): messages apart by " / ".
 pub(super) fn inline_answer(replies: &Said) -> Option<String> {
+    if replies.earlier.is_some() || replies.passed_over > 0 {
+        return None;
+    }
     let flat: Vec<String> = replies.iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).collect();
     let line = flat.join(" / ");
     let line: String = line.chars().filter(|c| !c.is_control()).collect();
@@ -637,6 +869,7 @@ pub(super) fn begins(replies: &Said) -> String {
 mod tests {
     use super::*;
     use crate::agents::read::Message;
+    use crate::agents::stretch::weight;
 
     #[test]
     fn the_last_request_in_a_batch_owns_the_reply() {
@@ -1037,9 +1270,95 @@ mod tests {
         // Gone meanwhile (the week's sweep), it is written again.
         std::fs::remove_file(&first).unwrap();
         assert_eq!(path(&replies), first);
-        assert!(std::path::Path::new(&first).is_file());
+        assert!(Path::new(&first).is_file());
         let _ = std::fs::remove_file(&first);
         let _ = std::fs::remove_file(&other);
+    }
+
+    /// Lines of a transcript or rollout: a prompt, then what the session said.
+    fn conversation(provider: Provider, said: &[String]) -> String {
+        let line = |role: &str, text: &str| {
+            let line = match provider {
+                Provider::Claude if role == "user" => serde_json::json!({ "type": "user", "message": { "content": text } }),
+                Provider::Claude => serde_json::json!({ "type": role, "message": { "content": [{ "type": "text", "text": text }] } }),
+                Provider::Codex => {
+                    let kind = if role == "user" { "input_text" } else { "output_text" };
+                    let content = serde_json::json!([{ "type": kind, "text": text }]);
+                    serde_json::json!({ "type": "response_item", "payload": { "type": "message", "role": role, "content": content } })
+                }
+            };
+            format!("{line}\n")
+        };
+        std::iter::once(line("user", "Go on with the port, request seven."))
+            .chain(said.iter().map(|text| line("assistant", text)))
+            .collect()
+    }
+
+    /// However much a session said, no more than two stretches of it are held,
+    /// and all of it is in the file its reader is given, each message once.
+    #[test]
+    fn an_answer_too_long_to_hold_is_in_its_file_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        for provider in [Provider::Claude, Provider::Codex] {
+            let path = tmp.path().join(format!("{}.jsonl", provider.as_str()));
+            let said: Vec<String> = (0..40).map(|i| format!("<message {i}>{}", " word".repeat(400))).collect();
+            std::fs::write(&path, conversation(provider, &said)).unwrap();
+            let len = std::fs::metadata(&path).unwrap().len();
+            let short = recent_in(&path, provider, 0, usize::MAX);
+            assert!(short.earlier.is_none() && short.end == len);
+            let found = recent_in(&path, provider, 0, 8 * 1024);
+            assert_eq!(found.end, len);
+            assert!(found.messages.iter().map(weight).sum::<usize>() < 3 * 8 * 1024, "held: {}", found.messages.len());
+            let request = |n, head: &str| Request::new(n, None, head.into(), true);
+            let replies = found.said(false).asked_after(vec![request(7, "request seven."), request(8, "never came")], None);
+            assert_eq!(replies.total(), 40);
+            assert_eq!(replies.last().unwrap(), &said[39]);
+            assert_eq!(replies.last_request(), Some(7), "the prompt let go is still known by its start");
+            assert!(answer_text(&replies).contains("earlier messages are not here"));
+            assert_eq!(inline_answer(&replies), None);
+            let file = crate::agents::with_notes_at(&tmp.path().join("agents"), || answer_file_of(Reader("la-reader"), "la", &replies, ""))
+                .unwrap();
+            let whole = std::fs::read_to_string(&file).unwrap();
+            for text in &said {
+                assert_eq!(whole.matches(text.as_str()).count(), 1, "{provider:?}: {}", &text[..14]);
+            }
+            let again =
+                crate::agents::with_notes_at(&tmp.path().join("agents"), || answer_file_of(Reader("la-reader"), "la", &replies, ""));
+            assert_eq!(again, Some(file), "the same answer is the same file");
+            // The transcript gone, no half of an answer passes for the whole.
+            std::fs::remove_file(&path).unwrap();
+            let other = crate::agents::with_notes_at(&tmp.path().join("agents"), || answer_file_of(Reader("la-other"), "la", &replies, ""));
+            assert_eq!(other, None);
+        }
+    }
+
+    /// The last thing it said stands, however much was sent to it since.
+    #[test]
+    fn its_last_word_is_kept_past_any_number_of_prompts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        let mut text = conversation(Provider::Claude, &["First.".into(), "The verdict.".into()]);
+        for i in 0..60 {
+            text +=
+                &(serde_json::json!({ "type": "user", "message": { "content": format!("{i} {}", "p".repeat(1000)) } }).to_string() + "\n");
+        }
+        std::fs::write(&path, text).unwrap();
+        let said = recent_in(&path, Provider::Claude, 0, 8 * 1024).said(true);
+        assert_eq!(said.texts, ["The verdict."]);
+        assert_eq!(said.total(), 2);
+        // Held again, it is not in the file from the transcript too.
+        let notes = tmp.path().join("agents");
+        let file = crate::agents::with_notes_at(&notes, || answer_file_of(Reader("lw-reader"), "lw", &said, "")).unwrap();
+        let whole = std::fs::read_to_string(file).unwrap();
+        assert_eq!((whole.matches("The verdict.").count(), whole.matches("First.").count()), (1, 1), "{whole}");
+    }
+
+    #[test]
+    fn a_record_too_long_to_read_is_said_wherever_the_answer_is() {
+        let said = Said { passed_over: 1, ..Said::one_turn(vec!["Done.".into()]) };
+        assert!(answer_text(&said).contains("could not read 1 record"));
+        assert_eq!(inline_answer(&said), None, "the notice points at the file, which says so");
+        assert_eq!(passed_over_line(0), None);
     }
 
     #[test]

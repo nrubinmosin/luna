@@ -6,8 +6,9 @@
 //! window (emit.rs).
 //!
 //! A core of another build is never worked with. One with no session running
-//! is asked to stop and replaced at once; one with sessions is left alone
-//! until the user says to restart it, which stops them (they resume after).
+//! is asked to stop and replaced at once as the window starts; one with
+//! sessions, or met after a restart, is left alone until the user says to
+//! restart it, which stops them (they resume after).
 //! A core of protocol 1 (Luna 0.11 and before, v1.rs) is always such a one,
 //! reached the old way only to ask that much.
 //!
@@ -19,6 +20,8 @@
 mod guest;
 pub(crate) mod transport;
 mod v1;
+#[cfg(test)]
+pub(crate) use guest::unusable;
 pub(crate) use guest::{Attachment, GuestLink, INVALID_REPLY};
 
 use crate::backlog::Backlog;
@@ -72,6 +75,9 @@ pub struct LinkState {
     /// for a state that has moved on since (`core_restart`). The page reads
     /// no further than `state`, `core` and `error`.
     pub revision: u64,
+    /// `down`, and the last core this window met has exited for certain
+    /// (`Known::gone`): what was in its memory alone went with it.
+    pub gone: bool,
 }
 
 type Close = Box<dyn FnOnce() + Send>;
@@ -352,6 +358,11 @@ fn set(mut state: LinkState) -> u64 {
     let revision = {
         let mut link = link().lock().unwrap_or_else(|e| e.into_inner());
         state.revision = link.revision + 1;
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(core) = &state.core {
+            *known = Some(Known { core: identity(core), process: crate::procs::started_of(core.pid) });
+        }
+        state.gone = state.state == "down" && known.as_ref().is_some_and(Known::gone);
         *link = state.clone();
         state.revision
     };
@@ -359,18 +370,72 @@ fn set(mut state: LinkState) -> u64 {
     revision
 }
 
-/// From setup, off the main thread: starting a core takes a moment.
-pub fn start() {
-    std::thread::spawn(|| connect(None));
+/// The core this window met last: the one a restart is about, whatever state
+/// the link is in by then.
+struct Known {
+    core: CoreId,
+    /// When its process was created (`procs::started_of`); None where that
+    /// could not be read.
+    process: Option<u64>,
 }
 
-/// `refused`: why the core did not stop for the restart this is part of,
-/// said with the core that is still there.
-fn connect(refused: Option<String>) {
+/// Set with the link's state, under its lock (`set`).
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
+impl Known {
+    /// Its process has exited, on the system's word (`procs::gone`). A
+    /// `core.json` that is gone proves nothing: a core removes it first.
+    fn gone(&self) -> bool {
+        self.process.is_some_and(|started| crate::procs::gone(self.core.pid, started))
+    }
+}
+
+/// Waits a moment for the process of a core whose connection ended to be gone
+/// too: the system closes the one shortly before the other is over.
+fn see_out() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|k| k.process.is_none() || k.gone())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// From setup, off the main thread: starting a core takes a moment.
+pub fn start() {
+    std::thread::spawn(|| connect(None, true));
+}
+
+/// A core that did not stop for a restart, and why.
+struct Refused {
+    core: CoreId,
+    why: String,
+}
+
+/// Why `core`, met now, did not restart: said once, and of the one that
+/// refused alone, as another may have come up since.
+fn refused_by(refused: &mut Option<Refused>, core: &Welcome) -> Option<String> {
+    refused.take().filter(|r| r.core == identity(core)).map(|r| r.why)
+}
+
+/// The link where nothing but an elevated core runs, or none can be started
+/// that is not: `why`. With a core to restart the window says that itself, as
+/// it does at a mismatch, and `error` is why that core did not.
+fn elevated(core: Option<Welcome>, why: String, refused: &mut Option<Refused>) -> LinkState {
+    let error = match &core {
+        Some(core) => refused_by(refused, core),
+        None => Some(why),
+    };
+    LinkState { state: "elevated", core, error, ..Default::default() }
+}
+
+/// `refused`: the core that did not stop for the restart this is part of. Its
+/// reason is said with it, whatever state it is met in. `replaces`: see `meet`.
+fn connect(mut refused: Option<Refused>, replaces: bool) {
     let attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     set(LinkState { state: "starting", ..Default::default() });
-    let attached = attach();
+    let attached = attach(replaces);
     // Set up, whichever way it went: a restart may be asked again. What
     // follows holds the connection for the core's whole life.
     RESTARTING.store(false, Ordering::SeqCst);
@@ -408,7 +473,10 @@ fn connect(refused: Option<String>) {
                         set(LinkState { state: "starting", ..Default::default() });
                     }
                     let made = make_current(&conn, rejoined);
-                    made.then(|| set(LinkState { state: "up", core: Some(core), error: None, ..Default::default() }))
+                    made.then(|| {
+                        let error = refused_by(&mut refused, &core);
+                        set(LinkState { state: "up", core: Some(core), error, ..Default::default() })
+                    })
                 };
                 let Some(up) = up else {
                     // Another core than the one an install holds: not gone
@@ -441,6 +509,7 @@ fn connect(refused: Option<String>) {
                 link = rejoin(generation, ended == NativeEnd::InvalidResponse);
                 rejoined = true;
             }
+            see_out();
             // Not over a restart that began while the way back was tried.
             let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
             if GENERATION.load(Ordering::SeqCst) == generation && !RESTARTING.load(Ordering::SeqCst) && !window_ending() {
@@ -456,11 +525,12 @@ fn connect(refused: Option<String>) {
                     core.build, core.fingerprint, core.sessions
                 ),
             );
-            set(LinkState { state: "mismatch", core: Some(core), error: refused, ..Default::default() });
+            let error = refused_by(&mut refused, &core);
+            set(LinkState { state: "mismatch", core: Some(core), error, ..Default::default() });
         }
         Ok(Attached::Elevated { core, why }) => {
             crate::log::error("core", &why);
-            set(LinkState { state: "elevated", core, error: Some(why), ..Default::default() });
+            set(elevated(core, why, &mut refused));
         }
         Err(e) => {
             crate::log::warn("core", &format!("no core: {e}"));
@@ -708,8 +778,8 @@ const ELEVATED_STUCK: &str = "A Luna core started as administrator is running, a
     administrator rights. With no session in it, it leaves by itself ten minutes after its last window closed: start Luna \
     again then. Or sign out of Windows, or run `luna --stop-core` as administrator.";
 
-/// The running core of this build, started if need be.
-fn attach() -> Result<Attached, String> {
+/// The running core of this build, started if need be. `replaces`: see `meet`.
+fn attach(replaces: bool) -> Result<Attached, String> {
     // An elevated core that would not answer: if no new core can start beside
     // it, that one is why. Its pid alone proves nothing: after a reboot it may
     // be some process of SYSTEM's that this window cannot open either.
@@ -719,7 +789,7 @@ fn attach() -> Result<Attached, String> {
     // endpoint would only fail, or reach whatever took its name.
     if let Some(found) = discover().filter(Found::running) {
         let elevated = counts_as_elevated(crate::elevation::process_elevated(found.pid()));
-        match meet(&found, elevated) {
+        match meet(&found, elevated, replaces) {
             Met::Ours(stream, core) => return Ok(Attached::Ours(stream, core)),
             Met::Done(attached) => return Ok(attached),
             Met::Replaced => {}
@@ -753,7 +823,7 @@ fn attach() -> Result<Attached, String> {
         // build. Discovery changing does not prove which process started.
         let Some(found @ Found::Current(_)) = discover().filter(|d| Some(d.pid()) != before) else { continue };
         let elevated = counts_as_elevated(crate::elevation::process_elevated(found.pid()));
-        if let Some(attached) = after_launch(&found, elevated)? {
+        if let Some(attached) = after_launch(&found, elevated, replaces)? {
             return Ok(attached);
         }
         before = Some(found.pid());
@@ -767,8 +837,8 @@ fn attach() -> Result<Attached, String> {
 
 /// Only an idle, incompatible core that was actually stopped needs
 /// another launch. Keep the original deadline across competing starts.
-fn after_launch(found: &Found, elevated: bool) -> Result<Option<Attached>, String> {
-    match meet(found, elevated) {
+fn after_launch(found: &Found, elevated: bool, replaces: bool) -> Result<Option<Attached>, String> {
+    match meet(found, elevated, replaces) {
         Met::Ours(stream, core) => Ok(Some(Attached::Ours(stream, core))),
         Met::Done(attached) => Ok(Some(attached)),
         Met::Replaced if elevated => Ok(Some(Attached::Elevated { core: None, why: crate::elevation::ADMIN.into() })),
@@ -818,9 +888,18 @@ fn greet(found: &Found, role: &str) -> io::Result<(Line, Welcome)> {
 /// (`verdict`): kept, left alone, or stopped to be replaced. A protocol-1 core
 /// is never kept: it hears a hello, and a shutdown when it has no session, and
 /// nothing else.
-fn meet(found: &Found, elevated: bool) -> Met {
+///
+/// Without `replaces` it stops none: a restart the person asked for stops the
+/// core they were asked about (`stop_found`), and one met after that is another,
+/// or refused. It is shown as it is, for them to decide on.
+fn meet(found: &Found, elevated: bool, replaces: bool) -> Met {
     let Ok((line, core)) = greet(found, "ui") else { return Met::Silent };
-    match verdict(&core, elevated, matches!(line, Line::V1(_))) {
+    let verdict = match verdict(&core, elevated, matches!(line, Line::V1(_))) {
+        Verdict::Replace if !replaces && (elevated || core.refused.is_some()) => Verdict::Elevated,
+        Verdict::Replace | Verdict::ReplaceLeftOnly if !replaces => Verdict::Foreign,
+        verdict => verdict,
+    };
+    match verdict {
         Verdict::Attach => match line {
             Line::Current(stream) => Met::Ours(stream, core),
             // Never so (`verdict`); were it, another build's all the same.
@@ -1392,9 +1471,23 @@ fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
 /// A process group of its own, so a signal to the window's group (a terminal
 /// closing) does not reach it.
 #[cfg(unix)]
-fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
+fn spawn_detached(cmd: std::process::Command) -> io::Result<()> {
+    spawn_reaped(cmd).map(drop)
+}
+
+/// The window stays the parent of what it starts: a core that ends while the
+/// window is open is a zombie until somebody waits for it. A thread does, for
+/// as long as that core runs. Its pid.
+#[cfg(unix)]
+fn spawn_reaped(mut cmd: std::process::Command) -> io::Result<u32> {
     use std::os::unix::process::CommandExt;
-    cmd.process_group(0).spawn().map(drop)
+    let mut child = cmd.process_group(0).spawn()?;
+    let pid = child.id();
+    let waiting = std::thread::Builder::new().name("core-reaper".into()).spawn(move || child.wait());
+    if let Err(e) = waiting {
+        crate::log::warn("core", &format!("nothing waits for the core started as pid {pid}: {e}"));
+    }
+    Ok(pid)
 }
 
 /// The exe the core runs from. On Windows a copy per build under
@@ -1421,8 +1514,8 @@ fn core_exe() -> Result<std::path::PathBuf, String> {
 
 /// Has the core stop: its sessions are asked to quit first, then it leaves.
 /// Returns once it is gone, or once it has refused (one held for an update,
-/// coreproc.rs `requests`), with its reason: the window goes on either way
-/// and says it (`connect`), `--stop-core` says so in its exit code.
+/// coreproc.rs `requests`), with its reason: `--stop-core` says so in its exit
+/// code.
 pub fn shut_down() -> Result<(), String> {
     stop_native(None)
 }
@@ -1433,16 +1526,37 @@ pub(crate) fn quit_all(guests: Vec<crate::environments::EnvironmentId>) -> bool 
     stop_native(Some(guests)).is_ok()
 }
 
-fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> Result<(), String> {
-    // The connection in use is about to end on purpose: not news for the log
-    // or the page, and not one for a way back (`rejoin`) to make current again.
-    {
-        let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-        GENERATION.fetch_add(1, Ordering::SeqCst);
-        if let Some(conn) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            conn.stopping.store(true, Ordering::Release);
-        }
+/// The connection in use is about to end on purpose: not news for the log
+/// or the page, and not one for a way back (`rejoin`) to make current again.
+fn let_go() {
+    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Some(conn) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        conn.stopping.store(true, Ordering::Release);
     }
+}
+
+/// Has the core `found` names stop, and says why it did not. `only`: the one
+/// core that may be stopped, by what it says of itself on the connection the
+/// stop goes down. Another is left as it is, which is no refusal.
+fn stop_found(found: &Found, only: Option<&CoreId>) -> Result<(), String> {
+    let (line, core) = match greet(found, "ctl") {
+        Ok(met) => met,
+        Err(_) if !found.running() || only.is_some_and(|only| only.pid != found.pid()) => return Ok(()),
+        Err(_) => return Err(UNANSWERED.into()),
+    };
+    if only.is_some_and(|only| *only != identity(&core)) {
+        crate::log::info("core", &format!("core pid {} is not the one a restart was asked for; not stopped", core.pid));
+        return Ok(());
+    }
+    match line {
+        Line::Current(stream) => quit(stream, found.pid()),
+        Line::V1(link) => link.stop(found.pid()).then_some(()).ok_or_else(|| UNANSWERED.into()),
+    }
+}
+
+fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> Result<(), String> {
+    let_go();
     // Through the core's own endpoint, which lets in this user's unconfined
     // processes alone (and an administrator, to stop it): `luna --stop-core`
     // is no shutdown for anyone who asks. A protocol-1 core is stopped the
@@ -1453,12 +1567,7 @@ fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> Result<(
         }
         return Ok(());
     };
-    let local = || match greet(&found, "ctl") {
-        Ok((Line::Current(stream), _)) => quit(stream, found.pid()),
-        Ok((Line::V1(link), _)) => link.stop(found.pid()).then_some(()).ok_or_else(|| UNANSWERED.into()),
-        Err(_) if !found.running() => Ok(()),
-        Err(_) => Err(UNANSWERED.into()),
-    };
+    let local = || stop_found(&found, None);
     let Some(ids) = all else { return local() };
     let result = match greet(&found, ipc::QUIT_ROLE) {
         Ok((Line::Current(stream), core))
@@ -1486,26 +1595,38 @@ pub fn core_state() -> LinkState {
     link().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Stops the running core, whatever its build — its sessions quit and resume
-/// in the new one — and starts one of this build. `revision`: that of the
-/// state the restart was offered on (the native window's banner); nothing
-/// happens once the link has moved on from it, as a core that came back
-/// meanwhile is not one to stop. The page passes none.
+/// Stops the core this window met last, whatever its build — its sessions quit
+/// and resume in the new one — and starts one of this build. `revision`: that
+/// of the state the restart was offered on (the native window's banner);
+/// nothing happens once the link has moved on from it, as a core that came
+/// back meanwhile is not one to stop. The page passes none.
+///
+/// That core alone: the person was asked about it, and told what ends with it.
+/// With it gone already, nothing is stopped, and another found in its place is
+/// attached to, or shown as it is (`meet`).
 ///
 /// Nor while an install holds the core (`hold_for_install`): the installer is
 /// to replace the one the sessions were stopped in. Once the window is up,
 /// every replacement of the core this side starts comes through here
 /// (`start` runs once, at setup; `rejoin` goes back to the same core).
 pub fn core_restart(revision: Option<u64>) {
-    if !admit_restart(revision) {
-        return;
-    }
+    let Some(Restart { core }) = admit_restart(revision) else { return };
     std::thread::spawn(|| {
         // The page's calls wait for the new core rather than fail meanwhile.
         set(LinkState { state: "starting", ..Default::default() });
-        let refused = shut_down().err();
-        connect(refused);
+        let_go();
+        let refused = core.zip(discover().filter(Found::running)).and_then(|(core, found)| {
+            let why = stop_found(&found, Some(&core)).err()?;
+            Some(Refused { core, why })
+        });
+        connect(refused, false);
     });
+}
+
+/// A restart let through (`admit_restart`).
+struct Restart {
+    /// The core it is for: the last one met by the state it was asked in.
+    core: Option<CoreId>,
 }
 
 /// Whether a restart asked for state `revision` goes ahead (`core_restart`):
@@ -1513,12 +1634,13 @@ pub fn core_restart(revision: Option<u64>) {
 /// holds the core. Decided under the link's lock, which a hold is taken
 /// under too, and the hold's: a restart admitted first is seen by the
 /// install's check (`CoreHold::check`), one asked after the hold is refused.
-fn admit_restart(revision: Option<u64>) -> bool {
+/// Which core it is for is read there as well.
+fn admit_restart(revision: Option<u64>) -> Option<Restart> {
     let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     let link = link().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(asked) = revision.filter(|&r| r != link.revision) {
         crate::log::info("core", &format!("a restart asked for state {asked} is not done: the link is at state {} now", link.revision));
-        return false;
+        return None;
     }
     // Not waited for: the hold's lock is kept while an installer starts
     // (`Checked`), which may wait on a UAC prompt, and the link's lock is
@@ -1528,15 +1650,16 @@ fn admit_restart(revision: Option<u64>) -> bool {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             crate::log::warn("core", "a restart is not done while an update's installer is starting");
-            return false;
+            return None;
         }
     };
     if let Some(core) = held.as_ref() {
         crate::log::warn("core", &format!("a restart is not done while an update is being installed for core pid {}", core.pid));
-        return false;
+        return None;
     }
     // Under both locks, so no state and no hold comes between the checks and this.
-    !RESTARTING.swap(true, Ordering::SeqCst)
+    let core = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|k| k.core.clone());
+    (!RESTARTING.swap(true, Ordering::SeqCst)).then_some(Restart { core })
 }
 
 /// The core an install is for, from the install's admission until its
@@ -1718,7 +1841,7 @@ pub(crate) mod test_link {
         /// A restart asked for the state current now: what `core_restart`
         /// decides, with no thread started.
         pub(crate) fn restart(&self) -> bool {
-            admit_restart(None)
+            admit_restart(None).is_some()
         }
 
         /// The restart admitted is over (`connect` lets go of it).
@@ -1737,6 +1860,7 @@ pub(crate) mod test_link {
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         RESTARTING.store(false, Ordering::SeqCst);
         *HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1744,6 +1868,20 @@ pub(crate) mod test_link {
 mod tests {
     use super::test_link::{core_id, TestLink};
     use super::*;
+
+    /// A core that ends while the window is open is waited for: a process
+    /// nobody has waited for still answers to its pid.
+    #[cfg(unix)]
+    #[test]
+    fn a_core_that_ends_leaves_no_zombie() {
+        let pid = spawn_reaped(std::process::Command::new("true")).unwrap() as libc::pid_t;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only asks whether the pid is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < deadline, "the core's process was left unreaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn a_native_read_before_startup_waits_for_the_first_connection() {
@@ -1805,6 +1943,104 @@ mod tests {
         let send = || core_send("write_session".into(), serde_json::json!({"id":"same-chat","data":"input"}));
         assert_eq!(for_native_attachment(Some(originating), send).unwrap_err(), "the core attachment changed");
         assert!(for_native_attachment(Some(native_connection()), send).is_ok());
+    }
+
+    /// The reason goes with the core that gave it, once. An elevated one has
+    /// it as `error`, as one of another build does, not what is said anyway.
+    #[test]
+    fn a_refused_restart_is_told_with_the_core_that_refused_alone() {
+        let core = |pid: u32| met(pid, 0);
+        let refused = || Some(Refused { core: identity(&core(7)), why: "busy".into() });
+        let mut once = refused();
+        assert_eq!(refused_by(&mut once, &core(7)).as_deref(), Some("busy"));
+        assert_eq!(refused_by(&mut once, &core(7)), None);
+        assert_eq!(refused_by(&mut refused(), &core(8)), None, "another core came up since");
+        assert_eq!(refused_by(&mut refused(), &met(7, 1)), None, "another took its pid since");
+
+        let stays = elevated(Some(core(7)), "started as administrator".into(), &mut refused());
+        assert_eq!((stays.state, stays.error.as_deref()), ("elevated", Some("busy")));
+        assert_eq!(elevated(Some(core(8)), "started as administrator".into(), &mut refused()).error, None);
+        assert_eq!(elevated(Some(core(7)), "started as administrator".into(), &mut None).error, None);
+        assert_eq!(elevated(None, "started as administrator".into(), &mut None).error.as_deref(), Some("started as administrator"));
+    }
+
+    /// What a core of `pid` started at `started` says of itself.
+    fn met(pid: u32, started: u64) -> Welcome {
+        serde_json::from_value(json!({
+            "pid": pid, "version": "0.0.0", "build": "b", "fingerprint": "f", "started": started, "sessions": 2
+        }))
+        .unwrap()
+    }
+
+    /// A restart is for the core the window met last, by the state it is
+    /// asked in, with the link down as well.
+    #[test]
+    fn a_restart_is_for_the_core_met_last() {
+        let link = TestLink::new();
+        assert!(admit_restart(None).is_some_and(|r| r.core.is_none()), "none met yet");
+        RESTARTING.store(false, Ordering::SeqCst);
+        link.state(Some(met(7, 1)));
+        link.state(Some(met(8, 2)));
+        link.state(None);
+        let restart = admit_restart(Some(core_state().revision)).expect("the state is current");
+        assert_eq!(restart.core, Some(identity(&met(8, 2))));
+    }
+
+    /// The core that is there by then is stopped only if it is the one asked
+    /// about: one started since hears a hello and nothing else.
+    #[test]
+    fn a_restart_stops_the_core_it_is_for_and_no_other() {
+        let asked = |pid, started| CoreId { pid, started, build: "f6d9636".into() };
+        for (only, heard) in [
+            (Some(asked(1, 0)), &["hello", "shutdown"][..]),
+            (Some(asked(2, 0)), &["hello"]),
+            (Some(asked(1, 5)), &["hello"]),
+            (None, &["hello", "shutdown"]),
+        ] {
+            let old = v1::tests::old_core(2);
+            assert_eq!(stop_found(&Found::V1(old.found.clone()), only.as_ref()), Ok(()));
+            assert_eq!(*old.heard.lock().unwrap(), heard, "{only:?}");
+        }
+        // One that lets nobody in: a refusal of the core asked about alone.
+        let silent = v1::tests::old_core(2);
+        let me = std::process::id();
+        let found = Found::V1(ipc::LegacyDiscovery { pid: me, token: "another".into(), ..silent.found.clone() });
+        assert!(stop_found(&found, Some(&asked(me, 0))).is_err());
+        assert_eq!(stop_found(&found, Some(&asked(me + 1, 0))), Ok(()));
+    }
+
+    /// What a restart meets after its stop is never stopped too, idle or not:
+    /// it is shown for the person to decide on.
+    #[test]
+    fn a_core_met_after_a_restart_is_shown_and_not_stopped() {
+        let other = v1::tests::old_core(0);
+        let found = Found::V1(other.found.clone());
+        assert!(matches!(meet(&found, false, false), Met::Done(Attached::Foreign(_))));
+        assert!(matches!(meet(&found, true, false), Met::Done(Attached::Elevated { core: Some(_), .. })));
+        assert_eq!(*other.heard.lock().unwrap(), ["hello", "hello"]);
+    }
+
+    /// The link says that the last core has exited only where the system does:
+    /// not while its process runs, nor where nothing is known of it.
+    #[test]
+    fn a_core_down_is_gone_only_once_its_process_is() {
+        let link = TestLink::new();
+        link.state(None);
+        assert!(!core_state().gone, "none met yet");
+        link.state(Some(met(std::process::id(), 1)));
+        link.state(None);
+        assert!(!core_state().gone, "its process runs");
+        let process = |at: fn(u64) -> Option<u64>| {
+            let mut known = KNOWN.lock().unwrap();
+            let known = known.as_mut().unwrap();
+            known.process = at(known.process.expect("its own start"));
+        };
+        process(|started| Some(started + 1));
+        link.state(None);
+        assert!(core_state().gone, "the pid is another's now");
+        process(|_| None);
+        link.state(None);
+        assert!(!core_state().gone, "its start was never read");
     }
 
     /// Every state set is numbered after the one before it, and a restart
@@ -2236,7 +2472,7 @@ mod tests {
             proto: ipc::PROTO,
             endpoint,
         });
-        let result = after_launch(&found, false);
+        let result = after_launch(&found, false, true);
         drop(server.join().unwrap());
         result
     }
@@ -2461,13 +2697,13 @@ mod tests {
     #[test]
     fn a_protocol_1_core_hears_a_hello_and_a_shutdown_and_nothing_else() {
         let idle = v1::tests::old_core(0);
-        assert!(matches!(meet(&Found::V1(idle.found.clone()), false), Met::Replaced));
+        assert!(matches!(meet(&Found::V1(idle.found.clone()), false, true), Met::Replaced));
         assert_eq!(*idle.heard.lock().unwrap(), ["hello", "shutdown"]);
         let hello = idle.hello.lock().unwrap().clone().expect("a hello with the token");
         assert_eq!((hello["proto"].as_u64(), hello["role"].as_str()), (Some(1), Some("ui")));
 
         let busy = v1::tests::old_core(2);
-        match meet(&Found::V1(busy.found.clone()), false) {
+        match meet(&Found::V1(busy.found.clone()), false, true) {
             Met::Done(Attached::Foreign(core)) => assert_eq!((core.sessions, core.version.as_str()), (2, "0.11.0")),
             _ => panic!("a protocol-1 core with sessions is left for the person"),
         }

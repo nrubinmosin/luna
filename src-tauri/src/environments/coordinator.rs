@@ -546,7 +546,7 @@ pub(crate) fn record_lifecycle<T>(
     if removal {
         save(None);
     }
-    let result = run().map_err(super::control::in_words);
+    let result = run().map_err(super::said::in_words);
     if matches!(action, Action::Stop | Action::Remove) {
         // One refused as work runs changed nothing, and holds no longer than
         // that work: the window that asked says it for as long.
@@ -565,8 +565,12 @@ const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 enum Kind<'a> {
-    /// Stop, Remove, Forget: a busy target refuses at once.
+    /// Stop, Forget: a busy target refuses at once.
     Immediate,
+    /// Remove: as those, and also while its Library is on its way there. The
+    /// removal saves the edits made in it, which a delivery cut in two would
+    /// not let it do.
+    Removal,
     /// Refused at once as well, but the guest's core needs a moment to
     /// answer, so failed contact is expected as after a replacement.
     Start,
@@ -578,10 +582,10 @@ enum Kind<'a> {
 
 impl Kind<'_> {
     fn of(action: Action) -> Self {
-        if action == Action::Start {
-            Self::Start
-        } else {
-            Self::Immediate
+        match action {
+            Action::Start => Self::Start,
+            Action::Remove => Self::Removal,
+            Action::Stop | Action::Forget => Self::Immediate,
         }
     }
 }
@@ -668,12 +672,18 @@ fn maintain_alone<T>(
             }
         }
     }
-    let clear = Clear { id, returning: !matches!(kind, Kind::Immediate), succeeded: false.into() };
+    let clear = Clear { id, returning: !matches!(kind, Kind::Immediate | Kind::Removal), succeeded: false.into() };
     if clear.returning {
         super::monitor::returning(id);
     }
     super::monitor::begin_maintenance(id);
-    let result = run(target);
+    let removal = matches!(kind, Kind::Removal);
+    let settled = super::monitor::settle_for_maintenance(id, !removal);
+    if removal && !settled {
+        return Err(super::update::LIBRARY.into());
+    }
+    // The others go on to the seal, which the guest gives once it is through.
+    let result = run(target).map_err(|why| if settled { why } else { super::said::over_the_library(&why) });
     clear.succeeded.set(result.is_ok());
     result
 }
@@ -1212,8 +1222,18 @@ fn create(name: EnvironmentName, work: &work::Operation) -> Result<super::Enviro
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// `run` as the window's `action` on the environment.
+    pub(in crate::environments) fn maintained(
+        root: &std::path::Path,
+        id: &EnvironmentId,
+        action: Action,
+        run: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        maintain(root, id, Kind::of(action), |_| run())
+    }
 
     thread_local! {
         /// What `maintain` runs in place of `clean_images`.

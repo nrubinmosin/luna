@@ -91,13 +91,13 @@ pub(crate) fn cut(text: &str, room: usize, rest: &str) -> String {
 const NO_FILE: &str = "no file could be written for them";
 
 /// `text` whole in a file the session `reader` can open, by its path.
-pub(crate) fn kept(reader: Reader, name: &str, text: &str) -> Option<String> {
+fn kept(reader: Reader, name: &str, text: &str) -> Option<String> {
     crate::agents::note_file(reader, name, text).map(|path| path.to_string_lossy().into_owned())
 }
 
-/// `cut`, with the whole of it in a file, or `without` one where it says.
-fn cut_to_file(reader: Reader, name: &str, text: &str, room: usize, without: &str) -> String {
-    cut(text, room, &kept(reader, name, text).map_or(without.into(), |path| format!("whole: {path}")))
+/// `cut`, with the whole of it in `file`, or `without` one where it says.
+fn cut_to(file: Option<String>, text: &str, room: usize, without: &str) -> String {
+    cut(text, room, &file.map_or(without.into(), |path| format!("whole: {path}")))
 }
 
 /// An error's text for `reader`, held to what is kept of one.
@@ -105,7 +105,7 @@ pub(super) fn error(reader: Reader, text: String) -> String {
     if of_text(&text) <= ERROR {
         text
     } else {
-        cut_to_file(reader, "error", &text, ERROR, NO_FILE)
+        cut_to(kept(reader, "error", &text), &text, ERROR, NO_FILE)
     }
 }
 
@@ -189,7 +189,8 @@ fn replies(reader: Reader, name: &str, answer: &mut Value) {
     for (((text, size), share), id) in texts.iter_mut().zip(&sizes).zip(shares(&sizes, room)).zip(ids) {
         if let Some(text) = text.as_mut().filter(|_| *size > share) {
             // Collected by now, so no notice brings it again.
-            *text = cut_to_file(reader, &id, text, share, &format!("{NO_FILE}: read luna_message_list with id {id}"));
+            let file = crate::agents::copy_file(reader, &id, text).map(|path| path.to_string_lossy().into_owned());
+            *text = cut_to(file, text, share, &format!("{NO_FILE}: read luna_message_list with id {id}"));
         }
     }
     put_back(answer, "reply", texts);

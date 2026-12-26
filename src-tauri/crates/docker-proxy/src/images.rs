@@ -5,6 +5,7 @@ use crate::{
     control::Control,
     deny,
     proxy::Config,
+    sweep::Cursor,
     wire::{Request, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -63,11 +64,18 @@ struct State {
     tags: BTreeMap<Tag, String>,
     #[serde(skip)]
     pending: BTreeSet<Tag>,
+    /// The names a running `sweep` may still retire. A reservation takes its
+    /// own out: what the engine said before it no longer counts.
+    #[serde(skip)]
+    doubted: BTreeSet<Tag>,
 }
 pub struct Images {
     engine: PathBuf,
     private: PathBuf,
     state: Mutex<State>,
+    /// The image store this process began on, until it finds another.
+    store: Mutex<Option<String>>,
+    asked: Cursor<Tag>,
     pub prefix: String,
     pub buffers: Arc<tokio::sync::Semaphore>,
 }
@@ -94,7 +102,15 @@ impl Images {
             return Err(io::Error::other("wrong image receipt environment"));
         }
         let prefix = format!("luna-{:032x}-", crate::control::random().map_err(|_| io::Error::other("randomness unavailable"))?);
-        Ok(Arc::new(Self { engine, private, state: Mutex::new(state), prefix, buffers: Arc::new(tokio::sync::Semaphore::new(4)) }))
+        Ok(Arc::new(Self {
+            engine,
+            private,
+            state: Mutex::new(state),
+            store: Mutex::default(),
+            asked: Cursor::default(),
+            prefix,
+            buffers: Arc::new(tokio::sync::Semaphore::new(4)),
+        }))
     }
     fn save(&self, state: &State) -> Result<()> {
         crate::proxy::save_file(&self.private, "images", state)
@@ -105,6 +121,30 @@ impl Images {
             (404, _) => Ok(None),
             _ => Err(Error::Engine),
         }
+    }
+    /// The storage driver, and whether it is a containerd snapshotter: the two
+    /// kinds of image store share some driver names.
+    fn current_store(&self) -> Result<String> {
+        let (200, info) = Response::json(&self.engine, "GET", "/info", &Value::Null)? else { return Err(Error::Engine) };
+        let driver = info["Driver"].as_str().filter(|driver| !driver.is_empty()).ok_or(Error::Engine)?;
+        let kind = info["DriverStatus"].as_array().into_iter().flatten().find(|row| row[0] == "driver-type");
+        Ok(format!("{driver} {}", kind.and_then(|row| row[1].as_str()).unwrap_or_default()))
+    }
+    /// For the start of the process, before the engine can have changed its
+    /// store. Without this no tag receipt is retired.
+    pub fn learn_store(&self) -> Result<()> {
+        *self.store.lock().unwrap() = Some(self.current_store()?);
+        Ok(())
+    }
+    /// Every tag is missing from a store it was not made on. An engine loads
+    /// only the containers of its own store, but with `live-restore` this
+    /// process can outlive the engine's restart on another one. From then on
+    /// the receipts can be of either store, so this never holds again.
+    fn same_store(&self) -> Result<()> {
+        let current = self.current_store()?;
+        let mut store = self.store.lock().unwrap();
+        store.take_if(|store| *store != current);
+        if store.is_some() { Ok(()) } else { Err(Error::Engine) }
     }
     pub fn reserve(self: &Arc<Self>, names: BTreeSet<Tag>) -> Result<Lease> {
         let mut state = self.state.lock().unwrap();
@@ -118,13 +158,75 @@ impl Images {
         if state.tags.len() + state.pending.iter().chain(&names).filter(|tag| !state.tags.contains_key(*tag)).count() > MAX_RECEIPTS {
             return deny("image receipt limit reached");
         }
+        state.doubted.retain(|name| !names.contains(name));
         state.pending.extend(names.iter().cloned());
         drop(state);
         let lease = Lease { images: self.clone(), names };
         lease.check()?;
         Ok(lease)
     }
+
+    /// Retires the receipts whose tag another client removed or gave to
+    /// another image. It takes the engine's whole list and then its answer
+    /// for that very name, both given after the last reservation of it and by
+    /// the image store the receipts are from. Any other outcome keeps the
+    /// receipt for a later pass.
+    pub fn sweep(&self) -> Result<()> {
+        let receipts = {
+            let mut state = self.state.lock().unwrap();
+            if state.tags.is_empty() {
+                return Ok(());
+            }
+            state.doubted = state.tags.keys().filter(|name| !state.pending.contains(name)).cloned().collect();
+            state.tags.clone()
+        };
+        let (200, list) = Response::json(&self.engine, "GET", "/images/json", &Value::Null)? else { return Err(Error::Engine) };
+        let live = listed(&list)?;
+        let absent: Vec<_> =
+            receipts.iter().filter(|(name, id)| !live.contains(&((*name).clone(), id.as_str()))).map(|(name, _)| name).collect();
+        if absent.is_empty() {
+            return Ok(());
+        }
+        self.same_store()?;
+        let (mut gone, outcome) = self.asked.ask(&absent, |name| Ok(self.inspect(&name.0)?.is_none_or(|v| v["Id"] != receipts[name])));
+        if gone.is_empty() {
+            return outcome;
+        }
+        // Again, for the answers since.
+        self.same_store()?;
+        let mut state = self.state.lock().unwrap();
+        gone.retain(|name| state.doubted.contains(*name));
+        if !gone.is_empty() {
+            for name in gone {
+                state.tags.remove(name);
+            }
+            self.save(&state)?;
+        }
+        outcome
+    }
 }
+
+/// Every tag in the engine's image list with the image it names. One row of
+/// another shape makes the whole list worthless as proof of an absence.
+fn listed(list: &Value) -> Result<BTreeSet<(Tag, &str)>> {
+    let mut live = BTreeSet::new();
+    for image in list.as_array().ok_or(Error::Engine)? {
+        let id = image["Id"].as_str().filter(|id| digest(id)).ok_or(Error::Engine)?;
+        match image.get("RepoTags").ok_or(Error::Engine)? {
+            Value::Null => (),
+            names => {
+                for name in names.as_array().ok_or(Error::Engine)? {
+                    // No receipt can hold a name that does not parse.
+                    if let Ok(name) = Tag::parse(name.as_str().ok_or(Error::Engine)?) {
+                        live.insert((name, id));
+                    }
+                }
+            }
+        }
+    }
+    Ok(live)
+}
+
 impl Lease {
     fn check(&self) -> Result<()> {
         for name in &self.names {

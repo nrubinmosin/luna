@@ -141,7 +141,17 @@ fn legacy_layout(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A stop refused without a core leaves its reason in the guest's log too.
 fn run_locked(data: &Path, mode: Option<super::update::Stop<'_>>) -> io::Result<()> {
+    let stop = mode.is_some();
+    look_or_stop(data, mode).inspect_err(|why| {
+        if stop {
+            crate::log::warn("environments", &format!("a stop was refused: {why}"));
+        }
+    })
+}
+
+fn look_or_stop(data: &Path, mode: Option<super::update::Stop<'_>>) -> io::Result<()> {
     let dir = crate::ipc::core_dir();
     let _seal = start_gate(&dir, false)?;
     let singleton = match inspect(data, &dir, mode.is_some()) {

@@ -25,7 +25,8 @@ struct W<'a> {
 }
 
 fn up() -> Value {
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1 }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1, ..Default::default() })
+        .unwrap()
 }
 
 /// The window over a host whose `window_state` answers `kept`, the core up,
@@ -1381,11 +1382,12 @@ fn a_legacy_active_id_never_switches_away_from_this_pc(cx: &mut TestAppContext) 
 fn replaced(revision: u64) -> Value {
     let mut core = demo::core();
     core.pid += revision as u32;
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() }).unwrap()
 }
 
 fn down(revision: u64) -> Value {
-    serde_json::to_value(CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision, ..Default::default() })
+        .unwrap()
 }
 
 impl W<'_> {
@@ -1812,6 +1814,9 @@ fn the_core_is_told_the_chats_names_and_boards(cx: &mut TestAppContext) {
     w.ws(|w, cx| w.rename("c-parser", "Parser, renamed", cx));
     assert_eq!(told(&w).len(), n + 1);
     assert_eq!(told(&w).last().unwrap()["names"]["c-parser"], json!("Parser, renamed"));
+    // Whose name the person gave, for the log: the CLIs' titles are not.
+    assert_eq!(last["given"], json!(["c-old"]));
+    assert_eq!(told(&w).last().unwrap()["given"], json!(["c-old", "c-parser"]));
     // A new core knows nothing the old one was told.
     w.core(replaced(5));
     assert_eq!(told(&w).len(), n + 2);
@@ -2861,6 +2866,18 @@ fn esc_and_a_digit_that_mean_nothing_go_on_to_the_terminal(cx: &mut TestAppConte
     assert_eq!(w.state().layout(), 2);
 }
 
+/// A pane that goes takes its output's route with it: a chat deleted has no
+/// output to come that would end it.
+#[gpui::test]
+fn a_deleted_chats_pane_leaves_no_output_route(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    assert!(w.host.routed("c-parser") && w.host.routed("c-codex"));
+    w.ws(|ws, cx| ws.remove_chat("c-codex", cx));
+    w.cx.run_until_parked();
+    assert!(!w.host.routed("c-codex"), "the closed pane's route is let go");
+    assert!(w.host.routed("c-parser"), "and no other");
+}
+
 #[gpui::test]
 fn new_chat_and_delete_go_to_their_seams(cx: &mut TestAppContext) {
     let mut w = chats(cx, 2);
@@ -3026,7 +3043,9 @@ mod clicks {
     fn sidebar_start_is_explicit_and_uses_the_coordinator_and_fresh_receipt(cx: &mut TestAppContext) {
         let mut w = chats(cx, 1);
         w.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
-        let stopped = serde_json::to_value(CoreState { state: LinkState::Stopped, core: None, error: None, revision: 1 }).unwrap();
+        let stopped =
+            serde_json::to_value(CoreState { state: LinkState::Stopped, core: None, error: None, revision: 1, ..Default::default() })
+                .unwrap();
         let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), stopped);
         let id = "b".repeat(32);
         let rows = json!({"revision":7,"available":true,"canCreate":true,"environments":[{"id":id,"name":"guest","fingerprint":"fp","status":"Stopped","containerId":"container"}]});
@@ -3057,7 +3076,14 @@ mod clicks {
     }
 
     fn mismatch(revision: u64) -> Value {
-        serde_json::to_value(CoreState { state: LinkState::Mismatch, core: None, error: Some("another core".into()), revision }).unwrap()
+        serde_json::to_value(CoreState {
+            state: LinkState::Mismatch,
+            core: None,
+            error: Some("another core".into()),
+            revision,
+            ..Default::default()
+        })
+        .unwrap()
     }
 
     /// The core runs, so the start did its work: that the window cannot use it
@@ -3065,7 +3091,9 @@ mod clicks {
     #[gpui::test]
     fn a_start_that_reached_a_core_of_another_version_did_not_fail(cx: &mut TestAppContext) {
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |_| {});
-        let stopped = |revision| serde_json::to_value(CoreState { state: LinkState::Stopped, core: None, error: None, revision }).unwrap();
+        let stopped = |revision| {
+            serde_json::to_value(CoreState { state: LinkState::Stopped, core: None, error: None, revision, ..Default::default() }).unwrap()
+        };
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), stopped(1));
         let target = guest.host.binding().target;
         let finish = |w: &mut W<'_>| {
@@ -3091,7 +3119,7 @@ mod clicks {
     fn a_start_whose_core_of_this_build_refused_keeps_its_error(cx: &mut TestAppContext) {
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |_| {});
         let refused = crate::dto::Core { refused: Some("elevated".into()), ..demo::core() };
-        let link = CoreState { state: LinkState::Mismatch, core: Some(refused), error: None, revision: 1 };
+        let link = CoreState { state: LinkState::Mismatch, core: Some(refused), error: None, revision: 1, ..Default::default() };
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), serde_json::to_value(link).unwrap());
         guest.workspace.update(w.cx, |ws, cx| ws.finish_start(Some("The guest core refused.".into()), cx));
         assert!(guest.workspace.read_with(w.cx, |ws, _| matches!(ws.environment_start, workspace::EnvironmentStart::Failed(_))));
@@ -3106,7 +3134,7 @@ mod clicks {
             let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
                 host.answer(panels_cmd::ENVIRONMENT_LIST, guest_rows(json!({})));
             });
-            let link = CoreState { state: LinkState::Mismatch, core: Some(core), error: None, revision: 1 };
+            let link = CoreState { state: LinkState::Mismatch, core: Some(core), error: None, revision: 1, ..Default::default() };
             attach_catalog(&mut w, &demo::chats_state(1, true), serde_json::to_value(link).unwrap());
             let id = "b".repeat(32);
             w.models.core.update(w.cx, |core, _| {
@@ -3185,6 +3213,54 @@ mod clicks {
         assert!(w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(guest_rows(json!({"offeredDigest":"new"})))));
         w.cx.run_until_parked();
         assert_eq!(asked(&w), 2, "an offer that arrived ends the asking");
+    }
+
+    /// The registry entry of an environment can change just after a rollback,
+    /// with no event of its own: the offer made for the old one goes, and the
+    /// person is not left without Update.
+    #[gpui::test]
+    fn the_panel_asks_again_for_an_offer_that_went_with_its_registry_entry(cx: &mut TestAppContext) {
+        let offered = |fingerprint: &str| guest_rows(json!({"fingerprint":fingerprint,"offeredDigest":"new"}));
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, offered("fp"));
+        });
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+        let target = guest.host.binding().target;
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+        w.cx.run_until_parked();
+        let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
+        assert_eq!(asked(&w), 1);
+        assert!(w.cx.debug_bounds("environment-update").is_some());
+        w.host.answer(panels_cmd::ENVIRONMENT_LIST, offered("after"));
+        w.mailbox.local(target.clone(), event::CORE_STATE, replaced(2));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "the entry is another, so the offer is asked for again");
+        assert!(w.cx.debug_bounds("environment-update").is_some());
+        w.mailbox.local(target, event::CORE_STATE, replaced(3));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "once per entry, never a loop");
+    }
+
+    #[gpui::test]
+    fn an_offer_for_a_newer_registry_entry_has_the_row_read_again(cx: &mut TestAppContext) {
+        let offered = |fingerprint: &str| guest_rows(json!({"fingerprint":fingerprint,"offeredDigest":"new"}));
+        let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, offered("fp"));
+            host.defer(panels_cmd::ENVIRONMENT_LIST);
+        });
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+        w.cx.run_until_parked();
+        let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
+        while asked(&w) == 0 {
+            assert!(w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(guest_rows(json!({})))));
+            w.cx.run_until_parked();
+        }
+        // The entry changed between the row's status and the offer.
+        while w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(offered("after"))) {
+            w.cx.run_until_parked();
+        }
+        assert_eq!(asked(&w), 2);
+        assert!(w.cx.debug_bounds("environment-update").is_some());
     }
 
     #[gpui::test]
@@ -4491,8 +4567,10 @@ fn a_window_coming_to_a_core_mid_removal_asks_what_it_removes(cx: &mut TestAppCo
     let text = w.notice_of("removing").expect("shown from the answer, no event heard");
     assert!(text.contains("\"fix the build\""), "{text}");
 
-    let up_at =
-        |revision: u64| serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision }).unwrap();
+    let up_at = |revision: u64| {
+        serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision, ..Default::default() })
+            .unwrap()
+    };
     w.core(down(2));
     assert_eq!(w.notice_of("removing"), None, "gone with its core");
     w.host.defer(cmd::WORKTREE_REMOVALS);

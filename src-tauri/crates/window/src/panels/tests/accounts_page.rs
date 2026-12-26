@@ -697,6 +697,30 @@ fn a_page_says_why_a_sign_in_ended_and_what_could_not_be_read(cx: &mut TestAppCo
     assert!(!there(&mut f, "accounts-limits") && there(&mut f, "accounts-signin-ended"));
 }
 
+/// A core's numbers that are no instant leave the time out of a page that is
+/// drawn all the same.
+#[gpui::test]
+fn a_page_draws_whatever_numbers_its_times_are(cx: &mut TestAppContext) {
+    for number in [json!(f64::MAX), json!(f64::MIN), json!(i64::MAX), json!(i64::MIN), json!(jiff::Timestamp::MAX.as_millisecond() + 1)] {
+        let mut accounts = demo::accounts();
+        accounts[0]["blocked"] = json!({ "reason": "Verify your identity.", "lastSeenAtMs": number.as_i64().unwrap_or(i64::MAX) });
+        let mut f = open_as(cx, |host| {
+            host.answer(cmd::LIST_ACCOUNTS, accounts);
+            let number = number.clone();
+            host.respond(cmd::ACCOUNT_LIMITS, move |args| {
+                let home = args["accountPath"].as_str().is_some_and(|path| path.ends_with("home"));
+                json!({ "signedIn": !home, "fetchedAtMs": number, "refreshError": home.then_some("sign-in expired — log in again") })
+            });
+        });
+        f.accounts();
+        wide(&mut f);
+        press(&mut f, "accounts-row-0-0");
+        assert!(there(&mut f, "accounts-limits") && there(&mut f, "accounts-signin"), "{number}: the line with the last refusal");
+        press(&mut f, "accounts-row-0-1");
+        assert!(there(&mut f, "accounts-signin-ended"), "{number}");
+    }
+}
+
 /// Esc closes the window drawn on top: a question that came over the form
 /// goes before it.
 #[gpui::test]

@@ -1162,7 +1162,7 @@ $signed.Add($Dir)
     $unicodeKey = & $fixture 'tauri-unicode.key'
     $unicodePub = & $fixture 'tauri-unicode.key.pub'
     $unicodePassword = "L`u{FC}na `u{2014} `u{43A}`u{43B}`u{44E}`u{447} `u{1F511} fixture"
-    # What the release's signing made with tauri.key over setup.bin as
+    # What the release's signing made with tauri.key over setup.txt as
     # Luna_0.20.0_x64-setup.exe for 0.20.0 and the core 0123456789abcdef,
     # dated $signedAt; and the signature tauri-plugin-updater 2.14.1 itself
     # took, made with the same key and date by minisign's signer, which hedges
@@ -1171,12 +1171,12 @@ $signed.Add($Dir)
     $pluginSig = & $fixture 'release-0.20.0.sig'
     $signedAt = { [DateTimeOffset]::FromUnixTimeSeconds(1795158621) }
     $openssl = Get-OpenSsl -ForKey
-    # setup.bin under the name a release gives its installer, in a folder of its own.
+    # setup.txt under the name a release gives its installer, in a folder of its own.
     $setupCopy = {
         param([string]$Name)
         $dir = New-Item -ItemType Directory -Force (Join-Path $work $Name)
         $path = Join-Path $dir 'Luna_0.20.0_x64-setup.exe'
-        Copy-Item -LiteralPath (Join-Path $fixtures 'setup.bin') -Destination $path
+        Copy-Item -LiteralPath (Join-Path $fixtures 'setup.txt') -Destination $path
         $path
     }
 
@@ -1358,13 +1358,13 @@ $signed.Add($Dir)
 
     Check 'a signature RFC 8032 does not make for the key is not used, valid or not' {
         $key = Read-UpdaterSecretKey $openssl (Get-Content -LiteralPath $fixtureKey -Raw) ''
-        $hash = Invoke-OpenSsl $openssl 'hashing' @('dgst', '-blake2b512', '-binary', (Join-Path $fixtures 'setup.bin'))
+        $hash = Invoke-OpenSsl $openssl 'hashing' @('dgst', '-blake2b512', '-binary', (Join-Path $fixtures 'setup.txt'))
         $sig = { param($s) [byte[]]([Convert]::FromBase64String(([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($s)) -split "`n")[1])[10..73]) }
         Assert-Rfc8032Signature $key.Seed $key.Public $hash (& $sig $openSslSig)
         # minisign's signature with this key over this installer verifies, but
         # its nonce is minisign's own choice: what a signer leaking its key
         # would make looks just like it.
-        Assert-UpdaterSignatureVerifies (Join-Path $fixtures 'setup.bin') $pluginSig $fixturePub
+        Assert-UpdaterSignatureVerifies (Join-Path $fixtures 'setup.txt') $pluginSig $fixturePub
         Assert-Throws { Assert-Rfc8032Signature $key.Seed $key.Public $hash (& $sig $pluginSig) } 'not the one RFC 8032 makes'
         $bent = & $sig $openSslSig
         $bent[40] = $bent[40] -bxor 1
@@ -1411,7 +1411,7 @@ $signed.Add($Dir)
     }
 
     Check 'OpenSSL verifies a signature, and refuses other bytes, another comment or key' {
-        $setup = Join-Path $fixtures 'setup.bin'
+        $setup = Join-Path $fixtures 'setup.txt'
         Assert-UpdaterSignatureVerifies $setup $openSslSig $fixturePub
         # The Tauri CLI's own signature, by another key, verifies the same way.
         Assert-UpdaterSignatureVerifies $setup (& $fixture 'setup.bin.sig') (& $fixture 'key.pub')
@@ -1430,7 +1430,7 @@ $signed.Add($Dir)
 
     # A tree as the sign job checks it out, its updater.json holding the
     # fixture key's public half (or $Pubkey), and a bundle as the build leaves
-    # it, setup.bin its installer.
+    # it, setup.txt its installer.
     $signFixture = {
         param([string]$Name, [string]$Pubkey = $fixturePub)
         $root = Join-Path $work $Name
@@ -1438,7 +1438,7 @@ $signed.Add($Dir)
         $source = Read-UpdaterSource
         [ordered]@{ endpoint = $source.Endpoint; pubkey = $Pubkey } | ConvertTo-Json | Set-Content (Join-Path $root $UpdaterSource)
         $bundle = New-Item -ItemType Directory -Force (Join-Path $root 'bundle')
-        Copy-Item -LiteralPath (Join-Path $fixtures 'setup.bin') -Destination (Join-Path $bundle 'Luna_0.20.0_x64-setup.exe')
+        Copy-Item -LiteralPath (Join-Path $fixtures 'setup.txt') -Destination (Join-Path $bundle 'Luna_0.20.0_x64-setup.exe')
         # Same fixed x86-64 ELF header as artifact.rs's signature tests.
         $elf = [byte[]]::new(64)
         [array]::Copy([byte[]](127, 69, 76, 70, 2, 1, 1), $elf, 7)

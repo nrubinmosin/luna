@@ -262,7 +262,7 @@ pub(crate) fn kill_tree(pid: Option<u32>) {
     // No one call does it here: the CLIs start each tool command in a session of
     // its own, out of the CLI's group and with children of its own.
     #[cfg(unix)]
-    crate::keeper::end_tree(pid);
+    crate::keeper::end_tree(pid, None);
     #[cfg(not(any(windows, unix)))]
     let _ = pid;
 }
@@ -389,7 +389,14 @@ fn removing(s: &Session) -> bool {
 /// with git: a deleted chat's Claude Code past its grace with one running is
 /// still at its worktree, whatever its output says, or a version words it.
 fn git_under(s: &Session) -> bool {
-    crate::procs::listed(s.job.as_deref(), s.pid).is_some_and(|all| all.iter().any(|(_, name)| is_git(name)))
+    let job = {
+        let mut child = s.child.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        child.job()
+    };
+    crate::procs::listed(job.as_deref(), s.pid).is_some_and(|all| all.iter().any(|(_, name)| is_git(name)))
 }
 
 fn is_git(name: &str) -> bool {
@@ -434,11 +441,11 @@ enum Left {
 ///
 /// Blocks for up to `grace`, longer only while a deleted chat's Claude Code
 /// still runs git (`ask_by_keys`): callers run it off the main thread.
-fn shut_down(mut s: Session, grace: std::time::Duration, quit: Quit) -> Left {
+fn shut_down(s: Session, grace: std::time::Duration, quit: Quit) -> Left {
     // A guest login must not stay usable through a grace period after
     // its window goes away. It has no chat or worktree to preserve.
     if s.login_owner.is_some() {
-        take_down(&mut s);
+        take_down(&s);
         return Left::Gone;
     }
     let exited = || s.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().map(|status| status.is_some()).unwrap_or(true);
@@ -472,38 +479,14 @@ fn shut_down(mut s: Session, grace: std::time::Duration, quit: Quit) -> Left {
     if !exited() {
         crate::log::warn("pty", &format!("pid {:?} did not quit when asked within {grace:?}; killing it", s.pid));
     }
-    take_down(&mut s);
+    take_down(&s);
     Left::Gone
 }
 
 /// What follows a CLI's end, or ends it: its own children (shells, MCP
 /// servers), which do not follow it out, and it with them where it still runs.
-fn take_down(s: &mut Session) {
-    // On Windows the session holds the process's handle until it is dropped,
-    // so its pid is nobody else's yet and a taskkill on it is a no-op at
-    // worst.
-    #[cfg(windows)]
-    {
-        kill_tree(s.pid);
-        let _ = s.killer.kill();
-    }
-    // Off Windows a reaped pid may be another process's already, another child
-    // of the core's among them, which both the tree walk and the killer (a
-    // signal to the pid by number) would take for this one. Every reap of the
-    // CLI goes through its lock (`try_wait`: here, the reader's watch, the
-    // exit's code), so the check and the signals are one step under it: a
-    // process found unreaped stays unreaped, its pid its own, until they are
-    // sent. One reaped already is past signaling; what it left goes by the
-    // session's job (`end_leftovers`).
-    #[cfg(not(windows))]
-    {
-        let child = Arc::clone(&s.child);
-        let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(child.try_wait(), Ok(None)) {
-            kill_tree(s.pid);
-            let _ = s.killer.kill();
-        }
-    }
+fn take_down(s: &Session) {
+    s.child.lock().unwrap_or_else(|e| e.into_inner()).end();
     end_leftovers(s);
 }
 
@@ -616,13 +599,7 @@ fn see_removal_out(id: &str, s: Session, counted: Outside, then: Box<dyn FnOnce(
 }
 
 /// `see_removal_out`, said in the log as overdue past `within`.
-fn see_removal_out_within(
-    id: &str,
-    mut s: Session,
-    counted: Outside,
-    then: Box<dyn FnOnce(Option<u32>) + Send>,
-    within: std::time::Duration,
-) {
+fn see_removal_out_within(id: &str, s: Session, counted: Outside, then: Box<dyn FnOnce(Option<u32>) + Send>, within: std::time::Duration) {
     counted.removing();
     let who = crate::agents::label(id);
     crate::log::info("pty", &format!("{who}: pid {:?} is removing its worktree; let finish, waited for up to {within:?}", s.pid));
@@ -644,7 +621,7 @@ fn see_removal_out_within(
         }
         let exit = code(&s).ok().flatten();
         crate::log::info("pty", &format!("{who}: through removing its worktree, code {exit:?}"));
-        take_down(&mut s);
+        take_down(&s);
         // Its pseudoconsole closed, as `shut_down` returning closes it, so
         // the reader that `then` may wait for is through.
         drop(s);
@@ -662,8 +639,8 @@ pub(super) fn end_leftovers(s: &Session) {
         // An uncertain exit gives us no reason to run another sweep.
         return;
     }
-    if let Some(job) = &s.job {
-        let ended = crate::procs::end_leftovers(job, s.pid);
+    if let Some(job) = child.job() {
+        let ended = crate::procs::end_leftovers(&job, s.pid);
         if !ended.is_empty() {
             crate::log::info("pty", &format!("pid {:?}: ended what it left running: {}", s.pid, ended.join(", ")));
         }
@@ -873,12 +850,11 @@ fn update_stop<S>(
     stop: impl FnOnce(S) -> usize,
 ) -> Result<usize, String> {
     if let Some(why) = pending_refusal(pending()) {
-        crate::log::warn("update", &format!("the sessions' stop is refused: {why}"));
-        return Err(why);
+        return Err(why("the sessions' stop is refused"));
     }
     let stopped = stopped_for_update(asker, call_offs, launch_wait, confirmed, look, stop)?;
     if let Some(why) = pending_refusal(pending()) {
-        crate::log::warn("update", &format!("called off after the sessions' stop: {why}"));
+        let why = why("called off after the sessions' stop");
         update_called_off();
         return Err(why);
     }
@@ -888,30 +864,36 @@ fn update_stop<S>(
 /// What an update's stop is refused with while anything is out of the map
 /// and not through (`pending`, `PtyManager::pending`), naming the chats:
 /// Claude Code removing a worktree, or a session still being asked to quit.
-/// The window shows it, beside the notice of a removal.
-fn pending_refusal(pending: Vec<super::Pending>) -> Option<String> {
+/// The window shows it, beside the notice of a removal; given what came of it,
+/// it goes to the log too, there by the names the log may have (`agents::label`).
+fn pending_refusal(pending: Vec<super::Pending>) -> Option<impl FnOnce(&str) -> String> {
     if pending.is_empty() {
         return None;
     }
-    let names = |removing: bool| {
-        let mut out: Vec<String> = pending
-            .iter()
-            .filter(|p| p.removing == removing)
-            .map(|p| p.name.clone().or_else(|| crate::agents::chat_name(&p.id)).map_or_else(|| p.id.clone(), |n| format!("\"{n}\"")))
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+    let refusal = |name: &dyn Fn(&super::Pending) -> String| {
+        let names = |removing: bool| {
+            let mut out: Vec<String> = pending.iter().filter(|p| p.removing == removing).map(name).collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        let (removing, asked) = (names(true), names(false));
+        let mut why = Vec::new();
+        if !removing.is_empty() {
+            why.push(format!("Claude Code to finish removing the worktree of {}", removing.join(", ")));
+        }
+        if !asked.is_empty() {
+            why.push(format!("{} to finish quitting, which may remove a worktree", asked.join(", ")));
+        }
+        format!("the update waits for {}: install it once that is done", why.join(", and for "))
     };
-    let (removing, asked) = (names(true), names(false));
-    let mut why = Vec::new();
-    if !removing.is_empty() {
-        why.push(format!("Claude Code to finish removing the worktree of {}", removing.join(", ")));
-    }
-    if !asked.is_empty() {
-        why.push(format!("{} to finish quitting, which may remove a worktree", asked.join(", ")));
-    }
-    Some(format!("the update waits for {}: install it once that is done", why.join(", and for ")))
+    let logged = refusal(&|p| crate::agents::label(&p.id));
+    let told =
+        refusal(&|p| p.name.clone().or_else(|| crate::agents::chat_name(&p.id)).map_or_else(|| p.id.clone(), |n| format!("\"{n}\"")));
+    Some(move |outcome: &str| {
+        crate::log::warn("update", &format!("{outcome}: {logged}"));
+        told
+    })
 }
 
 /// What an update's stop is refused with where it would stop a session the
@@ -1597,7 +1579,6 @@ pub(super) mod tests {
             skills_unhidden: 0,
             reader_end,
             input_tx: Arc::new(input_tx),
-            killer: child.clone_killer(),
             child: Arc::new(Mutex::new(ChatExit::new(child, id, None, false))),
             scrollback: Arc::new(Mutex::new(super::super::screen::Scrollback::with_capacity(0))),
             drawn: Arc::new(Mutex::new(super::super::screen::Drawn::default())),
@@ -1614,7 +1595,6 @@ pub(super) mod tests {
             // The account the tests' starts ask for (`start`).
             account_path: "acc".into(),
             account_dir: None,
-            job: None,
             size: Arc::new(Mutex::new((30, 100))),
             typed_ms: Arc::new(AtomicU64::new(0)),
             draft: Arc::new(AtomicU64::new(0)),
@@ -2248,10 +2228,9 @@ pub(super) mod tests {
         assert_eq!(orphan_of(probe(Provider::Claude), 4, meta(""), None).cwd, "/repo");
     }
 
-    /// A CLI that took itself off and was reaped is past signaling: off
-    /// Windows its pid may be another process's by then, so neither the tree
-    /// walk nor the killer is sent to it. On Windows the session's handle
-    /// keeps its pid its own, and the killer still goes.
+    /// A CLI that took itself off and was reaped is past signaling: its pid
+    /// may be another process's by then, so neither the tree walk nor the
+    /// killer is sent to it.
     #[test]
     fn a_reaped_cli_is_not_signaled_by_its_pid() {
         #[derive(Debug)]
@@ -2286,12 +2265,28 @@ pub(super) mod tests {
         let (mut session, quit) = fake_session_built("or-reaped", &dir.to_string_lossy(), true, None, Box::new(|_, _, _| {}));
         let signaled = Arc::new(AtomicBool::new(false));
         let child = Reaped { signaled: Arc::clone(&signaled) };
-        session.killer = portable_pty::ChildKiller::clone_killer(&child);
         session.child = Arc::new(Mutex::new(ChatExit::new(Box::new(child), "or-reaped", None, false)));
         assert!(matches!(shut_down(session, Duration::from_millis(50), Quit::Exit), Left::Gone));
-        assert_eq!(signaled.load(Ordering::SeqCst), cfg!(windows));
+        assert!(!signaled.load(Ordering::SeqCst));
         quit.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start that fails leaves nothing under its id, wherever it fails.
+    #[test]
+    fn a_failed_start_gives_its_number_back() {
+        let numbered = |id: &str| manager().generations.lock().unwrap().contains_key(id);
+        capture::expect("or-unbuilt");
+        let refused = crate::runtime::block_on(spawn(None, "or-unbuilt".into(), "acc", None, None, || Err("no launch".into())));
+        assert_eq!(refused.err().as_deref(), Some("no launch"));
+        assert!(!numbered("or-unbuilt"));
+        // A start of the same id since keeps its own.
+        let first = manager().next_generation("or-renumbered");
+        let second = manager().next_generation("or-renumbered");
+        manager().unnumber("or-renumbered", first);
+        assert!(numbered("or-renumbered"));
+        manager().unnumber("or-renumbered", second);
+        assert!(!numbered("or-renumbered"));
     }
 
     /// Who is asked how (issue #137): Claude Code stopped by Luna (Quit, an
@@ -3020,6 +3015,7 @@ pub(super) mod tests {
         let launching = crate::starts::launching(id).expect("open");
         let (session, asked) = a_pane(id);
         assert_eq!(update_stop_confirmed(id, Duration::from_millis(10), &[id.to_owned()]), Err(UNCONFIRMED.to_owned()));
+        assert!(luna_window::panels::refusal(UNCONFIRMED), "the window knows it by its words");
         assert!(crate::starts::open(id), "the gate is open again");
         assert!(!crate::agents::chats_frozen() && !crate::agents::stopped_for_update(), "the update is off");
         assert_eq!(manager().register(id, &launching, session), Ok(()));

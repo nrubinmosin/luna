@@ -252,8 +252,12 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     }
 
     /// Hands `session`'s output (`event::PTY_OUTPUT`) to `sink` from now on,
-    /// in place of any sink before; None lets it go.
-    fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>);
+    /// in place of any sink before.
+    fn route_output(&self, session: &str, sink: Arc<dyn OutputSink>);
+
+    /// Lets `session`'s route go while it still leads to `sink`, so that a
+    /// pane that goes never takes the route a later one has taken.
+    fn unroute_output(&self, session: &str, sink: &Arc<dyn OutputSink>);
 }
 
 pub(crate) trait CommandSource {

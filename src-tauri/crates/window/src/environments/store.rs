@@ -42,6 +42,9 @@ pub(crate) struct Store {
     /// The guest link revision an offer was last asked for, by environment:
     /// a mismatch that arrives later asks once more, never in a loop.
     offers_asked: HashMap<String, u64>,
+    /// The registry entry an offer was last asked for, by environment, as its
+    /// fingerprint: an offer goes with the entry it was made for.
+    offers_for: HashMap<String, String>,
     guest_links: HashMap<String, (gpui::EntityId, [Subscription; 2])>,
     /// The one being made, and that it has been made: it has no row before
     /// the list is read again.
@@ -111,6 +114,7 @@ impl Store {
             status_checks: HashMap::new(),
             offers_requested: false,
             offers_asked: HashMap::new(),
+            offers_for: HashMap::new(),
             guest_links: HashMap::new(),
             last_making: None,
             made: None,
@@ -294,6 +298,7 @@ impl Store {
         self.status_checks.clear();
         self.offers_requested = false;
         self.offers_asked.clear();
+        self.offers_for.clear();
         let epoch = self.epoch;
         let scope = Attachment::capture(&self.models.host);
         self.check = Some(cx.spawn(async move |this, cx| {
@@ -498,6 +503,7 @@ impl Store {
         for (id, revision) in self.mismatches(cx) {
             self.offers_asked.insert(id, revision);
         }
+        self.offers_for = self.rows().iter().map(|row| (row.id.clone(), row.fingerprint.clone())).collect();
         cx.spawn(async move |this, cx| {
             let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await;
             let _ = this.update(cx, |v, cx| {
@@ -505,9 +511,17 @@ impl Store {
                     return;
                 }
                 if let Some(rows) = v.list.as_mut() {
-                    match result {
+                    let changed = match result {
                         Ok(offers) => rows.merge_offers(offers),
-                        Err(why) => rows.update_error = Some(why),
+                        Err(why) => {
+                            rows.update_error = Some(why);
+                            Vec::new()
+                        }
+                    };
+                    // The row is of an older entry than the offer. Its next
+                    // status brings the new one, and that asks again.
+                    for id in changed {
+                        v.check_status(Some(id), scope.clone(), cx);
                     }
                     v.ask_missing_offers(cx);
                     cx.notify();
@@ -520,7 +534,10 @@ impl Store {
     /// An update is offered to a core of another version only where the link
     /// is a mismatch when the offers are asked. One that turns into a
     /// mismatch later, or was one before the offers came back, asks again,
-    /// once per link state.
+    /// once per link state. So does a row whose registry entry is another than
+    /// the one its offer was asked for, once per entry: the offer went with the
+    /// old one. While work runs on it the entry changes at every step, and the
+    /// list is read again as that ends.
     fn ask_missing_offers(&mut self, cx: &mut Context<Self>) {
         if !self.offers_requested {
             return;
@@ -528,7 +545,8 @@ impl Store {
         let missing = self.mismatches(cx).into_iter().any(|(id, revision)| {
             self.offers_asked.get(&id) != Some(&revision) && self.row(&id).is_some_and(|row| row.offered_digest.is_none())
         });
-        if missing {
+        let changed = |row: &Environment| self.offers_for.get(&row.id) != Some(&row.fingerprint) && self.pending(&row.id, cx).is_none();
+        if missing || self.rows().iter().any(changed) {
             self.ask_offers(Attachment::capture(&self.models.host), cx);
         }
     }
@@ -909,7 +927,7 @@ fn finish(
         && let Some(Err(why)) = &recorded.result
     {
         // The command itself was answered, so `ask` logged no failure.
-        log::warn!("{command}: {why}");
+        crate::panels::log_failure(command, why);
         reply = Err(why.clone());
     }
     // What the environment tests wait for, whatever words Luna has for it.

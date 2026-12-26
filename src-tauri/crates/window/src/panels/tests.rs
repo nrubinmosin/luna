@@ -83,7 +83,7 @@ fn open_window(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state: Li
     // As a core answers: none would have the window ask again.
     host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, serde_json::json!([]));
     first(&host);
-    let state = CoreState { state, core: (state == LinkState::Up).then(crate::demo::core), error: None, revision: 1 };
+    let state = CoreState { state, core: (state == LinkState::Up).then(crate::demo::core), error: None, revision: 1, ..Default::default() };
     host.answer(crate::cmd::CORE_STATE, serde_json::to_value(state).unwrap());
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
@@ -106,7 +106,7 @@ fn open_window(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state: Li
 impl Fixture<'_> {
     fn connect(&mut self, revision: u64) {
         self.host.reconnect(revision);
-        let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision };
+        let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision, ..Default::default() };
         assert!(self.mailbox.event(crate::event::CORE_STATE, serde_json::to_value(up).unwrap()));
         self.cx.run_until_parked();
     }
@@ -2532,7 +2532,7 @@ fn closing_a_guest_login_after_rebinding_during_start_kills_the_session(cx: &mut
     a.update_in(f.cx, |v, window, cx| v.sign_in(work, window, cx));
     f.cx.run_until_parked();
     *f.host.coordinator.lock().unwrap() = Some(("b".repeat(32), 1));
-    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
+    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1, ..Default::default() };
     f.mailbox.local(f.host.binding().target, crate::event::CORE_STATE, serde_json::to_value(up).unwrap());
     f.cx.run_until_parked();
     assert!(f.host.resolve_newest(crate::cmd::ENSURE_CLAUDE_SESSION, Ok(crate::demo::attached("", 1))));
@@ -2571,7 +2571,7 @@ fn close_before_reconcile(cx: &mut TestAppContext, replaying: bool) {
     a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
     f.cx.run_until_parked();
     assert_eq!(f.calls(crate::cmd::KILL_SESSION).len(), usize::from(replaying));
-    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
+    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1, ..Default::default() };
     f.mailbox.local(f.host.binding().target, crate::event::CORE_STATE, serde_json::to_value(up).unwrap());
     f.cx.run_until_parked();
     if replaying {
@@ -3160,4 +3160,14 @@ fn open_review_leaves_a_running_sign_in_in_place(cx: &mut TestAppContext) {
     f.cx.update(super::open_review);
     f.cx.run_until_parked();
     assert!(matches!(f.open(), Some(Open::Accounts(_))), "the sign-in's panel stays");
+}
+
+#[test]
+fn only_a_whole_refusal_is_one() {
+    let refused = crate::environments::ENVIRONMENT_CHANGED;
+    assert!(super::refusal(refused));
+    assert!(super::refusal(crate::status::vitals::SESSIONS_CHANGED));
+    assert!(!super::refusal(&format!("Could not save the list: {refused}")));
+    assert!(!super::refusal("could not read the note: Luna protects its data folder because it holds private settings and session data."));
+    assert!(!super::refusal("ssh: A process outside Luna's sessions is still running: sleep"));
 }

@@ -138,9 +138,14 @@ a different interface or port, or a listener enabled after startup.
 
 ## Requests
 
-Advertise 1.45 via `GET` or `HEAD /_ping` and `GET /version`. This is the
-first Subpath version and the common version of Docker CLI 26.1.5 and
-Compose 2.26.1 in the guest. The Python SDK can negotiate down. Require
+Advertise 1.45 via `GET` or `HEAD /_ping` and `GET /version`. The version
+document carries `Version`, `Os`, `Arch` and the two API versions and nothing
+else of the engine's. The Docker CLI builds its Engine section from these when
+there are no `Components`, and leaves the Go version, commit and build time
+blank. Compose reads `ApiVersion`, and buildx tells the BuildKit version from
+`Version`. 1.45 is the first Subpath version and the newest that the guest's
+Docker CLI, Debian's 26.1.5, speaks. The guest's Compose 5.8.1 and the Python
+SDK can negotiate down. Require
 `/v1.45` for ordinary routes. The two BuildKit upgrade routes
 also accept unversioned paths. Reject unknown routes, options, case changes to
 field names, duplicate JSON keys, folded headers, bare LF, repeated length,
@@ -163,7 +168,7 @@ Streaming bodies continue after response headers.
 
 | Route family | Supported operations |
 | --- | --- |
-| System | Negotiation, filtered events and reduced info (Linux, architecture, server version, CPU count, memory and the engine clock for attached Compose) |
+| System | Negotiation, filtered events, reduced version (engine version, API version, OS and architecture) and reduced info (Linux, architecture, server version, CPU count, memory and the engine clock for attached Compose) |
 | Containers | Create, list, inspect, delete, rename, start, stop, restart, pause, unpause, kill, wait, resize, top, changes, logs, stats, read archive, attach and create exec |
 | Exec | Inspect, start and resize an exec created here for an owned container |
 | Volumes and networks | Create, list, inspect and delete. Network connect and disconnect also verify the container |
@@ -223,6 +228,45 @@ labeled containers and exec inspection. Retire missing containers and
 missing or completed execs. After a successful inventory, expire unused
 create stamps and never-started execs at ten minutes from issuance.
 A container appearing after its stamp expires remains hidden.
+
+After that, `sweep` retires the receipts of networks and volumes every minute,
+and of image tags every ten minutes, that another engine client removed. A
+receipt proves ownership, so only two answers in a row count: the engine's
+complete list without the object, then its answer for that one object. A list
+that fails, is cut short or malformed, or comes with volume warnings retires
+nothing. For the single object a 404 is the engine's word by its status alone,
+whatever becomes of the body; any other answer that is not clear keeps the
+receipt.
+
+A pass asks about 64 objects of a kind at most, and the next one goes on behind
+the last it asked about, round and round. An object that fails is passed over. A
+lost connection or a timeout ends the pass. So 4,096 stale tags take about eleven
+hours to go, but each pass frees up to 64 places.
+
+No lock on the receipts is held while the engine is asked, so each kind has its
+own guard against an answer older than a creation:
+
+- **Networks.** The engine never reuses an ID, and a receipt is written only
+  once it has answered with one. The receipts are read before the list is
+  asked for.
+- **Volumes.** The receipt is written before the volume is made and stays when
+  the answer is lost. So the volume must be missing for ten minutes, counted in
+  memory from the first list without it. The wait belongs to the stamp: a new
+  creation under the name starts another. A volume of another stamp under the
+  name counts as missing.
+- **Image tags.** Every write of a tag goes through a reservation. One that is
+  open when the pass begins, or is made during it, takes its names out of the
+  pass. A name the engine gives to another image has lost its receipt too, so
+  that it does not come back to life if the old image gets the name again.
+  A pass also needs the image store the proxy found when it started (the
+  storage driver, and whether it is a containerd snapshotter), before the
+  questions and after them: another store lacks every tag. An engine does not
+  load the containers of another store, so a sidecar normally never meets one.
+  With `live-restore` its process can outlive the engine's restart, though. Once
+  it has seen another store it retires no tag until it is started again.
+
+A tag that another client removes and puts back on the same image between two
+passes, or while the proxy is down, is not noticed: its receipt stays valid.
 Limit outstanding exec receipts to 256. An independent
 engine client still controls all resources and can race these operations.
 For container network sharing, the proxy verifies the donor chain again
@@ -259,7 +303,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Named volume in a container create that the engine does not have | Create it as `POST /volumes/create` would, then the container |
 | Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, `container:` in PID, IPC, UTS, user or cgroup namespace settings | Refuse |
 | `container:` in `NetworkMode` | Allow an owned target with a non-host network namespace. Forward its full ID |
-| Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
+| Cgroup parent, sysctls, masked or read-only path overrides, storage options, arbitrary annotations | Refuse |
+| Log settings | Set or lower the limit of `json-file`. Refuse other drivers, except bare `local` and `none`, and other options ([Log limits](#log-limits)) |
 | Tmpfs, as `HostConfig.Tmpfs` or a `tmpfs` mount | Allow at a clean absolute target with only `size`, `nr_inodes`, `mode`, `uid`, `gid`, `rw`, `ro`, `exec`, `noexec`, `nosuid` and `nodev`, or `SizeBytes` and `Mode`. Refuse any other option |
 | `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |
@@ -349,6 +394,19 @@ after the 600-second grace can complete after its unused stamp expires.
 If an existing bind cannot be verified, the proxy refuses the new bind
 and identifies the container to remove or recreate.
 
+Reservations live in the registry that all environments share
+([its size](docker-environments.md)). One environment can hold 512 of
+them and 256 KiB, and all together 768 KiB. `host_read.rs` looks at this
+at the first check, before the operator is asked, and again when it adds
+the reservation. It first drops the rows of containers that are gone and
+saves that even if it then refuses. The refusal tells the Docker client
+which limit it met. Rows of live containers are kept whatever their
+number, and can still be confirmed and released.
+A row of an engine that is no longer the current one goes once its
+environment has left the registry and the 600-second grace has passed.
+If that engine returns, its containers are still found by their label,
+and those without a row have their mounts checked for overlaps.
+
 The canonical source removes the original alias from the engine
 request. Docker still opens the path by name. A guest with an overlapping
 writable bind could swap a path component between create and start.
@@ -382,6 +440,33 @@ failures appear as `engine request failed`.
 
 From inside the environment, published ports were reachable at
 `host.docker.internal:<port>` on Docker VMM. WSL 2 remains unverified.
+
+### Log limits
+
+Every container created here gets a log driver and a limit in its create
+request, whatever the engine's own `log-driver` and `log-opts` say. Without log
+settings that is `json-file` with `max-size` 10m and `max-file` 3. The Docker
+CLI sends `{"Type":"","Config":{}}` for this and Compose `"Config":null`.
+`--log-opt` without a driver sends an empty `Type`, which is taken for
+`json-file`. A bare `local` gets the same two options, as its own default is
+100 MB. `none` keeps nothing and passes as it is.
+
+The limit is a rotation, not a ceiling: the engine starts a new file once the
+current one has reached its size, so each can pass it by one record.
+
+A guest's `max-size` and `max-file` pass when they come to at most 30 MB
+together and 10 files. The engine renames every file at each rotation, hence
+the second bound. A missing `max-size` counts as 10m and a missing `max-file`
+as 1, as in the engine, and both go into the request so that the daemon's
+`log-opts` fill in neither. Sizes are read in the engine's decimal units. Rarer
+spellings it also takes, such as `.5m`, `1e3` and `1p`, are refused, and like
+any other driver or option the refusal names what is allowed. A larger limit,
+or none (a negative size or zero), becomes the default rather than a refusal,
+so that Compose files that set logging keep working. The reason goes into
+`Warnings` of the create response, which the Docker CLI and Compose print.
+Compose decides on recreating a container by the hash of its own configuration
+in a label, not by the inspected log settings, so a changed limit does not
+recreate it. Existing containers keep their settings.
 
 ## Builds and images
 
@@ -552,15 +637,33 @@ Another client can pin the image between the check and the deletion.
 An image ID or bare `sha256:` digest still names an owned tag's image as
 a tag source or deletion.
 For loads, accept uncompressed tar with at most 8,192 entries. Reject
-links, extended headers, ambiguous paths, duplicate metadata and
-`repositories` entries. Require `manifest.json` even with an OCI index.
+links, extended headers, ambiguous paths, folders with a size, duplicate
+metadata and `repositories` entries. The engine never receives the
+client's tar. `wire.rs` replaces the upload with one that `archive.rs`
+builds from the entries it read: `manifest.json` first, then the rest in
+their order, each under a new header with only its name, size and type.
+File contents go through unchanged, including the metadata, so image IDs
+stay the same. Names are read from the rebuilt tar. Object keys in the
+metadata must be ASCII and spelled as the engine spells them. Annotation
+names are free. A key outside ASCII and a folder with a size are refused
+with their own reason. Rebuilding rather than refusing keeps what tar writers
+put in the other header fields (owner, time, mode) loadable, without
+listing what each reader makes of them. It holds a second copy of an
+upload, up to 64 MiB, until the new one is complete.
+Require `manifest.json` even with an OCI index.
 This excludes OCI-only archives such as buildx `--output type=oci`
 with only `index.json` for names, even on the containerd store.
 [Moby 29.10.1](https://github.com/moby/moby/blob/54cd494d0b39/daemon/internal/image/tarexport/load.go)
 already rejects a missing manifest on its graph-driver path.
-Read Docker `manifest.json` RepoTags and OCI `index.json` descriptor
-annotations `io.containerd.image.name` and `org.opencontainers.image.ref.name`
-(up to 1 MiB per metadata file). Reserve their union or the named
+Read Docker `manifest.json` RepoTags and one name per descriptor of the
+OCI `index.json` (up to 1 MiB per metadata file). As in
+[containerd's import](https://github.com/containerd/containerd/blob/v2.4.2/client/import.go),
+that name is the annotation `io.containerd.image.name`, or
+`org.opencontainers.image.ref.name` where the first is missing, `null` or
+empty. Any other type of either is refused, and so is a first name that is
+not valid, without trying the second. Writers put the bare tag in the
+second one, often `latest`, so reserving both would have unrelated loads
+refused for sharing one name. Reserve the union of RepoTags and these names, or the named
 import target, refusing foreign destinations before sending. Inspect tags
 afterward. A named import must match the returned image ID. A load can
 resolve a config digest or OCI descriptor, or leave an alternative name
@@ -592,8 +695,8 @@ write. No compare-and-swap is available. Engine image events lack
 caller identity. A dedicated stream observes tag and untag events
 for recorded names and queues notices only. Suppress events during
 an active reservation or with the recorded ID. This can hide unrelated
-changes during a reservation and same-ID removals. The proxy never
-updates ownership or rolls back another client's change. Reconnect
+changes during a reservation and same-ID removals. An event never
+updates ownership, and the proxy never rolls back another client's change. Reconnect
 after five seconds on stream loss. Notices during gaps can be lost.
 
 ## Approval protocol

@@ -759,7 +759,8 @@ there and sends the scripts.
   each account's hold. At a start it ends 10 s after the envelope was read, and
   the start's receipt is due after 16 s (`seed.rs`). What is left by then comes
   with the next message.
-- **This PC** (`places.rs`): `HookLink` lives as long as a control connection.
+- **This PC** (`places.rs`): `HookLink` lives as long as a control connection,
+  which is [the Library's own](docker-environments.md#the-librarys-own-link).
   Its `turn` runs in the observer's poll. It sends the list when it is another
   or 20 s old, then the missing scripts for 5 s at most, the rest on the next
   poll. A change of the index wakes the observers (`monitor.rs`
@@ -1088,7 +1089,8 @@ item. What it says and what it writes are worked out apart from what is drawn:
   numbers in a column of their own (`blocks`). **Let it run** opens after
   the dialog has been up for half a second and the script's end has been in view.
   All text of a script or a command goes through `kit::text::show`, which spells
-  out what would be invisible or turn the text around.
+  out what would be invisible or turn the text around, right-to-left letters
+  included.
 - The world is worked out once for each change of the overviews or the hooks
   (`Shown`), not for each frame: a key typed in the editor draws the panel too.
 

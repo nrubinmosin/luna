@@ -5,13 +5,14 @@
 # Usage:  see scripts/linux-check.ps1
 # Rust is pinned here and in src-tauri/rust-toolchain.toml; the gate checks that
 # they agree (scripts/gate.ps1). The digest holds the tag to one build of it.
-FROM rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
 
 # What the crate links on Linux: webkit2gtk brings GTK and libsoup along, tao
-# needs libdbus. The fake CLI smoke runs the production curl status hooks.
+# needs libdbus. The fake CLI smoke runs the production curl status hooks, and
+# the environments' tests a real ssh-agent.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libwebkit2gtk-4.1-dev libdbus-1-dev \
-    git procps curl \
+    git procps curl openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 # The formatter and lint gates (cargo fmt --check, cargo clippy) run here too,

@@ -13,6 +13,13 @@ use crate::throttle::now_ms;
 use std::cell::RefCell;
 use std::sync::Mutex;
 
+/// The lines of luna.log that hold `words`, as the tests of this run and those
+/// before it left it: a test looks for words of its own making.
+pub(crate) fn logged(words: &str) -> Vec<String> {
+    let log = std::fs::read(crate::log::path()).unwrap_or_default();
+    String::from_utf8_lossy(&log).lines().filter(|line| line.contains(words)).map(str::to_owned).collect()
+}
+
 /// A helper announced as not done, its job over, with a transcript on disk
 /// holding what `said` past `cursor`, the debt `caller` is owed.
 pub(super) fn job_over_helper(id: &str, caller: &str, said: &str) -> (Known, Owed, std::path::PathBuf) {
@@ -112,25 +119,25 @@ pub(super) fn spawn_taken(request: u64, caller: &str, helper: Option<&str>, resu
 static STOPS: Mutex<Vec<(&'static str, String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(Vec::new());
 
 /// A test's hold on a call stopped at a point (`stop_at`).
-pub(super) struct Stop {
+pub(crate) struct Stop {
     reached: std::sync::mpsc::Receiver<()>,
     go: std::sync::mpsc::Sender<()>,
 }
 
 impl Stop {
     /// Until the call is at the point.
-    pub(super) fn wait(&self) {
+    pub(crate) fn wait(&self) {
         self.reached.recv_timeout(std::time::Duration::from_secs(20)).expect("the call never reached the point");
     }
 
     /// The call goes on (as it does when the hold is dropped).
-    pub(super) fn go(self) {
+    pub(crate) fn go(self) {
         let _ = self.go.send(());
     }
 }
 
 /// The next call to reach `point` for session `who` stops there.
-pub(super) fn stop_at(point: &'static str, who: &str) -> Stop {
+pub(crate) fn stop_at(point: &'static str, who: &str) -> Stop {
     let (tell, reached) = std::sync::mpsc::channel();
     let (go, wait) = std::sync::mpsc::channel();
     STOPS.lock().unwrap().push((point, who.to_string(), tell, wait));

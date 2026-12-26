@@ -58,9 +58,8 @@ fn limit(w: &UsageWindow) -> String {
 
 /// A moment in a sentence: "at 15:00" today, else "on Tue 24 Nov at 09:00".
 fn when(at: Option<&str>) -> Option<String> {
-    let at = chrono::DateTime::parse_from_rfc3339(at?).ok()?.with_timezone(&chrono::Local);
-    let today = at.date_naive() == chrono::Local::now().date_naive();
-    Some(at.format(if today { "at %H:%M" } else { "on %a %-d %b at %H:%M" }).to_string())
+    let at = crate::panels::text_instant(at?)?;
+    crate::panels::wall(at, crate::panels::zone_at, ["at %H:%M", "on %a %-d %b at %H:%M"])
 }
 
 /// Whose the settings of an account are: `from`, the account the others of
@@ -136,6 +135,13 @@ pub(super) fn standing(a: &Account, limits: Option<&LimitsState>, now_ms: u64) -
             marked: true,
             main: Some(("Sign in", own)),
             ..says(" is not signed in, so no chat or helper can work on it.", "not signed in")
+        },
+        // Refused: whatever was read before is old. Signing in again is
+        // offered, as it is one thing that lifts a refusal.
+        Some(LimitsState::Got(l)) if l.usage_refused => Standing {
+            used: room(l, now_ms).and_then(|(_, _, used)| used),
+            main: Some(("Sign in again", format!("Only if a Refresh is refused too. {own}"))),
+            ..says(&format!(" is signed in, but {who} refuses to report how much of it is used."), "usage refused")
         },
         Some(LimitsState::Got(l)) => match room(l, now_ms) {
             Some((say, line, used)) => Standing { used, ..says(&say, &line) },

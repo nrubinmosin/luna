@@ -74,6 +74,7 @@ $steps = @(
                 @{ Name = 'check-text tests and tracked files'; File = 'scripts/check-text.test.ps1' }
                 @{ Name = 'check-changes'; File = 'scripts/check-changes.ps1' }
                 @{ Name = 'environment image release tests'; File = 'scripts/env-image-verify.test.ps1' }
+                @{ Name = 'toolchain pin tests'; File = 'scripts/toolchain-pins.test.ps1' }
                 @{ Name = 'environment cleanup and probe tests'; File = 'scripts/environment-cleanup.test.ps1' }
                 @{ Name = 'environment acceptance helper tests'; File = 'scripts/environment-acceptance.test.ps1' }
                 @{ Name = 'environment leftovers tests'; File = 'scripts/environment-leftovers.test.ps1' }
@@ -96,6 +97,7 @@ $steps = @(
                 @{ Name = 'stale build image tests'; File = 'scripts/build-images.test.ps1' }
                 @{ Name = 'build processor limit tests'; File = 'scripts/build-cpus.test.ps1' }
                 @{ Name = 'clean.ps1 tests'; File = 'scripts/clean-lib.test.ps1' }
+                @{ Name = 'slice branch tests'; File = 'scripts/slice-branches.test.ps1' }
             )
             # The slowest takes about a minute on a runner. A PC building
             # besides gets twice the time; CI ends the whole job after ten.

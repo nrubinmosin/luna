@@ -63,6 +63,9 @@ pub struct Usage {
     pub have_usage: bool,
     pub windows: Vec<Window>,
     pub sync: Standing,
+    /// The service refused to report usage (403) and has not answered since:
+    /// the numbers, if any, are old, whatever came of the polls after (`sync`).
+    pub refused: bool,
     /// When the numbers were taken, epoch ms, as the endpoint's answer says.
     pub fetched_at_ms: Option<f64>,
     /// Made while the window runs (or made again at its path): told to the
@@ -78,6 +81,7 @@ pub struct Round {
     pub have_usage: bool,
     pub stale: bool,
     pub rate_limited: Option<u64>,
+    pub refused: bool,
     pub fetched_at_ms: Option<f64>,
     /// None when the answer had no usable numbers.
     pub windows: Option<Vec<Window>>,
@@ -133,6 +137,7 @@ impl Round {
             have_usage: l.have_usage,
             stale: l.stale,
             rate_limited: l.rate_limited,
+            refused: l.usage_refused,
             fetched_at_ms: l.fetched_at_ms,
             windows: l.have_usage.then_some(windows),
         }
@@ -159,6 +164,7 @@ impl Round {
             have_usage: l.have_usage,
             stale: l.stale,
             rate_limited: l.rate_limited,
+            refused: l.usage_refused,
             fetched_at_ms: l.fetched_at_ms,
             windows: l.have_usage.then_some(windows),
         }
@@ -177,6 +183,7 @@ impl Usage {
             have_usage: false,
             windows: Vec::new(),
             sync: Standing::Loading,
+            refused: false,
             fetched_at_ms: None,
             made: false,
         }
@@ -217,11 +224,14 @@ impl Usage {
             {
                 self.plan = r.plan;
                 self.signed_in = r.signed_in;
+                // Refused: the numbers held are old too.
+                self.refused |= r.refused;
             }
             Some(r) => {
                 self.plan = r.plan;
                 self.signed_in = r.signed_in;
                 self.answered = true;
+                self.refused = r.refused;
                 let sync = if r.rate_limited.is_some() {
                     Some(Standing::Throttled)
                 } else if r.stale {
@@ -244,9 +254,30 @@ impl Usage {
     }
 
     /// No numbers to show and none on the way: what drives the retry cadence
-    /// (an account on cached numbers is serviceable).
+    /// (an account on cached numbers is serviceable, and a refused one is
+    /// held by the core: asking sooner or later is the same to it).
     pub fn unhappy(&self) -> bool {
-        self.sync != Standing::Ready && !self.have_usage
+        self.sync != Standing::Ready && !self.have_usage && !self.refused
+    }
+
+    /// What to say of an account whose usage was refused: in full, and as it
+    /// fits a narrow place.
+    pub fn refusal(&self) -> Option<(String, String)> {
+        if !self.refused {
+            return None;
+        }
+        let who = match self.provider {
+            Provider::Claude => "Anthropic",
+            Provider::Codex => "OpenAI",
+        };
+        let said = format!("{who} refused to report its usage (403).");
+        let short = format!("{who} refused usage (403).");
+        if !self.have_usage {
+            return Some((said, short));
+        }
+        let read = self.fetched_at_ms.and_then(crate::panels::millis).and_then(crate::panels::local_time);
+        let read = read.map(|at| format!(", read {at}")).unwrap_or_default();
+        Some((format!("{said} The figures are old{read}."), short))
     }
 }
 
@@ -260,7 +291,10 @@ pub struct Cadence {
 }
 
 impl Cadence {
+    /// `server_wait` is a core's word and goes to a timer, which adds it to the
+    /// clock: no longer than a day of it is taken.
     pub fn next(&mut self, accounts: &[Usage], server_wait: u64) -> Duration {
+        let server_wait = server_wait.min(86_400);
         let unhappy = accounts.iter().any(Usage::unhappy);
         let throttled = if accounts.iter().any(|a| a.sync == Standing::Throttled) { THROTTLED_S } else { 0 };
         let base = if unhappy {
@@ -277,17 +311,7 @@ impl Cadence {
 
 // ------------------------------------------------------------------- time
 
-/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The civil date of a day count from 1970-01-01 (the inverse of the above).
+/// The civil date of a day count from 1970-01-01 (Howard Hinnant's algorithm).
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -308,42 +332,11 @@ pub fn iso(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// An ISO 8601 / RFC 3339 instant (`2026-08-17T21:00:00+00:00`, a `Z`, a
-/// fraction of a second) as epoch milliseconds; None for anything else.
+/// An RFC 3339 instant (`2026-08-17T21:00:00+00:00`, a `Z`, a fraction of a
+/// second) as epoch milliseconds, read as the panels read it; None for
+/// anything else, a date there is none of among them.
 pub fn parse_instant(s: &str) -> Option<i64> {
-    let b = s.trim().as_bytes();
-    let num = |from: usize, len: usize| -> Option<i64> {
-        let digits = b.get(from..from + len)?;
-        digits.iter().all(u8::is_ascii_digit).then(|| digits.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0')))
-    };
-    if b.len() < 19 || !matches!(b[4], b'-') || !matches!(b[7], b'-') || !matches!(b[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    let (y, mo, d, h, mi, sec) = (num(0, 4)?, num(5, 2)?, num(8, 2)?, num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
-        return None;
-    }
-    let mut at = 19;
-    let mut ms = 0;
-    if b.get(at) == Some(&b'.') {
-        at += 1;
-        let start = at;
-        while b.get(at).is_some_and(u8::is_ascii_digit) {
-            at += 1;
-        }
-        let frac = &s.trim()[start..at];
-        ms = frac.chars().chain("000".chars()).take(3).fold(0i64, |n, c| n * 10 + i64::from(c.to_digit(10).unwrap_or(0)));
-    }
-    let offset = match b.get(at) {
-        None | Some(b'Z' | b'z') => 0,
-        Some(&sign @ (b'+' | b'-')) => {
-            let (oh, om) = (num(at + 1, 2)?, if b.get(at + 3) == Some(&b':') { num(at + 4, 2)? } else { num(at + 3, 2)? });
-            (oh * 60 + om) * if sign == b'+' { 1 } else { -1 }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(y, mo, d);
-    Some(((days * 24 + h) * 60 + mi - offset) * 60_000 + sec * 1000 + ms)
+    crate::panels::text_instant(s).map(jiff::Timestamp::as_millisecond)
 }
 
 /// The time to reset, rounded down in one unit. A dash for no known reset.
@@ -364,7 +357,8 @@ pub fn fmt_reset(iso: Option<&str>, now_ms: u64) -> String {
 /// The reset's two largest units and the time on the local clock.
 pub fn reset_detail(iso: &str, now_ms: u64) -> Option<String> {
     let at = parse_instant(iso)?;
-    let clock = chrono::DateTime::from_timestamp_millis(at)?.with_timezone(&chrono::Local).format("%a %H:%M");
+    let when = crate::panels::instant(at)?;
+    let clock = crate::panels::on_clock(when, &crate::panels::zone_at(when)?, "%a %H:%M")?;
     let ms = at - now_ms as i64;
     if ms <= 0 {
         return Some(format!("resets now ({clock})"));
@@ -415,6 +409,10 @@ mod tests {
         for bad in ["", "tomorrow", "2026-13-01T00:00:00Z", "2026-08-17", "2026-08-17T25:00:00Z", "2026-08-17T21:00:00+x"] {
             assert_eq!(parse_instant(bad), None, "{bad}");
         }
+        // A date there is none of shows no reset, in the bar or on hover.
+        for bad in ["2026-02-31T12:00:00Z", "2026-02-29T00:00:00Z", "2026-04-31T00:00:00Z"] {
+            assert_eq!((parse_instant(bad), fmt_reset(Some(bad), 0), reset_detail(bad, 0)), (None, "—".into(), None), "{bad}");
+        }
     }
 
     #[test]
@@ -437,8 +435,9 @@ mod tests {
     #[test]
     fn reset_hover_shows_two_units_and_the_local_clock() {
         let reset = "2026-08-18T17:20:00Z";
-        let clock = chrono::DateTime::from_timestamp_millis(at(reset) as i64).unwrap().with_timezone(&chrono::Local);
-        let clock = clock.format("%a %H:%M");
+        let when = jiff::Timestamp::from_millisecond(at(reset) as i64).unwrap();
+        let clock = when.to_zoned_datetime(crate::panels::zone_at(when).unwrap());
+        let clock = clock.strftime("%a %H:%M");
         assert_eq!(reset_detail(reset, at("2026-08-18T09:26:00Z")), Some(format!("resets in 7h 54m ({clock})")));
         assert_eq!(reset_detail(reset, at("2026-08-17T09:26:00Z")), Some(format!("resets in 1d 7h ({clock})")));
         assert_eq!(reset_detail(reset, at(reset)), Some(format!("resets now ({clock})")));
@@ -518,6 +517,37 @@ mod tests {
         assert_eq!((a.windows[0].used, a.fetched_at_ms), (0.7, Some(3_000.0)));
     }
 
+    /// Refused, the kept numbers stay and are said to be old, until an answer
+    /// that is not.
+    #[test]
+    fn a_refused_account_says_its_numbers_are_old() {
+        let mut a = Usage::new(Provider::Claude, "work".into(), "p".into());
+        let mut held = claude(Some(0.5), true);
+        held.fetched_at_ms = Some(2_000.0);
+        a.apply(Some(Round::claude(held.clone())));
+        assert_eq!(a.refusal(), None);
+        let refused = ClaudeLimits { usage_refused: true, ..held.clone() };
+        assert!(a.apply(Some(Round::claude(refused.clone()))));
+        assert_eq!((a.refused, a.windows.len(), a.unhappy()), (true, 3, false));
+        assert!(a.refusal().unwrap().0.starts_with("Anthropic refused to report its usage (403). The figures are old, read "));
+        // Neither a 429 nor a failed poll after it takes the mark away.
+        a.apply(Some(Round { signed_in: true, rate_limited: Some(60), refused: true, ..Default::default() }));
+        assert_eq!((a.sync, a.refused), (Standing::Throttled, true));
+        a.apply(None);
+        assert_eq!((a.sync, a.refused), (Standing::Error, true));
+        assert!(a.refusal().is_some());
+        // Numbers older than those held are not taken; the refusal is.
+        a.apply(Some(Round::claude(held.clone())));
+        assert_eq!((a.sync, a.refused), (Standing::Ready, false));
+        a.apply(Some(Round::claude(ClaudeLimits { fetched_at_ms: Some(1_000.0), ..refused })));
+        assert_eq!((a.refused, a.fetched_at_ms), (true, Some(2_000.0)));
+        // Nothing to show: said so, and no reason to hurry back.
+        let mut none = Usage::new(Provider::Codex, "home".into(), "q".into());
+        none.apply(Some(Round { signed_in: true, refused: true, ..Default::default() }));
+        assert_eq!((none.refused, none.unhappy()), (true, false));
+        assert_eq!(none.refusal().unwrap().0, "OpenAI refused to report its usage (403).");
+    }
+
     #[test]
     fn the_cadence_is_never_faster_than_the_pages() {
         let mut ready = Usage::new(Provider::Claude, "a".into(), "p".into());
@@ -535,6 +565,7 @@ mod tests {
         assert_eq!(secs(c.next(std::slice::from_ref(&ready), 400)), 400);
         ready.apply(Some(Round { rate_limited: Some(1), signed_in: true, ..Default::default() }));
         assert_eq!(secs(c.next(std::slice::from_ref(&ready), 0)), 180);
+        assert_eq!(secs(c.next(std::slice::from_ref(&ready), u64::MAX)), 86_400);
     }
 
     /// Signed out only where an answer said so: not before one, not after

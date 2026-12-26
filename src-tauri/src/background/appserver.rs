@@ -48,6 +48,7 @@ const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const HANDSHAKE_MS: u64 = 3 * 60 * 1000;
 /// How often a turn is looked at for that (`watch`).
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const SLOW_CONFIG_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
 enum ConfigExchange {
     // Only protocol fixtures initialize an already prepared thread.
@@ -340,10 +341,20 @@ fn broke(e: &mut Entry, why: String, heard: &mut Heard) {
     close(e, heard);
 }
 
+/// `broke`, where `why` holds words of the server's: `kind` is what Luna's
+/// log says of it (`cli_failed`).
+fn broke_saying(e: &mut Entry, why: String, kind: String, heard: &mut Heard) {
+    broke(e, why, heard);
+    if let Some(why) = e.error.take() {
+        cli_failed(e, why, kind);
+    }
+}
+
 /// A request of Luna's refused: the turn cannot go on.
 fn failed(e: &mut Entry, what: &str, v: &Value, heard: &mut Heard) {
     let why = v["error"]["message"].as_str().unwrap_or("refused");
-    broke(e, format!("{what}: {why}"), heard);
+    let kind = v["error"]["code"].as_i64().map_or_else(|| what.to_string(), |code| format!("{what}: error {code}"));
+    broke_saying(e, format!("{what}: {why}"), kind, heard);
 }
 
 /// The thread asked for is not to be had (never given a turn, so never
@@ -352,7 +363,7 @@ fn failed(e: &mut Entry, what: &str, v: &Value, heard: &mut Heard) {
 /// undelivered. Once only: a new thread refused fails the turn.
 fn start_fresh(e: &mut Entry, why: &str, heard: &mut Heard) {
     if !rpc_of(e).is_some_and(|rpc| rpc.open["method"] == "thread/resume") {
-        return broke(e, format!("the thread would not open: {why}"), heard);
+        return broke_saying(e, format!("the thread would not open: {why}"), "the thread would not open".into(), heard);
     }
     let inherited_approval = e.spec.approval.is_none();
     heard.approval_changed = e.observed.codex_approval.take().is_some();
@@ -395,23 +406,26 @@ fn no_such_thread(message: &str) -> bool {
 /// sandbox Luna passed, typed, and the server's answer says another (a
 /// thread's saved settings win over `-c`, not over these). The turn is not
 /// started then: fail closed.
-fn settings_differ(asked: &Value, opened: &Value) -> Option<String> {
+fn settings_differ(asked: &Value, opened: &Value) -> Option<(&'static str, String)> {
     if let Some(want) = asked.get("approvalPolicy") {
         let got = &opened["approvalPolicy"];
         if got != want {
-            return Some(format!("its thread runs with approval {got}, not the {want} it was started with"));
+            return Some(("approval", format!("its thread runs with approval {got}, not the {want} it was started with")));
         }
     }
     if let Some(want) = asked["approvalsReviewer"].as_str() {
         let got = &opened["approvalsReviewer"];
         if got.as_str() != Some(want) {
-            return Some(format!("its thread's approvals go to {got}, not the {want} it was started with"));
+            return Some(("reviewer of approvals", format!("its thread's approvals go to {got}, not the {want} it was started with")));
         }
     }
     if let Some(want) = asked["permissions"].as_str() {
         let got = &opened["activePermissionProfile"]["id"];
         if got.as_str() != Some(want) {
-            return Some(format!("its thread runs with permission profile {got}, not the {want} it was started with"));
+            return Some((
+                "permission profile",
+                format!("its thread runs with permission profile {got}, not the {want} it was started with"),
+            ));
         }
     }
     if let Some(want) = asked["sandbox"].as_str() {
@@ -422,7 +436,7 @@ fn settings_differ(asked: &Value, opened: &Value) -> Option<String> {
         };
         let got = &opened["sandbox"]["type"];
         if got.as_str() != Some(camel(want).as_str()) {
-            return Some(format!("its thread runs in sandbox {got}, not the {want} it was started with"));
+            return Some(("sandbox", format!("its thread runs in sandbox {got}, not the {want} it was started with")));
         }
     }
     None
@@ -471,13 +485,17 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
                 .and_then(|snapshot| Ok((pending.prepare(&snapshot, &e.spec)?, snapshot.compaction()?)));
             let (PreparedOpen { open, applied }, compaction) = match prepared {
                 Ok(prepared) => prepared,
-                Err(why) => return broke(e, redacted(&why), heard),
+                Err(why) => return broke_saying(e, redacted(&why), "the configuration its server gave is not one to go on".into(), heard),
             };
             if let Some(launch) = &e.compaction {
                 heard.compaction = Some((launch.account_path.clone(), launch.start, compaction));
             }
-            let keys = applied.iter().map(|item| item.key).collect::<Vec<_>>().join(", ");
-            crate::log::info("codex-config", &format!("helper config/read replied in {} ms, applied [{keys}]", elapsed.as_millis()));
+            // A helper's turn waits on this answer: worth a line only when it
+            // took long.
+            if elapsed >= SLOW_CONFIG_READ {
+                let keys = applied.iter().map(|item| item.key).collect::<Vec<_>>().join(", ");
+                crate::log::info("codex-config", &format!("helper config/read replied in {} ms, applied [{keys}]", elapsed.as_millis()));
+            }
             let line = request(OPEN, open["method"].as_str().expect("prepared open has a method"), open["params"].clone());
             if let Some(rpc) = rpc_mut(e) {
                 rpc.exchange = ConfigExchange::Ready;
@@ -533,8 +551,8 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
                     r["sandbox"]["type"].as_str().unwrap_or("?")
                 ),
             );
-            if let Some(why) = settings_differ(&open["params"], r) {
-                return broke(e, why, heard);
+            if let Some((what, why)) = settings_differ(&open["params"], r) {
+                return broke_saying(e, why, format!("its thread opened with another {what} than it was started with"), heard);
             }
             // A permission profile of Luna's, confirmed just above, holds the
             // thread whatever the older sandbox field makes of it.
@@ -769,7 +787,7 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
             note(e, &format!("error: {}", one_line(p["error"]["message"].as_str().unwrap_or(&why))));
             // A turn Luna stopped ends on its stop, whatever the server says.
             if !stopped(e) {
-                e.error = Some(why);
+                cli_failed(e, why, kind_of(&p["error"]));
             }
         }
         "turn/completed" => {
@@ -805,10 +823,18 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
                 }
                 status => {
                     if !stopped(e) && (e.error.is_none() || !turn["error"].is_null()) {
-                        e.error = Some(match turn["error"].is_null() {
-                            true => format!("the turn ended {}", status.unwrap_or("without a status")),
-                            false => error_of(&turn["error"]),
-                        });
+                        let (why, kind) = match turn["error"].is_null() {
+                            true => (
+                                format!("the turn ended {}", status.unwrap_or("without a status")),
+                                "its server ended the turn unfinished".into(),
+                            ),
+                            false => (error_of(&turn["error"]), kind_of(&turn["error"])),
+                        };
+                        // Said already where an `error` came before it.
+                        if e.error.as_ref() != Some(&why) {
+                            note(e, &format!("error: {}", one_line(&why)));
+                        }
+                        cli_failed(e, why, kind);
                     }
                     note(e, &format!("turn {}", status.unwrap_or("ended")));
                 }
@@ -829,13 +855,28 @@ fn for_current_turn(e: &Entry, params: &Value) -> bool {
 /// none, from the message's own words (a spend cap, a workspace out of
 /// credits: codex::session `limit_of_message`); else the message.
 fn error_of(error: &Value) -> String {
-    let info = &error["codexErrorInfo"];
-    let kind = info.as_str().or_else(|| info.as_object().and_then(|o| o.keys().next()).map(String::as_str));
     let message = error["message"].as_str().unwrap_or("error");
-    let word = kind.map(snake).as_deref().and_then(crate::codex::session::limit_word);
+    let word = info_of(error).as_deref().and_then(crate::codex::session::limit_word);
     match word.or_else(|| crate::codex::session::limit_of_message(message)) {
         Some(word) => word.to_string(),
         None => message.to_string(),
+    }
+}
+
+/// `codexErrorInfo`'s name, as the rollout spells it.
+fn info_of(error: &Value) -> Option<String> {
+    let info = &error["codexErrorInfo"];
+    info.as_str().or_else(|| info.as_object().and_then(|o| o.keys().next()).map(String::as_str)).map(snake)
+}
+
+/// What kind of error it is, without its message: `codexErrorInfo`'s name, and
+/// the HTTP status that some of them hold.
+fn kind_of(error: &Value) -> String {
+    let status = error["codexErrorInfo"].as_object().and_then(|o| o.values().next()?.get("httpStatusCode")?.as_u64());
+    let known: Vec<_> = info_of(error).filter(|name| error_name(name)).into_iter().chain(status.map(|n| format!("HTTP {n}"))).collect();
+    match known.is_empty() {
+        true => "its server said the turn failed".into(),
+        false => format!("its server said the turn failed: {}", known.join(", ")),
     }
 }
 
@@ -1132,7 +1173,7 @@ fn end_server(id: &str, pid: u32) {
     }
     // No creation time to check it by here: the pid is still the server's
     // while its run names it and its exit thread has not reaped it
-    // (`Run::exited`, marked under this lock just after the reap).
+    // (`Run::exited`, marked under this lock as it is reaped).
     #[cfg(unix)]
     // SAFETY: a signal to one pid, no memory involved.
     unsafe {
@@ -1168,7 +1209,7 @@ pub(super) fn watch(id: &str, pid: u32) {
         if lock().entries.get(&id).and_then(|e| e.run.as_ref()).and_then(|run| run.rpc.as_ref()).is_some_and(|rpc| rpc.turn.is_some()) {
             return;
         }
-        let asked = {
+        let (asked, process) = {
             let mut r = lock();
             let Some(e) = r.entries.get_mut(&id).filter(|e| e.run.as_ref().is_some_and(|run| run.pid == Some(pid))) else { return };
             let Some(why) = stalled(e, crate::throttle::now_ms()) else { continue };
@@ -1181,10 +1222,10 @@ pub(super) fn watch(id: &str, pid: u32) {
                     rpc.broken = Some(why);
                 }
             }
-            ask_server_to_stop(e)
+            (ask_server_to_stop(e), TurnProcess::of(e, pid))
         };
         if !(asked && over_within(&id, pid, INTERRUPT_GRACE)) {
-            crate::pty::kill_tree(Some(pid));
+            process.end();
         }
         return;
     });
@@ -1660,7 +1701,7 @@ mod tests {
     fn a_thread_runs_in_the_profile_it_was_named_or_not_at_all() {
         let asked = json!({ "permissions": "luna-b" });
         assert_eq!(settings_differ(&asked, &json!({ "activePermissionProfile": { "id": "luna-b", "extends": ":read-only" } })), None);
-        let why = settings_differ(&asked, &json!({ "activePermissionProfile": { "id": "luna-a" } })).unwrap();
+        let (_, why) = settings_differ(&asked, &json!({ "activePermissionProfile": { "id": "luna-a" } })).unwrap();
         assert!(why.contains("luna-a") && why.contains("luna-b"), "{why}");
         assert!(settings_differ(&asked, &json!({})).is_some(), "none said: not the one named");
     }

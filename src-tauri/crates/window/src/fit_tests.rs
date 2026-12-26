@@ -154,6 +154,7 @@ const OPENS: &[Opens] = &[
     popup("status-power-panel", "power-disarm", "power-panel"),
     narrow(popup("status-more", "status-update", "status-more-list")),
     popup("status-accounts-overflow", "status-accounts-more", "status-accounts-list"),
+    popup("status-accounts-refused", "status-accounts-more", "status-accounts-list"),
     popup("status-helper-waiting", "helper-stop-h-ask", "helpers"),
     opens("orphan-ask", "orphans-kill"),
     opens("orphan-list", "orphan-kill-1"),
@@ -274,6 +275,7 @@ const OPENS: &[Opens] = &[
     popup("environments-remove", "environment-confirm", "environment-ask"),
     popup("environments-stop", "environment-confirm", "environment-ask"),
     popup("environments-update", "environment-confirm", "environment-ask"),
+    popup("environments-refused", "environment-say", "environments"),
     popup("environments-forget", "environment-confirm", "environment-ask"),
     popup("environments-other-engine", "environment-confirm", "environment-ask"),
     popup("environments-stopping", "environment-say", "environments"),
@@ -292,6 +294,11 @@ const OPENS: &[Opens] = &[
     popup("settings-accounts-root", "settings-ask-yes", "settings-ask"),
     popup("settings-updates", "settings-update-install", "settings"),
     popup("settings-restart", "settings-ask-yes", "settings-ask"),
+    popup("settings-restart-armed", "settings-ask-yes", "settings-ask"),
+    popup("settings-not-restarted", "settings-core-restart", "settings"),
+    popup("settings-elevated-refused", "settings-core-restart", "settings"),
+    popup("settings-start-asks", "settings-ask-yes", "settings-ask"),
+    popup("core-restart-asks", "restart-yes", "restart-ask"),
     popup("settings-back", "settings-ask-yes", "settings-ask"),
     popup("settings-back-stopped", "settings-ask-no", "settings-ask"),
     popup("settings-updates-environments", "settings-open-environments", "settings"),
@@ -309,6 +316,7 @@ const OPENS: &[Opens] = &[
     popup("accounts-copy-ask", "accounts-copy-ask-yes", "accounts-copy-ask"),
     popup("accounts-shared-gone", "accounts-parent-claude", "accounts"),
     popup("accounts-signed-out", "accounts-signin", "accounts"),
+    popup("accounts-usage-refused", "accounts-signin", "accounts"),
     popup("accounts-late", "accounts-late-0-ok", "accounts"),
     popup("accounts-add-elsewhere", "accounts-add-ok", "accounts-add-sheet"),
     popup("accounts-targets", "accounts-place-2-start", "accounts"),
@@ -361,6 +369,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-codex-environment", "newchat-no-sandbox", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-spent", "newchat"),
     popup("dialog-new-chat-signed-out", "newchat-signin", "newchat"),
+    popup("dialog-new-chat-usage-refused", "newchat-create", "newchat"),
     popup("dialog-new-chat-no-accounts", "newchat-add-account", "newchat"),
     popup("dialog-new-chat-settings-unread", "newchat-settings-unread", "newchat"),
     popup("dialog-new-chat-no-folder", "newchat-choose-folder", "newchat"),
@@ -1298,6 +1307,9 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
     match frame {
         Some("settings-trusted-browser") => selector != "settings-trusted-browser-close" && selector.starts_with("settings-"),
         Some("settings-ask") => selector.starts_with("settings-") && !selector.starts_with("settings-ask"),
+        // The panel covers the sidebar, whose chats may need scrolling under a
+        // banner: the scenes without it check them.
+        Some("environments") => selector.starts_with("env-"),
         // The questions about an environment, and its page's own menu.
         Some("environment-ask" | "environment-new") => {
             selector.starts_with("environments")

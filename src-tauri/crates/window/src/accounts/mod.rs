@@ -144,8 +144,8 @@ pub struct UsageWindow {
 impl UsageWindow {
     /// Whether it started over since it was read, so that `used` is of before.
     fn started_over(&self, now_ms: u64) -> bool {
-        let at = self.resets_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
-        at.is_some_and(|at| at.timestamp_millis() <= now_ms as i64)
+        let at = self.resets_at.as_deref().and_then(|at| at.parse::<jiff::Timestamp>().ok());
+        at.is_some_and(|at| at.as_millisecond() <= now_ms as i64)
     }
 }
 
@@ -162,6 +162,9 @@ pub struct Limits {
     pub stale: bool,
     pub refresh_error: Option<String>,
     pub rate_limited: bool,
+    /// The service refused to report usage and has not answered since: the
+    /// numbers, if any, are old.
+    pub usage_refused: bool,
 }
 
 /// Claude Code's (`AccountLimitsDto`).
@@ -182,6 +185,7 @@ struct ClaudeLimits {
     stale: bool,
     refresh_error: Option<String>,
     rate_limited: Option<u64>,
+    usage_refused: bool,
 }
 
 /// Codex's (`CodexLimitsDto`).
@@ -196,6 +200,7 @@ struct CodexLimits {
     fetched_at_ms: Option<f64>,
     stale: bool,
     rate_limited: Option<u64>,
+    usage_refused: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -243,6 +248,7 @@ impl Limits {
                     stale: l.stale,
                     refresh_error: l.refresh_error,
                     rate_limited: l.rate_limited.is_some(),
+                    usage_refused: l.usage_refused,
                 }
             }
             Provider::Codex => {
@@ -257,13 +263,22 @@ impl Limits {
                     stale: l.stale,
                     refresh_error: None,
                     rate_limited: l.rate_limited.is_some(),
+                    usage_refused: l.usage_refused,
                 }
             }
         })
     }
 
-    /// Why there are no numbers to show, when there are none.
+    /// Why there are no numbers to show, or why those shown are old.
     pub fn usage_note(&self, who: &str) -> Option<String> {
+        if self.usage_refused {
+            let old = if self.have_usage { " The figures here are old." } else { "" };
+            let site = if who == "OpenAI" { "chatgpt.com" } else { "claude.ai" };
+            return Some(format!(
+                "{who} refused to report its usage (403).{old} Refresh asks again. If it stays refused, sign in to it again, or check the \
+                 account on {site}."
+            ));
+        }
         if self.have_usage {
             return None;
         }
@@ -344,6 +359,12 @@ mod tests {
             Some("OpenAI answers no more questions about it for now. Try again in some minutes.")
         );
         assert!(Limits::read(Provider::Codex, json!({ "windows": "no" })).is_err());
+        // Refused, said over old figures as over none.
+        let old =
+            Limits::read(Provider::Claude, json!({ "signedIn": true, "haveUsage": true, "week": 0.5, "usageRefused": true })).unwrap();
+        assert!(old.usage_note("Anthropic").unwrap().starts_with("Anthropic refused to report its usage (403). The figures here are old."));
+        let none = Limits::read(Provider::Codex, json!({ "signedIn": true, "usageRefused": true })).unwrap();
+        assert!(none.usage_note("OpenAI").unwrap().starts_with("OpenAI refused to report its usage (403). Refresh asks again."));
     }
 
     #[test]
