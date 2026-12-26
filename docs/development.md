@@ -156,7 +156,8 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/fuzz.ps1` | the fuzz targets over the transcript readers, built and run in `docker/fuzz.Dockerfile`'s image; `-Seconds`, `-Reproduce <file>`, `-Minimize` (see [testing.md](testing.md#fuzzing)) |
 | `./scripts/live-tests.ps1` | the live suite on real CLIs and throwaway accounts (`scripts/test-accounts.ps1`); without a signed-in account, the tests that need none; exits 2 when some were left out; never run by CI, see [testing.md](testing.md). It runs the test build's managed CLIs, found through their `state.json` record, or else the matching `.exe` on `PATH` (`scripts/live-tests-lib.ps1`, which also picks the tests; tested on made-up input by `scripts/live-tests-lib.test.ps1`, a step of the gate) |
 | `./scripts/release.ps1` | bump the version and collect changelog fragments, or tag a release for the workflow (see [releasing.md](releasing.md)) |
-| `./scripts/clean.ps1` | what builds and checks left behind and has not been used for a while ([below](#what-is-kept-where)): it lists each with its size, last use and why, and deletes only with `-Apply`, which waits for a build in progress |
+| `./scripts/land-slice.ps1 <slice> <message-file>` | squash a CI-tested slice into the current iteration branch, push it, then delete the landed slice. `-WhatIf` checks the prerequisites and shows the plan |
+| `./scripts/clean.ps1` | lists landed slices and old build leftovers ([below](#what-is-kept-where)). `-Apply` deletes the marked entries and waits for a build in progress |
 | `./scripts/supply-chain.ps1` | the supply-chain checks: cargo-deny and gitleaks ([below](#supply-chain)) |
 | `./scripts/third-party-notices.ps1 -Out <file>` | the license texts and source for each crate linked into the Windows exe, the Rust standard library inventory, and the components listed in `third-party-licenses/components.json`. The installer ships the notices and the release publishes them. The script fails when a shipped crate has no license text |
 
@@ -201,6 +202,7 @@ away after each run: it goes by age since it was last used, or past a size.
 | --- | --- |
 | `luna-linux-target`, the Docker volume of every Linux check | up to 20 GB. Past that, each run of a check ends by removing the units used longest ago (`scripts/trim-target.sh`), never one used in the last two days; a warm set is some 14 GB. Incremental compilation is off there: every check starts with `cargo clean -p`, which removes what it would read |
 | Checkout copies, `luna-checkout-*` volumes | until the run ends. A run killed outright leaves its own: `clean.ps1` takes it |
+| Local and origin `slice/*` branches | `clean.ps1` lists each tip's date and takes only slices proven to have landed in `origin/master` history. Open pull requests and worktree checkouts keep their branches |
 | Build images `luna-linuxcheck`, `luna-winbuild`, `luna-linux-core-runtime`, `luna-fuzz` | the one each checkout's Dockerfile names. The next image build removes another's tag once no build used it for 7 days |
 | Cargo targets of each worktree: `test-build/target`, `test-build/fake-cli-release-target`, `src-tauri/target`, `src-tauri/fuzz/target` | `clean.ps1` takes one not built for 7 days |
 | What a script writes in each worktree's `test-build/`, by its exact name: `*.log`, `provision-*`, `acceptance-artifacts-*`, the staging folders (`windows-tests`, `live-tests`, `notices`, ...), the script tests' folders, and each set under `shots/` holding only pictures as `gpui-shots.ps1` names them (the list is at the top of `scripts/clean-lib.ps1`) | `clean.ps1` takes what was not made or written for 14 days. A `provision-*` is there only of a run that failed or was killed. One whose `acceptance.json` names a volume that still exists stays, and so does one with a `run-ledger.json`: its run left something in Docker ([testing.md](testing.md#what-a-run-leaves)) |
@@ -208,6 +210,16 @@ away after each run: it goes by age since it was last used, or past a size.
 | A test's folder in the system's temp, `luna-<name>-<process id>`, by the names the sources under `src-tauri/` give | `clean.ps1` takes one not made or written for 14 days with no process under that id, and names a younger one |
 | `test-build/accounts` (sign-ins), and everything else: notes, `*.txt` and patches, a git checkout or a folder holding one, any other name | until a person removes it |
 | The cargo registry volumes, `luna-xwin-cache` and `luna-fuzz-target` | until a person removes them: a few GB, which every build reads |
+
+For slices, an ancestor of master proves itself. After a squash, cleanup
+compares the slice with its merge base and looks for each changed path's exact
+file version and mode in master's history. It matches deletions against the
+version removed. A change incorporated into a different version of the same
+file can stay on the list for review. The raw history scan uses object IDs
+instead of reading and comparing patches for each slice. On a Windows checkout
+with about 2,300 commits, Git's raw scan took 0.27 seconds and the full patch
+scan took 24 seconds. `-Apply` rechecks master, open pull requests and
+worktrees, and deletes only the slice tips it listed.
 
 `clean.ps1` only names what it does not know as ours, so a new script's
 scratch waits for its pattern: once nothing in it is newer than 14 days, or at
@@ -547,6 +559,10 @@ macOS is built and tested there only ([ADR-0030](adr/0030-scope-of-0-20.md)).
 and by hand, keeping only what one finds as an artifact (see
 [testing.md](testing.md#fuzzing)).
 
+`.github/workflows/stale-slices.yml` fails weekly if an origin `slice/*` tip
+is at least 14 days old and has no open pull request. It lists the branches
+without deleting them.
+
 `.github/workflows/security.yml` runs the supply-chain checks and CodeQL on
 every pull request, every push to master, weekly and by hand
 ([Supply chain](#supply-chain)).
@@ -567,12 +583,13 @@ through an integration branch:
 
 1. Cut `iteration/<name>` from `origin/master`.
 2. Cut each slice's `slice/*` branch from the iteration branch. Once it has
-   passed CI on its own push and its reviews, squash it into the iteration
-   branch (`git merge --squash slice/<name>`, then one commit that follows the
-   commit rules: the slice's sentence and why). A master that moves is no
-   reason to rebase it. A slice that conflicts with the iteration branch has
-   the iteration branch merged into it, not a rebase, and passes CI again
-   before it is squashed in.
+   passed CI and review, check out the synced iteration branch and run
+   `./scripts/land-slice.ps1 slice/<name> <message-file>`. It checks CI on
+   the exact slice tip and validates the message, then squashes and pushes.
+   After the push it deletes the landed slice from origin and from local Git
+   if no worktree holds it. It prints the slice SHA for recovery. If the slice
+   conflicts, merge the iteration branch into it and run CI again before
+   landing it. Changes on master can wait until the end of the wave.
 3. Each push of the iteration branch runs CI on the slices combined so far. A
    slice that fails there is fixed before the PR is opened, by its author: on a
    `slice/<name>-fix` branch cut from the iteration branch and merged back like

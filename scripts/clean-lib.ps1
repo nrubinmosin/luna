@@ -1,11 +1,11 @@
-# What clean.ps1 finds and removes, apart from it so that the tests can point it
-# at made-up folders and volumes. Each finding says what it is, how big, when it
-# was last used, why, and whether -Apply takes it (Delete) or only names it.
+# What clean.ps1 finds and removes, apart from it so tests can point it at
+# made-up repositories, folders and volumes. Each finding says what it is,
+# how big, when it was last used, why, and whether -Apply takes it.
 #
-# Only what is known by its kind to be made by the builds and checks here is
-# ever removed: everything else in the places looked at is only named. Someone's
-# unsaved work beside it looks like any old folder.
+# Build leftovers must be recognized by kind. Slice branches need evidence of
+# landing. Other entries in the places looked at are only named.
 . "$PSScriptRoot/lib.ps1"
+. "$PSScriptRoot/slice-branches-lib.ps1"
 
 # Cargo targets not built for this long go whole; the other kinds live twice as
 # long.
@@ -20,7 +20,7 @@ $TargetPlaces = 'test-build/target', 'test-build/fake-cli-release-target', 'src-
 $hex = '[0-9a-f]{32}'
 $GeneratedFolders = "provision-$hex", 'provision-artifacts', "bind-$hex", "acceptance-artifacts-$hex", "image-baseline-$hex",
     'environment-test', "fake-cli-$hex", "w13a2?-$hex-work", 'probe-signin', "probe-check-$hex",
-    "(check-text|linux-cargo|clean-test|repair-test|windows-filter)-$hex", 'trim-target-[A-Za-z0-9]{6}', 'test-accounts-selftest-[0-9a-f]{8}',
+    "(check-text|linux-cargo|clean-test|slice-test|repair-test|windows-filter)-$hex", 'trim-target-[A-Za-z0-9]{6}', 'test-accounts-selftest-[0-9a-f]{8}',
     '(check-changes|live-tests-lib|notices-lib|release-lib|supply-chain)-tests', 'notices', 'live-tests', 'windows-tests',
     'windows-tests-package'
 $GeneratedFiles = '.*\.log', "w13a2?-$hex-proxy", "windows-tests-$hex\.json"
@@ -317,6 +317,112 @@ function Get-CleanWorktrees([string]$Root) {
         }
         $path
     }
+}
+
+# Raw diff keys use Git's quoted path and the exact mode and object at that path.
+# For removal, also require a historical removal of that specific preimage.
+function Get-SliceFileVersions([string[]]$Raw) {
+    foreach ($line in $Raw) {
+        if (-not $line) { continue }
+        if ($line -cnotmatch '^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [AMDT]\t(.+)$') {
+            throw 'unexpected Git raw diff record'
+        }
+        if ($Matches[2] -eq '000000') { "delete $($Matches[1]) $($Matches[3]) $($Matches[5])" }
+        else { "$($Matches[2]) $($Matches[4]) $($Matches[5])" }
+    }
+}
+
+function Find-SliceBranches([string]$Root) {
+    $local = @(Get-LocalSlices $Root)
+    $remote = $null
+    $master = $repo = $hold = $null
+    $pulls = @()
+    $dates = @{}
+    try {
+        if ('origin' -cnotin @(Invoke-SliceGit $Root @('remote'))) { throw 'no origin remote' }
+        $remote = Get-RemoteHeads $Root @('refs/heads/master', 'refs/heads/slice/*')
+        $master = $remote['refs/heads/master']
+        $remote.Remove('refs/heads/master') | Out-Null
+        if (-not $local -and -not $remote.Count) { return }
+        $dates = Get-RemoteTipDates $Root (@($remote.Values) + @($master) | Where-Object { $_ } | Select-Object -Unique)
+        if (-not $master) { throw 'origin has no master branch' }
+        $repo = Get-SliceOrigin $Root
+        $pulls = @(Get-OpenPullHeads $repo)
+    } catch { $hold = $_.Exception.Message }
+
+    $worktrees = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $local) { if ($item.Worktree) { $worktrees.Add($item.Ref, $item.Worktree) } }
+    $items = @($local) + @(if ($remote) {
+        foreach ($ref in $remote.Keys) {
+            [pscustomobject]@{ Ref = $ref; Sha = $remote[$ref]; Date = $dates[$remote[$ref]]; Symbolic = $null; Remote = $true }
+        }
+    })
+    if (-not $remote -and $hold) { New-Finding 'branch' 'origin/slice/*' '' $null "kept: $hold" $false }
+    $verdicts = @{}
+    $history = $null
+    $rawOptions = '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-color', '--no-relative'
+    foreach ($item in $items) {
+        $branch = $item.Ref.Substring('refs/heads/'.Length)
+        $name = if ($item.Remote) { "origin/$branch" } else { $branch }
+        $used = if ($item.Date) { [datetimeoffset]::FromUnixTimeSeconds([long]$item.Date).UtcDateTime }
+        $why = if ($worktrees.ContainsKey($item.Ref)) { "kept: checked out in $($worktrees[$item.Ref])" }
+        elseif ($item.Ref -cin $pulls) { 'kept: has an open pull request' }
+        elseif ($item.Symbolic) { 'kept: symbolic ref' }
+        elseif ($hold) { "kept: $hold" }
+        else {
+            if (-not $verdicts.ContainsKey($item.Sha)) {
+                $verdicts[$item.Sha] = try {
+                    $bases = @(Invoke-SliceGit $Root @('merge-base', '--all', $master, $item.Sha))
+                    if ($item.Sha -cin $bases) { 'its tip is in origin/master history' }
+                    elseif ($bases.Count -eq 1) {
+                        if ($null -eq $history) {
+                            $index = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                            $raw = Invoke-SliceGit $Root (@('-c', 'core.quotePath=true', 'log', '--format=', '--root', '--diff-merges=first-parent') + $rawOptions + $master)
+                            foreach ($version in Get-SliceFileVersions $raw) { $null = $index.Add($version) }
+                            $history = $index
+                        }
+                        $raw = Invoke-SliceGit $Root (@('-c', 'core.quotePath=true', 'diff') + $rawOptions + @($bases[0], $item.Sha, '--'))
+                        $versions = @(Get-SliceFileVersions $raw)
+                        if ($versions -and -not ($versions | Where-Object { -not $history.Contains($_) })) {
+                            'all changed file versions occur in origin/master history'
+                        }
+                    }
+                } catch { "kept: proof could not be completed: $($_.Exception.Message)" }
+            }
+            $verdicts[$item.Sha] ?? 'kept: landing has not been proven'
+        }
+        $judged = @{ Ref = $item.Ref; Sha = $item.Sha; Remote = $item.Remote; Master = $master; Repo = $repo }
+        New-Finding 'branch' $name '' $used $why ($why -cnotlike 'kept:*') $judged
+    }
+}
+
+function Remove-SliceFindings([string]$Root, $Findings) {
+    if (-not $Findings) { return }
+    $repo = Get-SliceOrigin $Root
+    $heads = Get-RemoteHeads $Root @('refs/heads/master')
+    $pulls = @(Get-OpenPullHeads $repo)
+    $failures = [Collections.Generic.List[string]]::new()
+    foreach ($finding in $Findings) {
+        $item = $finding.Judged
+        if (-not $finding.Delete -or $item.Ref -cnotlike 'refs/heads/slice/*') { throw "refusing to delete $($finding.Name)" }
+        $local = Get-LocalSlices $Root | Where-Object Ref -CEQ $item.Ref
+        $keep = if ($repo -ne $item.Repo -or $heads['refs/heads/master'] -cne $item.Master) { 'origin or its master tip changed since the proof' }
+        elseif ($item.Ref -cin $pulls) { 'now has an open pull request' }
+        elseif ($local -and $local.Worktree) { "checked out in $($local.Worktree)" }
+        if (-not $keep) {
+            try {
+                if ($item.Remote) { Remove-RemoteSlice $Root $item.Ref $item.Sha }
+                else { $keep = Remove-LocalSlice $Root $item.Ref $item.Sha }
+            } catch {
+                $failures.Add($finding.Name)
+                Write-Host "not removed $($finding.Name): $_"
+                continue
+            }
+        }
+        if ($keep) { Write-Host "left $($finding.Name): $keep" }
+        else { Write-Host "removed $($finding.Name) at $($item.Sha)" }
+    }
+    if ($failures.Count) { throw "branch cleanup failed for $($failures -join ', ')" }
 }
 
 # The named volumes of Luna's builds. Only the checkout copies and the Linux

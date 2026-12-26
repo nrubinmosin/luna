@@ -245,7 +245,7 @@ let d = std::env::temp_dir().join(format!("luna-{id}-{}.jsonl", std::process::id
     $outer = Join-Path $scratch 'outer'
     foreach ($at in $repo, (Join-Path $outer 'copy')) {
         New-Item -ItemType Directory -Force (Join-Path $at 'scripts') | Out-Null
-        foreach ($file in 'lib.ps1', 'clean-lib.ps1', 'clean.ps1', 'trim-target.sh') {
+        foreach ($file in 'lib.ps1', 'clean-lib.ps1', 'slice-branches-lib.ps1', 'ci-wait-lib.ps1', 'clean.ps1', 'trim-target.sh') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination (Join-Path $at 'scripts')
         }
     }

@@ -1,6 +1,6 @@
 #Requires -Version 7.4
-# What the builds and checks of this repository left behind and has not been
-# used for a while. Without a switch it only lists; -Apply deletes.
+# Landed slices and what the builds and checks left behind. Without a switch
+# it only lists; -Apply deletes.
 #
 #   ./scripts/clean.ps1           what would go: size, last use, why
 #   ./scripts/clean.ps1 -Apply    delete it
@@ -22,6 +22,7 @@ $clean = {
     $global:LASTEXITCODE = 0
     $held = Get-HeldTexts $docker
     $found = @(
+        Find-SliceBranches $RepoRoot
         Find-Leftovers $worktrees $held
         Find-TestTemp $held
         if ($docker) {
@@ -42,13 +43,15 @@ $clean = {
         return
     }
     $failed = 0
-    foreach ($finding in $take) {
+    try { Remove-SliceFindings $RepoRoot @($take | Where-Object Kind -CEQ 'branch') }
+    catch { $failed++; Write-Host "branch cleanup: $_" }
+    foreach ($finding in $take | Where-Object Kind -CNE 'branch') {
         try {
             $stays = Remove-Finding $finding (Get-HeldTexts $docker)
             Write-Host $(if ($stays) { "left $($finding.Name): $stays" } else { "removed $($finding.Name)" })
         } catch { $failed++; Write-Host "not removed $($finding.Name): $_" }
     }
-    if ($failed) { throw "$failed of $($take.Count) were not removed" }
+    if ($failed) { throw "$failed cleanup operations failed" }
 }
 
 # Deleting waits for a build in progress, whose targets and volumes these are.
