@@ -4909,6 +4909,105 @@ mod sent {
         assert_eq!(w.seats(), [s("c-parser"), s("c-codex")]);
     }
 
+    /// The keyboard stays the dialog's, not what had it before the press.
+    #[gpui::test]
+    fn a_dialog_that_calls_a_carry_off_keeps_the_keyboard(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.focus("c-parser");
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        pull(&mut w, pane);
+        w.keys("ctrl-n");
+        assert!(w.cx.update(|_, cx| crate::dialogs::showing(cx)));
+        assert_eq!(w.focused_terminal(), None);
+        release(&mut w, pane);
+        assert_eq!(w.focused_terminal(), None);
+    }
+
+    /// A panel open at the release, with no frame drawn since: the panes of
+    /// the last one are not asked.
+    #[gpui::test]
+    fn a_panel_opened_since_the_last_frame_takes_no_drop(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        pull(&mut w, pane);
+        assert!(landing(&mut w, "pane-2"));
+        let panels = w.view.read_with(w.cx, |v, _| v.panels.clone());
+        w.cx.update(|window, cx| {
+            panels.update(cx, |l, cx| l.open(crate::panels::Panel::Settings, window, cx));
+            let up = gpui::MouseUpEvent { button: MouseButton::Left, position: pane, modifiers: Modifiers::none(), click_count: 1 };
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        });
+        w.cx.run_until_parked();
+        assert!(panels.read_with(w.cx, |l, _| l.shown().is_some()));
+        assert_eq!(w.seats(), [s("c-parser"), s("c-codex")]);
+    }
+
+    /// A press not moved yet when a dialog comes up is no carry after it.
+    #[gpui::test]
+    fn a_dialog_drops_a_press_that_has_not_moved(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        w.keys("ctrl-n");
+        assert!(w.cx.update(|_, cx| crate::dialogs::showing(cx)));
+        w.keys("escape");
+        assert!(!w.cx.update(|_, cx| crate::dialogs::showing(cx)));
+        pull(&mut w, pane);
+        assert!(!drawn(&mut w, "landing"));
+        release(&mut w, pane);
+        assert_eq!((w.seats(), w.state().peek), (vec![s("c-parser"), s("c-codex")], None));
+    }
+
+    /// The window left with the button down: the release that may still come
+    /// puts nothing anywhere and clicks nothing, moved or not.
+    #[gpui::test]
+    fn a_window_left_calls_a_carry_off(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.cx.update(|window, _| window.activate_window());
+        w.cx.run_until_parked();
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        pull(&mut w, pane);
+        assert!(landing(&mut w, "pane-2"));
+        w.cx.deactivate_window();
+        w.cx.run_until_parked();
+        assert!(!drawn(&mut w, "landing"));
+        release(&mut w, pane);
+        assert_eq!((w.seats(), w.state().peek), (vec![s("c-parser"), s("c-codex")], None));
+
+        w.cx.update(|window, _| window.activate_window());
+        w.cx.run_until_parked();
+        press(&mut w, row);
+        w.cx.deactivate_window();
+        w.cx.run_until_parked();
+        release(&mut w, row);
+        assert_eq!(w.state().peek, None, "no click either");
+
+        w.cx.update(|window, _| window.activate_window());
+        w.cx.run_until_parked();
+        click(&mut w, "row-c-notes");
+        assert_eq!(w.state().peek, Some(Peek::Chat("c-notes".into())), "the next press is one of its own");
+    }
+
+    /// An ended chat off the board starts anew where it is sent, as a click
+    /// on its row does; one on the board only changes places.
+    #[gpui::test]
+    fn an_ended_chat_sent_to_a_pane_starts_anew_as_its_row_does(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let first = w.terminal_of("c-codex").unwrap();
+        assert!(w.mailbox.event(event::PTY_EXIT, json!({ "id": "c-codex", "code": 0, "generation": 1 })));
+        w.cx.run_until_parked();
+        w.ws(|w, cx| w.send(0, "c-codex".into(), cx));
+        assert_eq!(w.seats(), [s("c-codex"), s("c-parser")]);
+        assert_eq!(w.terminal_of("c-codex"), Some(first), "it still says it exited");
+        w.ws(|w, cx| w.send(0, "c-notes".into(), cx));
+        w.ws(|w, cx| w.send(0, "c-codex".into(), cx));
+        assert_eq!(w.seats(), [s("c-codex"), s("c-parser")]);
+        assert_ne!(w.terminal_of("c-codex"), Some(first));
+    }
+
     /// A CLI that asks for every motion of the mouse hears none of a carry
     /// over its terminal, nor its release; it does before and after.
     #[gpui::test]

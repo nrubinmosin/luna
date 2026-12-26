@@ -718,10 +718,12 @@ whose lists are available locally without opening a guest reader.
   pane under the pointer goes by hitbox (`is_hovered_at`), so a sidebar open
   over the board, the peek, a panel or a dialog stands before it. Buttons in
   the way are marked `apart` and start nothing. Esc is taken by a keystroke
-  interceptor held only while a chat moves. That, another board or layout,
-  the chat gone or a panel or dialog coming up calls it off: the keyboard goes
-  back where it was, and moves and the release are kept from everything until
-  the button is up. Files from outside the window come as gpui's own drag and
+  interceptor held only while a chat moves. That, another board or layout or
+  the chat gone calls it off: the keyboard goes back where it was, and moves
+  and the release are kept from everything until the button is up. The window
+  deactivated, or a panel or dialog up, does so for a press not yet moved too;
+  whether one is up is asked at each move and at the release, since a key can
+  open one before the next frame, and the keyboard is then left to it. Files from outside the window come as gpui's own drag and
   go to the terminal as before.
 - `put`, `swap` and `unseat` are the pane menu's moves; `evict` takes a
   deleted chat off every layout of every board, auto-tile closing each gap.

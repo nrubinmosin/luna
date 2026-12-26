@@ -17,9 +17,13 @@
 //! - Where a pane is, is a question of what the pointer would reach there
 //!   (its hitbox): a sidebar open over the board, the peek, a panel or a
 //!   dialog stands before the pane under it.
-//! - Esc, another board or layout, the chat gone from the list, a panel or a
-//!   dialog coming up: the carry is called off, the keyboard back where it
-//!   was, and the button's release after it is nothing's click.
+//! - Esc, another board or layout, the chat gone from the list: the carry is
+//!   called off, the keyboard back where it was, and the button's release
+//!   after it is nothing's click.
+//! - So do the window left for another and a panel or a dialog coming up, for
+//!   a press that has not moved yet as well. Whether one is up is asked at
+//!   each move and at the release, not of the last frame: a key opens one
+//!   before the next is drawn. The keyboard is then the panel's or dialog's.
 
 use crate::models::Models;
 use crate::scale::u;
@@ -146,7 +150,7 @@ impl Carry {
 
     /// Nothing moves: the keyboard goes back, and what is left of the press
     /// is let pass.
-    fn call_off(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn call_off(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.over = None;
         if let Some(h) = &mut self.held
             && h.stage != Stage::Off
@@ -161,7 +165,19 @@ impl Carry {
         }
     }
 
-    fn moved(&mut self, at: Point<Pixels>, models: &Models, window: &mut Window, cx: &mut Context<Self>) {
+    /// Called off for a panel or a dialog, which has the keyboard now.
+    fn give_way(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = &mut self.held {
+            h.keyboard = None;
+        }
+        self.call_off(window, cx);
+    }
+
+    /// `blocked`: a panel or a dialog is up now.
+    fn moved(&mut self, at: Point<Pixels>, models: &Models, blocked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if blocked {
+            return self.give_way(window, cx);
+        }
         let Some(h) = &mut self.held else { return };
         if h.stage == Stage::Pressed {
             let (x, y) = (f32::from(at.x - h.at.x), f32::from(at.y - h.at.y));
@@ -197,9 +213,9 @@ impl Carry {
     }
 
     /// The button up at `at`: whether the release is the carry's own.
-    fn let_go(&mut self, at: Point<Pixels>, models: &Models, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn let_go(&mut self, at: Point<Pixels>, models: &Models, blocked: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A release further on than the last move heard of.
-        self.moved(at, models, window, cx);
+        self.moved(at, models, blocked, window, cx);
         let over = self.over;
         if self.carried().is_some() {
             if let (Some(pane), Some(h)) = (over, &self.held) {
@@ -223,12 +239,21 @@ pub(crate) fn apart<E: InteractiveElement>(part: E, carry: &Entity<Carry>) -> E 
 }
 
 /// The window's own listeners for a carry, drawn last in every frame;
-/// `blocked` while a panel or a dialog is up.
-pub(crate) fn follow(carry: &Entity<Carry>, models: &Models, blocked: bool, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+/// `blocked` says whether a panel or a dialog is up.
+pub(crate) fn follow<B: Fn(&App) -> bool + Clone + 'static>(
+    carry: &Entity<Carry>,
+    models: &Models,
+    blocked: B,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<B> {
     {
         let c = carry.read(cx);
         let state = &models.workspace.read(cx).state;
-        if c.carried().is_some() && (blocked || !c.stands(state, cx)) {
+        if c.held.as_ref().is_some_and(|h| h.stage != Stage::Off) && blocked(cx) {
+            let carry = carry.clone();
+            window.defer(cx, move |window, cx| carry.update(cx, |c, cx| c.give_way(window, cx)));
+        } else if c.carried().is_some() && !c.stands(state, cx) {
             let carry = carry.clone();
             window.defer(cx, move |window, cx| carry.update(cx, |c, cx| c.call_off(window, cx)));
         }
@@ -253,7 +278,7 @@ pub(crate) fn follow(carry: &Entity<Carry>, models: &Models, blocked: bool, wind
                     if e.button == MouseButton::Left { c.held = None } else { c.call_off(window, cx) }
                 });
             });
-            let (moved, at) = (carry.clone(), models.clone());
+            let (moved, at, up) = (carry.clone(), models.clone(), blocked.clone());
             window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || moved.read(cx).held.is_none() {
                     return;
@@ -261,9 +286,10 @@ pub(crate) fn follow(carry: &Entity<Carry>, models: &Models, blocked: bool, wind
                 // With the button up it was let go where the window did not
                 // hear of it.
                 let down = e.pressed_button == Some(MouseButton::Left);
+                let up = up(cx);
                 moved.update(cx, |c, cx| {
                     if down {
-                        c.moved(e.position, &at, window, cx);
+                        c.moved(e.position, &at, up, window, cx);
                     } else {
                         c.call_off(window, cx);
                         c.held = None;
@@ -274,10 +300,11 @@ pub(crate) fn follow(carry: &Entity<Carry>, models: &Models, blocked: bool, wind
                 }
             });
             window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && e.button == MouseButton::Left
-                    && carry.update(cx, |c, cx| c.let_go(e.position, &models, window, cx))
-                {
+                if phase != DispatchPhase::Capture || e.button != MouseButton::Left {
+                    return;
+                }
+                let up = blocked(cx);
+                if carry.update(cx, |c, cx| c.let_go(e.position, &models, up, window, cx)) {
                     cx.stop_propagation();
                 }
             });

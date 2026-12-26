@@ -238,7 +238,13 @@ pane for it, up to four. **Left** and **Right** move along the buttons.
 
 **Dragging.** Drag a chat's row onto a pane to put it there by the same rules,
 or a pane's title bar onto another pane to swap the two. The pane it would land
-in is marked. **Esc**, or letting go anywhere else, changes nothing.
+in is marked. **Esc**, letting go anywhere else, switching to another window or
+a dialog opening changes nothing.
+
+**A chat whose CLI has exited.** While it stays on screen, its pane says so,
+also after it swaps places. Once it has been off screen, bringing it back
+starts its CLI again, whether you click its row, use a **Pane** button or drag
+it onto a pane.
 
 **Panes.** The title bar shows the status, draft indicator, name, helper
 counts, launch folder, model, effort, provider-colored account and context

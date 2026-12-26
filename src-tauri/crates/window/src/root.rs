@@ -94,6 +94,8 @@ impl LunaWindow {
             } else {
                 crate::diagnostics::keys::unfocused();
                 crate::library::signal::backgrounded(cx);
+                // The button may come up where the window does not hear of it.
+                this.carry.update(cx, |c, cx| c.call_off(window, cx));
             }
         }));
         let carry = cx.new(|_| Carry::default());
@@ -268,7 +270,7 @@ impl LunaWindow {
     }
 
     fn overlay_open(&self, cx: &gpui::App) -> bool {
-        self.panels.read(cx).shown().is_some() || self.dialogs.read(cx).open.is_some()
+        overlaid(&self.panels, &self.dialogs, cx)
     }
 
     fn seam(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -280,6 +282,11 @@ impl LunaWindow {
             None => log::warn!("new chat: the new-chat dialog is not in this build yet"),
         }
     }
+}
+
+/// Whether a panel or a dialog is up, over all of the board.
+fn overlaid(panels: &Entity<PanelLayer>, dialogs: &Entity<DialogLayer>, cx: &gpui::App) -> bool {
+    panels.read(cx).shown().is_some() || dialogs.read(cx).open.is_some()
 }
 
 impl Render for LunaWindow {
@@ -387,7 +394,8 @@ impl Render for LunaWindow {
             div().absolute().top(px(1.)).left(px(1.)).right(px(1.)).bottom(px(1.)).child(self.panels.clone()).child(self.dialogs.clone());
         #[cfg(feature = "shots")]
         let overlays = overlays.children(self.gallery.map(|page| crate::kit::gallery::gallery(&p, page, window, cx)));
-        let blocked = self.overlay_open(cx);
+        let (panels, dialogs) = (self.panels.clone(), self.dialogs.clone());
+        let blocked = move |cx: &gpui::App| overlaid(&panels, &dialogs, cx);
         let follow = carry::follow(&self.carry, &self.primary, blocked, window, cx);
         div()
             .id("luna-window")
