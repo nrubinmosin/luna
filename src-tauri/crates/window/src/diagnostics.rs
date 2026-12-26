@@ -128,13 +128,20 @@ pub fn start_ui() {
     UI.set(true);
     visible(true);
     #[cfg(windows)]
-    gpui_windows::observe_draws(|present, enter| {
+    gpui_platform_windows::observe_draws(|present, enter| {
         let slot = if present { &PRESENT } else { &DRAW };
         if enter {
             slot.set(Some(doing(if present { Activity::Present } else { Activity::Draw })));
         } else {
             slot.take();
         }
+    });
+    // A GPU that is behind no longer holds the window (vendor/PATCHES.md,
+    // 7), so no freeze record names it: the frame that waits for it does.
+    #[cfg(windows)]
+    gpui_platform_windows::observe_frames_put_off(|ended, held| {
+        let kind = if ended { "frame-put-off-ended" } else { "frame-put-off-started" };
+        report(kind, "gpu-present", held.as_millis() as u64);
     });
 }
 

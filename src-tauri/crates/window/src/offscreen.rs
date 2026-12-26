@@ -1,6 +1,6 @@
 //! Where the test build's background window goes: past the right edge of
 //! every display, opened without focus, so it covers nothing and is never
-//! activated (the patched gpui-pre-windows keeps such a window where it is
+//! activated (the patched gpui_platform_windows keeps such a window where it is
 //! put and off the taskbar: vendor/PATCHES.md, patch 2).
 
 use gpui::{App, Bounds, Pixels, Size, point, px};
@@ -8,7 +8,7 @@ use gpui::{App, Bounds, Pixels, Size, point, px};
 /// A margin past the virtual screen's right edge, in physical pixels.
 const MARGIN_PX: i32 = 200;
 
-/// Bounds of `size` past the right edge of every display. gpui-pre-windows
+/// Bounds of `size` past the right edge of every display. gpui_platform_windows
 /// converts the origin to physical pixels with the primary display's scale,
 /// and each display's logical bounds are scaled by its own factor, so the
 /// right edge comes from the virtual screen in physical pixels, divided by the

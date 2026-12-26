@@ -74,6 +74,8 @@ mod throttle;
 mod to_compact;
 mod token_use;
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 /// The transcript readers as pure functions of a file's bytes, for the fuzz
 /// targets in fuzz/: the one way into the crate from outside it.
 #[doc(hidden)]
@@ -143,24 +145,49 @@ pub fn run() {
     // Nothing of the window's was started when it cannot open (no usable GPU
     // device, shaders that do not compile): the log says why, the person is
     // told where to read it, and the core, if one runs, runs on with its
-    // sessions. gpui says so either by returning an error or, where DirectX
-    // will not start on any device (gpui-pre-windows' `attach_gpu`), by
-    // panicking before the window opens; a panic once it is open goes on as
-    // a panic. The release profile unwinds (no `panic = "abort"`), so the
-    // panic is caught here, the panic hook having logged it.
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(native::run));
-    let why = match ran {
-        Ok(Ok(())) => return,
-        Ok(Err(why)) => why,
-        Err(panic) if !native::opened() => panic_text(panic.as_ref()),
-        Err(panic) => std::panic::resume_unwind(panic),
-    };
+    // sessions. gpui says so by returning an error or by a panic.
+    let single = Arc::new(Mutex::new(Some(single)));
+    end_on_a_panic_before_the_window(&single);
+    if let Err(why) = native::run() {
+        window_failed(&why, &single);
+    }
+}
+
+/// Has a panic of this thread, the window's, end the launch as a window that
+/// cannot open does, as long as it is not open. In the hook, since the panic
+/// may never get back to `run`: the window's own view and its first draw run
+/// inside a window procedure, which Rust aborts at rather than unwind through.
+/// (Where DirectX will not start on any device, `attach_gpu` of
+/// gpui_platform_windows panics outside of one.) A panic once the window is
+/// open goes on as one.
+fn end_on_a_panic_before_the_window(single: &Arc<SingleGuard>) {
+    let window = std::thread::current().id();
+    // `run`'s stays the one that is dropped as it ends.
+    let single = Arc::downgrade(single);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        if std::thread::current().id() != window || native::opened() {
+            return;
+        }
+        if let Some(single) = single.upgrade() {
+            window_failed(&panic_text(info.payload()), &single);
+            log::flush();
+            std::process::exit(1);
+        }
+    }));
+}
+
+/// The single instance's claim, until a window that cannot open lets it go.
+type SingleGuard = Mutex<Option<desktop::single::Guard>>;
+
+fn window_failed(why: &str, single: &SingleGuard) {
     log::error("window", &format!("the window cannot open: {why}"));
     // Let go of the single instance before anything waits on the person: a
     // launch while the box is up, once the GPU is back, would otherwise hand
     // itself over to this process, which has no window to bring up.
-    drop(single);
-    cannot_open(&why);
+    drop(single.lock().unwrap_or_else(PoisonError::into_inner).take());
+    cannot_open(why);
 }
 
 /// What a panic said, for the person and the log.
@@ -176,7 +203,10 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// why: a launch that ends with nothing shown, after an update say, would
 /// otherwise look as if Luna never started. Windows only; not for the test
 /// build in the background, which puts nothing on the screen of the person
-/// at it. The message box is modal and returns once it is closed.
+/// at it. Returns once the box is closed. The box is a thread's of its own: it
+/// passes on its thread's messages, and a window half open, stopped in the
+/// middle of a draw, must take none. So where that thread cannot be started
+/// there is no box: the log has said why.
 fn cannot_open(why: &str) {
     #[cfg(windows)]
     if !background() {
@@ -185,7 +215,12 @@ fn cannot_open(why: &str) {
         let text = HSTRING::from(window_failed_text(why, log::path()));
         let title = HSTRING::from(desktop::product_name());
         // SAFETY: both strings outlive the call; no owner window.
-        unsafe { MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+        let show = || unsafe { MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+        std::thread::scope(|scope| {
+            if let Ok(shown) = std::thread::Builder::new().name("cannot-open".into()).spawn_scoped(scope, show) {
+                let _ = shown.join();
+            }
+        });
     }
     #[cfg(not(windows))]
     let _ = why;

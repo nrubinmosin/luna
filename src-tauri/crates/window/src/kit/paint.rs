@@ -520,6 +520,17 @@ pub fn under_bar(p: &Palette) -> Vec<BoxShadow> {
     stack([shadow(0., 1., 0., 0., l.hi, true), shadow(0., 4., 10., -6., l.sh2, false)])
 }
 
+/// The soft shadow of the board's panes on a bar below it, over the bar's
+/// ground, from `left` on, where the board starts. The bar is painted after
+/// the panes and covers what they cast on it themselves.
+pub fn board_shade(p: &Palette, left: f32) -> Div {
+    // The panes end this far inside the board.
+    const IN: f32 = 4.;
+    const TALL: f32 = 100.;
+    let cast = div().absolute().left(u(left + IN)).right(u(IN)).top(u(-IN - TALL)).h(u(TALL)).rounded(u(R_CARD)).shadow(card_shadow(p));
+    div().absolute().inset_0().overflow_hidden().child(cast)
+}
+
 /// A hairline that fades out at both ends, the only line in the kit, with
 /// the space it takes between two things.
 pub fn fade(p: &Palette) -> Div {

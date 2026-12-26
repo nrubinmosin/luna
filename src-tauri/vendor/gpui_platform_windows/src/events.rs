@@ -17,19 +17,23 @@ use windows::{
     core::PCWSTR,
 };
 
+#[cfg(feature = "d3d11")]
+use crate::graphics::GraphicsSession;
 use crate::*;
 use gpui::*;
 
 pub(crate) const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
-pub(crate) const WM_GPUI_CLOSE_ONE_WINDOW: u32 = WM_USER + 2;
-pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_USER + 3;
-pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
-pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
-pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
-pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
-pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_GPUI_CURSOR_STYLE_CHANGED + 1;
+pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD + 1;
+pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_GPUI_DOCK_MENU_ACTION + 1;
+pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WINDOW + 1;
+pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
+pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
+pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+// luna patch (7): window.rs, try_again_after.
+pub(crate) const PUT_OFF_TIMER_ID: usize = 2;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -112,7 +116,7 @@ impl WindowsWindowInner {
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
-            WM_DESTROY => self.handle_destroy_msg(handle),
+            WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -162,14 +166,19 @@ impl WindowsWindowInner {
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED
-            | WM_GPUI_FORCE_UPDATE_WINDOW
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
+            WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED | WM_GPUI_FORCE_UPDATE_WINDOW => {
+                self.handle_gpui_events(handle, msg, wparam, lparam)
+            }
+            #[cfg(feature = "d3d11")]
+            WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
         // luna patch: frames through input (window.rs, KeepAlive).
         if crate::window::counts_as_input(msg, wparam) {
             crate::window::keep_alive(handle);
+            // luna patch (7).
+            self.state.hurry_waiting_frame();
         }
         if let Some(n) = handled {
             LRESULT(n)
@@ -178,7 +187,7 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_move_msg(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let origin = logical_point(
             lparam.signed_loword() as f32,
             lparam.signed_hiword() as f32,
@@ -281,16 +290,11 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
-        if should_resize_renderer
-            && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
-        {
-            log::error!("Failed to resize renderer, invalidating devices: {}", e);
-            self.state
-                .invalidate_devices
-                .store(true, std::sync::atomic::Ordering::Release);
-            // luna patch: frames on demand (window.rs, frame_waker). The
-            // vsync thread sleeps until signaled and reads the flag only
-            // then: wake it to recover the devices now.
+        if should_resize_renderer {
+            self.state.renderer.borrow_mut().resize(device_size);
+            // luna patch: frames on demand (window.rs, frame_waker). A resize
+            // that failed has the devices recreated by the vsync thread, which
+            // sleeps until signaled and looks only then: wake it to look now.
             crate::window::frame_demand_event().set();
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
@@ -330,7 +334,19 @@ impl WindowsWindowInner {
             while let Some(Ok(runnable)) = runnables.next() {
                 WindowsDispatcher::execute_runnable(runnable);
             }
+            // luna patch (7): this timer runs faster than the display, and a
+            // draw of its own would validate the window and so take the paint
+            // the vsync thread asks for, which is a waiting frame's next try.
+            // (Not to be borrowed: a draw is under way, and defers this one.)
+            if self.state.renderer.try_borrow().is_ok_and(|renderer| renderer.has_waiting_frame()) {
+                return Some(0);
+            }
             self.handle_paint_msg(handle)
+        } else if wparam.0 == PUT_OFF_TIMER_ID {
+            // luna patch (7): once only.
+            unsafe { KillTimer(Some(handle), PUT_OFF_TIMER_ID).log_err() };
+            crate::window::ask_vsync_thread(handle);
+            Some(0)
         } else {
             None
         }
@@ -341,13 +357,26 @@ impl WindowsWindowInner {
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
-        let mut callback = self.state.callbacks.should_close.take()?;
-        let should_close = callback();
-        self.state.callbacks.should_close.set(Some(callback));
-        if should_close { None } else { Some(0) }
+        if let Some(mut callback) = self.state.callbacks.should_close.take() {
+            let should_close = callback();
+            self.state.callbacks.should_close.set(Some(callback));
+            if !should_close {
+                return Some(0);
+            }
+        }
+
+        // DefWindowProcW would destroy the HWND before GPUI processes the close.
+        // Leave native destruction to WindowsWindow::drop.
+        if let Some(callback) = self.state.callbacks.close.take() {
+            callback();
+        }
+        Some(0)
     }
 
-    fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_destroy_msg(&self) -> Option<isize> {
+        self.destroyed.set(true);
+        // Windows also destroys owned windows when their owner is destroyed.
+        self.unregister();
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -359,15 +388,6 @@ impl WindowsWindowInner {
 
         if let Some(callback) = callback {
             callback();
-        }
-        unsafe {
-            PostMessageW(
-                Some(self.platform_window_handle),
-                WM_GPUI_CLOSE_ONE_WINDOW,
-                WPARAM(self.validation_number),
-                LPARAM(handle.0 as isize),
-            )
-            .log_err();
         }
         Some(0)
     }
@@ -969,9 +989,9 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_display_change_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-        // luna patch (7): a window with no monitor (they sleep, a remote
+        // luna patch (9): a window with no monitor (they sleep, a remote
         // session ends, or it is stranded off the layout) is said once, until a
         // change finds it one again: every change while it lasts comes here.
         let lost = new_monitor.is_invalid();
@@ -987,12 +1007,20 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn set_display(&self, display: WindowsDisplay) {
+    // Windows can deliver `WM_DISPLAYCHANGE` and `WM_MOVE` while GPUI is
+    // updating a window (e.g. a clipboard read during a draw pumps sent
+    // messages), so report the change after that update completes.
+    fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
-        if let Some(mut callback) = self.state.callbacks.display_changed.take() {
-            callback();
-            self.state.callbacks.display_changed.set(Some(callback));
-        }
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                if let Some(mut callback) = this.state.callbacks.display_changed.take() {
+                    callback();
+                    this.state.callbacks.display_changed.set(Some(callback));
+                }
+            })
+            .detach();
     }
 
     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -1312,6 +1340,17 @@ impl WindowsWindowInner {
         None
     }
 
+    /// The vsync thread saw the window become presentable or stop being so.
+    /// Cloaking, e.g. switching virtual desktops, sends the window no message
+    /// of its own.
+    fn handle_presentability_changed(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+        if wparam.0 != self.validation_number {
+            return None;
+        }
+        self.report_visibility();
+        Some(0)
+    }
+
     // The window procedure can run while GPUI is updating this window (e.g.
     // `ShowWindow` from an action handler), so deliver observers after that
     // update completes, as activation does. The state is read at delivery so
@@ -1323,6 +1362,8 @@ impl WindowsWindowInner {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                // luna patch (7).
+                this.state.resume_waiting_frame();
                 let visibility = this.visibility();
                 if this.state.last_visibility.get() == Some(visibility) {
                     return;
@@ -1349,23 +1390,21 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+            #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
+    #[cfg(feature = "d3d11")]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
-        let devices = lparam.0 as *const DirectXDevices;
-        let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
+        let graphics = lparam.0 as *const GraphicsSession;
+        // The sender keeps the graphics handle alive for the synchronous message.
+        let graphics = unsafe { &*graphics };
+        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
             panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
@@ -1408,7 +1447,6 @@ impl WindowsWindowInner {
             return Some(0);
         };
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
-        let presents_before = crate::window::presents();
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
         self.state.direct_manipulation.update();
@@ -1424,6 +1462,18 @@ impl WindowsWindowInner {
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
+        // luna patch (7): a frame put off goes first, and while it still waits
+        // nothing new is drawn: the GPU is behind, and the newest state is
+        // drawn once it has caught up (put_off.rs).
+        if !self.state.show_waiting_frame() {
+            self.state.force_render_pending.set(force_render);
+            self.state.callbacks.request_frame.set(Some(request_frame));
+            return Some(0);
+        }
+        let presents_before = crate::window::presents();
+        // luna patch (8): evicted glyphs are drawn anew, by every view: a cached
+        // one would replay the tiles that are gone.
+        let force_render = self.state.renderer.borrow().trim_atlas() || force_render;
         if force_render {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.
@@ -1438,7 +1488,9 @@ impl WindowsWindowInner {
         // frame.
         let kept_alive = crate::window::kept_alive(handle);
         request_frame(RequestFrameOptions {
-            require_presentation: kept_alive,
+            // luna patch (7): a frame still owed after that was lost with its
+            // back buffer (a resize, a lost device).
+            require_presentation: kept_alive || self.state.put_off.get().owed(),
             force_render,
             signal_at,
             signal_source,
@@ -1447,9 +1499,12 @@ impl WindowsWindowInner {
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         // luna patch: validated before the draw (above); retry a frame
-        // that was not presented.
+        // that was not presented, unless it was put off: that has asked for
+        // its own (WindowsWindowState::after_present).
         if crate::window::presents() == presents_before {
-            crate::window::retry_frame(handle);
+            if !self.state.renderer.borrow().has_waiting_frame() {
+                crate::window::retry_frame(handle);
+            }
         } else if kept_alive {
             crate::window::keep_alive_frame(handle);
         }

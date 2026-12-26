@@ -24,6 +24,16 @@ Over a hidden window whose thread has done nothing for a second, with
 nothing left to report, the watchdog sleeps up to 2 s at a time; work
 starting on that thread, or the window showing, wakes it at once.
 
+On Windows a frame the GPU has no room for is put off, and the window goes on
+([native-window.md](native-window.md)), so no freeze record names that wait.
+`frame-put-off-started` says that a window's frame has been put off for
+500 ms, and `frame-put-off-ended` that the window shows a frame again, with
+the whole time. Both have the activity `gpu-present`. A shorter wait leaves no
+record. The time counts tries, each gap between two for at most 400 ms, so a
+window hidden meanwhile does not add its hidden time. The records say that
+DXGI reported the GPU as busy, not what kept it busy. Key timing ends at the
+paint, before the present, so a frame put off is not in `key-to-paint`.
+
 Key timing follows short terminal input through the shared Claude Code and
 Codex PTY path. Clipboard and published attachment pastes retain the usual
 zero request ID. The sampled send
@@ -167,7 +177,7 @@ resumes when its link comes up.
 The Windows log bridge omits GPUI's access-denied cursor lookup on an
 inaccessible input desktop. "No monitor detected!", when a window's display
 changes while it is on no monitor, is one warning until a change finds it one
-again (vendor/PATCHES.md, patch 7). Failed drawing and device loss retain
+again (vendor/PATCHES.md, patch 9). Failed drawing and device loss retain
 their original detail.
 
 A warning is for something a person or a developer should look into. A

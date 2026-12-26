@@ -79,7 +79,9 @@ pub use shots::{bench, load, run as shots};
 pub use term::SessionSpec;
 pub use term::paste::Provider;
 
-use gpui::{App, AppContext, DisplayId, Entity, Size, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size};
+use gpui::{
+    App, AppContext, DisplayId, Entity, Size, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+};
 use gpui_component::Root;
 use models::Models;
 use std::cell::{Cell, RefCell};
@@ -120,7 +122,7 @@ const MIN_SIZE: Size<gpui::Pixels> = size(px(900.), px(600.));
 pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), String> {
     #[cfg(windows)]
     if options.background {
-        gpui_windows::set_unattended_windows(true);
+        gpui_platform_windows::set_unattended_windows(true);
     }
     let failed = Rc::new(RefCell::new(None));
     let failure = failed.clone();
@@ -169,23 +171,28 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
         } else {
             desktop::initial(&*models.host, SIZE, MIN_SIZE, cx)
         };
-        match open(&models, &title, bounds, display, background, cx) {
-            Ok((_window, _view)) => {
-                #[cfg(windows)]
-                watch_digits(&models, cx);
-                #[cfg(luna_test)]
-                if let Some(file) = drive_file {
-                    drive::start(file, _window.into(), _view, cx);
+        let opening = open(&models, &title, bounds, display, background, cx);
+        cx.spawn(async move |cx| {
+            let made = opening.await;
+            cx.update(|cx| match made {
+                Ok((_window, _view)) => {
+                    #[cfg(windows)]
+                    watch_digits(&models, cx);
+                    #[cfg(luna_test)]
+                    if let Some(file) = drive_file {
+                        drive::start(file, _window.into(), _view, cx);
+                    }
+                    opened.set(true);
+                    begin(&models, cx);
+                    on_open();
                 }
-                opened.set(true);
-                begin(&models, cx);
-                on_open();
-            }
-            Err(e) => {
-                *failure.borrow_mut() = Some(format!("{e:#}"));
-                cx.quit();
-            }
-        }
+                Err(e) => {
+                    *failure.borrow_mut() = Some(format!("{e:#}"));
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
     failed.take().map_or(Ok(()), Err)
 }
@@ -516,7 +523,7 @@ fn open(
     display: Option<DisplayId>,
     background: bool,
     cx: &mut App,
-) -> gpui::Result<(WindowHandle<Root>, Entity<root::LunaWindow>)> {
+) -> Task<gpui::Result<(WindowHandle<Root>, Entity<root::LunaWindow>)>> {
     let options = WindowOptions {
         window_bounds: Some(bounds),
         // The display whose pixels `bounds` are in (desktop.rs `initial`).
@@ -537,8 +544,9 @@ fn open(
         ..Default::default()
     };
     let models = models.clone();
-    let mut root = None;
-    let window = cx.open_window(options, |window: &mut Window, cx| {
+    let root = Rc::new(RefCell::new(None));
+    let made = root.clone();
+    let window = cx.open_window(options, move |window: &mut Window, cx| {
         models.host.watch_motion(window);
         // The title bar shares its placement keeper with the native close
         // handler. A background window has no placement to keep.
@@ -550,8 +558,11 @@ fn open(
         window.on_window_should_close(cx, move |window, cx| {
             weak.upgrade().map(|view| view.read(cx).title_bar.clone()).is_none_or(|bar| bar.update(cx, |bar, cx| bar.close(window, cx)))
         });
-        root = Some(view.clone());
+        *made.borrow_mut() = Some(view.clone());
         cx.new(|cx| Root::new(view, window, cx))
-    })?;
-    Ok((window, root.expect("the window's view was made")))
+    });
+    cx.spawn(async move |_| {
+        let window = window.await?;
+        Ok((window, root.take().expect("the window's view was made")))
+    })
 }

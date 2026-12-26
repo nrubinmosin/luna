@@ -32,7 +32,7 @@
 //!
 //! The digits (Ctrl's and Alt's) go by the physical key, as the page's `e.code` did, on any
 //! layout. gpui on Windows names a key by the character the layout gives
-//! it (vendor/gpui-pre-windows events.rs `parse_normal_key`): the digit
+//! it (vendor/gpui_platform_windows events.rs `parse_normal_key`): the digit
 //! row's first key is `1` on US QWERTY but `&` on French AZERTY, and with
 //! Shift it is named by its shifted character and the Shift dropped, so
 //! Ctrl+Shift+1 comes as `ctrl-!` on QWERTY (which `ctrl-shift-1` never
@@ -295,7 +295,7 @@ pub(crate) fn key_is_down(vk: u16) -> bool {
 }
 
 /// What the keyboard layout in use calls the key `vk`, as gpui names a
-/// keystroke from it (vendor/gpui-pre-windows keyboard.rs `get_keystroke_key`):
+/// keystroke from it (vendor/gpui_platform_windows keyboard.rs `get_keystroke_key`):
 /// its character lowercased, with Shift up and with Shift down; a keypad
 /// digit is its digit either way. Asked of the window thread's layout,
 /// without changing the keyboard's state (a dead key stays as it was).

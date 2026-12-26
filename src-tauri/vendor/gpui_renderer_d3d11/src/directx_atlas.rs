@@ -1,19 +1,67 @@
-use etagere::BucketedAtlasAllocator;
+use etagere::AtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     },
-    Dxgi::Common::*,
+    Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_SAMPLE_DESC,
+    },
 };
 
 use gpui::{
-    AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(1024),
+    height: DevicePixels(1024),
+};
+
+const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(16384),
+    height: DevicePixels(16384),
+};
+
+const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+
+/// luna patch (8): what a window's rasterized glyphs and icons may take.
+/// gpui removes them only when the scale factor changes, so every font size,
+/// weight and character ever shown adds to them. Far above what one frame
+/// needs: a 3840x2160 screen covered with distinct glyphs is 32 MiB. Looked at
+/// between frames only, so a frame may go over it (`GlyphRoom`).
+pub(crate) const GLYPH_BUDGET: usize = 64 * 1024 * 1024;
+
+/// luna patch (8): what the frame drawn after an eviction took. A scene that
+/// needs more than the budget by itself would otherwise be evicted and drawn
+/// anew by every draw, changed or not, and without end while presents are
+/// refused in between.
+#[derive(Default)]
+struct GlyphRoom {
+    rebuilding: bool,
+    rebuilt: usize,
+}
+
+impl GlyphRoom {
+    /// The budget, or what that frame took and some room for the next ones to
+    /// differ from it.
+    fn limit(&self, budget: usize) -> usize {
+        budget.max(self.rebuilt + budget / 4)
+    }
+}
+
+fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
+    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+}
+
+pub(crate) struct DirectXAtlas {
+    state: Mutex<AtlasState<DirectXAtlasTextures>>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
 
 struct DirectXAtlasTextures {
     device: ID3D11Device,
@@ -21,12 +69,17 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    // luna patch (8).
+    glyph_room: GlyphRoom,
 }
 
 struct DirectXAtlasTexture {
     id: AtlasTextureId,
+    dedicated: bool,
+    is_image: bool,
+    byte_size: usize,
     bytes_per_pixel: u32,
-    allocator: BucketedAtlasAllocator,
+    allocator: AtlasAllocator,
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
@@ -34,13 +87,19 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        DirectXAtlas(Mutex::new(AtlasState::new(DirectXAtlasTextures {
+        let state = AtlasState::new(DirectXAtlasTextures {
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
-        })))
+            glyph_room: Default::default(),
+        });
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
+        DirectXAtlas {
+            state: Mutex::new(state),
+            glyphs_invalidated,
+        }
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -51,9 +110,34 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    /// luna patch (8): removes every glyph and icon once their textures take
+    /// more than `budget` bytes, and says whether it did. Images stay: gpui
+    /// removes those itself when they are dropped. Not again before the scene
+    /// has drawn enough that was not in it then (`GlyphRoom`).
+    pub(crate) fn evict_glyphs_over(&self, budget: usize) -> bool {
+        let mut state = self.state.lock();
+        if state.backend.glyph_bytes() <= state.backend.glyph_room.limit(budget) {
+            return false;
+        }
+        state.remove_where(|key| !matches!(key, AtlasKey::Image(_)));
+        state.backend.glyph_room.rebuilding = true;
+        true
+    }
+
+    /// luna patch (8): a scene is complete, its tiles all in the atlas.
+    pub(crate) fn scene_built(&self) {
+        let mut state = self.state.lock();
+        if state.backend.glyph_room.rebuilding {
+            state.backend.glyph_room = GlyphRoom {
+                rebuilding: false,
+                rebuilt: state.backend.glyph_bytes(),
+            };
+        }
     }
 
     pub(crate) fn handle_device_lost(
@@ -61,13 +145,14 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        let mut lock = self.0.lock();
-        lock.clear(|textures| {
+        self.state.lock().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            // luna patch (8): what a scene took went with its textures.
+            textures.glyph_room = GlyphRoom::default();
         });
     }
 }
@@ -80,11 +165,23 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
+    }
+
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.state.lock().remove_where(predicate);
+    }
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
 
@@ -92,11 +189,12 @@ impl AtlasBackend for DirectXAtlasTextures {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
+        is_image: bool,
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
         let tile = self
-            .allocate(size, kind)
+            .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
         let texture = self
             .texture(tile.texture_id)
@@ -128,15 +226,39 @@ impl AtlasBackend for DirectXAtlasTextures {
             }
         }
     }
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        self.texture(texture_id)
+            .map_or(0, |texture| texture.byte_size)
+    }
 }
 
 impl DirectXAtlasTextures {
+    // luna patch (8).
+    fn glyph_bytes(&self) -> usize {
+        [&self.monochrome_textures, &self.polychrome_textures, &self.subpixel_textures]
+            .into_iter()
+            .flat_map(|list| list.textures.iter().flatten())
+            .filter(|texture| !texture.is_image)
+            .map(|texture| texture.byte_size)
+            .sum()
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
+        is_image: bool,
     ) -> Option<AtlasTile> {
+        if size.width.0 <= 0
+            || size.height.0 <= 0
+            || size.width > MAX_ATLAS_SIZE.width
+            || size.height > MAX_ATLAS_SIZE.height
         {
+            return None;
+        }
+        let dedicated = is_dedicated_size(size);
+        if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
@@ -146,13 +268,14 @@ impl DirectXAtlasTextures {
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
+                .filter(|texture| !texture.dedicated && texture.is_image == is_image)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
             }
         }
 
-        let texture = self.push_texture(size, texture_kind)?;
+        let texture = self.push_texture(size, texture_kind, dedicated, is_image)?;
         texture.allocate(size)
     }
 
@@ -160,18 +283,14 @@ impl DirectXAtlasTextures {
         &mut self,
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
+        dedicated: bool,
+        is_image: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
+        let size = if dedicated {
+            min_size.min(&MAX_ATLAS_SIZE)
+        } else {
+            DEFAULT_ATLAS_SIZE
         };
-        // Max texture size for DirectX. See:
-        // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
-        const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(16384),
-            height: DevicePixels(16384),
-        };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -230,13 +349,19 @@ impl DirectXAtlasTextures {
                 .ok()?;
             [view]
         };
+        let byte_size = (size.width.0 as usize)
+            .saturating_mul(size.height.0 as usize)
+            .saturating_mul(bytes_per_pixel as usize);
         let atlas_texture = DirectXAtlasTexture {
             id: AtlasTextureId {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
             },
+            dedicated,
+            is_image,
+            byte_size,
             bytes_per_pixel,
-            allocator: etagere::BucketedAtlasAllocator::new(device_size_to_etagere(size)),
+            allocator: AtlasAllocator::new(device_size_to_etagere(size)),
             texture,
             view,
             live_atlas_keys: 0,
@@ -262,6 +387,9 @@ impl DirectXAtlasTextures {
 
 impl DirectXAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
+            return None;
+        }
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
         let tile = AtlasTile {
             texture_id: self.id,
@@ -342,7 +470,7 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ImageId, RenderImageParams};
+    use gpui::{FontId, GlyphId, ImageId, RenderGlyphParams, RenderImageParams, px};
     use std::borrow::Cow;
     use windows::Win32::{
         Foundation::HMODULE,
@@ -389,6 +517,114 @@ mod tests {
             .expect("callback returns Some")
     }
 
+    // luna patch (8).
+    #[test]
+    fn glyphs_over_their_budget_are_evicted_and_images_stay() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(500),
+            height: DevicePixels(500),
+        };
+        let glyph = |id| {
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(id),
+                font_size: px(12.0),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            })
+        };
+        let page = 1024 * 1024 * 4;
+
+        let image = insert_tile(&atlas, make_image_key(1), size);
+        let first = insert_tile(&atlas, glyph(0), size);
+        assert_ne!(image.texture_id, first.texture_id);
+        // Images do not count, and a budget may be used up.
+        assert!(!atlas.evict_glyphs_over(page));
+        assert!(!atlas.take_glyphs_invalidated());
+
+        let pages = (1..32)
+            .map(|id| insert_tile(&atlas, glyph(id), size).texture_id)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(pages.len() > 1);
+        assert!(atlas.evict_glyphs_over(page));
+        // Windows forget the tiles they remember.
+        assert!(atlas.take_glyphs_invalidated());
+        assert_eq!(atlas.state.lock().backend.glyph_bytes(), 0);
+        assert!(pages.iter().all(|&id| atlas.get_texture_view(id).is_none()));
+        assert!(atlas.get_texture_view(image.texture_id).is_some());
+
+        insert_tile(&atlas, glyph(0), size);
+        assert_eq!(atlas.state.lock().backend.glyph_bytes(), page);
+        assert!(!atlas.evict_glyphs_over(page));
+    }
+
+    // luna patch (8).
+    #[test]
+    fn a_scene_over_the_budget_by_itself_is_rebuilt_once() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(500),
+            height: DevicePixels(500),
+        };
+        // `count` glyphs, four to a page, in their own font: one scene's.
+        let build = |scene, count| {
+            for id in 0..count {
+                let glyph = AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(scene),
+                    glyph_id: GlyphId(id),
+                    font_size: px(12.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: true,
+                    dilation: 0,
+                });
+                insert_tile(&atlas, glyph, size);
+            }
+            atlas.scene_built();
+        };
+        let page = 1024 * 1024 * 4;
+        let budget = page * 4;
+
+        build(0, 32);
+        assert!(atlas.evict_glyphs_over(budget));
+        // Drawn anew and refused by the GPU, then tried again, and again.
+        for _ in 0..3 {
+            build(0, 32);
+            assert!(!atlas.evict_glyphs_over(budget));
+        }
+        // Another scene goes over what that one took: once for it as well,
+        // and what the larger one took is forgotten.
+        build(1, 32);
+        assert!(atlas.evict_glyphs_over(budget));
+        build(2, 4);
+        assert!(!atlas.evict_glyphs_over(budget));
+        build(3, 16);
+        assert!(atlas.evict_glyphs_over(budget));
+
+        // A lost device takes the textures, and what a large scene took with
+        // them: the budget alone counts again.
+        build(4, 32);
+        let (device, device_context) = {
+            let state = atlas.state.lock();
+            (
+                state.backend.device.clone(),
+                state.backend.device_context.clone(),
+            )
+        };
+        atlas.handle_device_lost(&device, &device_context);
+        build(5, 20);
+        assert!(atlas.evict_glyphs_over(budget));
+    }
+
     #[test]
     fn test_remove_deallocates_tile_space_for_reuse() {
         let Some(atlas) = create_atlas() else {
@@ -399,22 +635,79 @@ mod tests {
             width: DevicePixels(64),
             height: DevicePixels(64),
         };
-        let big = Size {
-            width: DevicePixels(700),
-            height: DevicePixels(700),
+        let medium = Size {
+            width: DevicePixels(500),
+            height: DevicePixels(500),
         };
 
         let keeper_key = make_image_key(1);
-        let big_key_a = make_image_key(2);
-        let big_key_b = make_image_key(3);
+        let medium_key_a = make_image_key(2);
+        let medium_key_b = make_image_key(3);
+        let medium_key_c = make_image_key(4);
 
         let keeper_tile = insert_tile(&atlas, keeper_key, small);
-        let tile_a = insert_tile(&atlas, big_key_a.clone(), big);
+        let tile_a = insert_tile(&atlas, medium_key_a.clone(), medium);
+        let tile_b = insert_tile(&atlas, medium_key_b, medium);
         assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
+        assert_eq!(keeper_tile.texture_id, tile_b.texture_id);
 
-        atlas.remove(&big_key_a);
+        atlas.remove(&medium_key_a);
 
-        let tile_b = insert_tile(&atlas, big_key_b, big);
-        assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+        let tile_c = insert_tile(&atlas, medium_key_c, medium);
+        assert_eq!(tile_c.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_oversized_tiles_use_dedicated_exact_size_textures() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let wide = Size {
+            width: DevicePixels(1400),
+            height: DevicePixels(300),
+        };
+        let small = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+
+        let wide_key = make_image_key(1);
+        let small_key = make_image_key(2);
+
+        let wide_tile = insert_tile(&atlas, wide_key.clone(), wide);
+        let small_tile = insert_tile(&atlas, small_key, small);
+
+        assert_ne!(wide_tile.texture_id, small_tile.texture_id);
+        atlas.remove(&wide_key);
+        assert!(atlas.get_texture_view(wide_tile.texture_id).is_none());
+        assert!(atlas.get_texture_view(small_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn test_tiny_tile_churn_does_not_overlap_live_tile() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let total = 65_535usize;
+        let tiny = Size {
+            width: DevicePixels(1),
+            height: DevicePixels(1),
+        };
+        let mut tiles = Vec::with_capacity(total);
+        for index in 0..total {
+            tiles.push(insert_tile(&atlas, make_image_key(index + 1), tiny));
+        }
+
+        let keeper_tile = *tiles.last().expect("keeper tile should exist");
+        for index in 0..(total - 1) {
+            atlas.remove(&make_image_key(index + 1));
+        }
+
+        let replacement = insert_tile(&atlas, make_image_key(total + 1), tiny);
+        if replacement.texture_id == keeper_tile.texture_id {
+            assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
+        }
     }
 }

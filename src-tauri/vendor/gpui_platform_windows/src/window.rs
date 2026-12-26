@@ -29,16 +29,20 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
+use crate::graphics::{GraphicsRenderer, GraphicsSession, Presented};
+use crate::put_off::{self, PutOff, Turn};
 use crate::*;
 use gpui::*;
 
-pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
+pub(crate) struct WindowsWindow {
+    inner: Rc<WindowsWindowInner>,
+}
 
 impl std::ops::Deref for WindowsWindow {
     type Target = WindowsWindowInner;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -52,7 +56,7 @@ pub struct WindowsWindowState {
     pub background_appearance: Cell<WindowBackgroundAppearance>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
-    // luna patch (7): the last display change found no monitor (events.rs).
+    // luna patch (9): the last display change found no monitor (events.rs).
     pub no_monitor: Cell<bool>,
 
     pub callbacks: Callbacks,
@@ -66,15 +70,17 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
-    pub renderer: RefCell<DirectXRenderer>,
+    pub(crate) renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
     /// view cache (which would otherwise replay stale atlas tile references
-    /// from the previous frame and panic in `DirectXAtlasTextures::texture`),
+    /// from the previous frame),
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// luna patch (7): a frame the GPU had no room for.
+    pub(crate) put_off: Cell<PutOff>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -83,9 +89,6 @@ pub struct WindowsWindowState {
     pub nc_button_pressed: Cell<Option<u32>>,
 
     pub display: Cell<WindowsDisplay>,
-    /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
-    /// as resizing them has failed, causing us to have lost at least the render target.
-    pub invalidate_devices: Arc<AtomicBool>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
@@ -97,6 +100,8 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
+    platform: Weak<WindowsPlatformInner>,
+    pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: WindowsWindowState,
@@ -111,20 +116,19 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+    windows_build_number: u32,
 }
 
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        directx_devices: &DirectXDevices,
+        graphics: &GraphicsSession,
         window_params: &CREATESTRUCTW,
         current_cursor: Option<HCURSOR>,
         cursor_visible: Arc<AtomicBool>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
-        disable_direct_composition: bool,
-        invalidate_devices: Arc<AtomicBool>,
         draw_coordinator: Rc<DrawCoordinator>,
     ) -> Result<Self> {
         let scale_factor = {
@@ -145,8 +149,10 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition)
-            .context("Creating DirectX renderer")?;
+        let font_params = system_font_rendering_params();
+        #[cfg(feature = "d3d11")]
+        let font_params = font_params.into();
+        let renderer = graphics.create_renderer(hwnd, font_params)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -183,6 +189,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            put_off: Cell::new(PutOff::default()),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -191,12 +198,74 @@ impl WindowsWindowState {
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
             hwnd,
-            invalidate_devices,
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
+    }
+
+    // luna patch: frames on demand counts a present that succeeded, so that a
+    // draw_window that presented nothing can ask again (events.rs). One that
+    // failed (the device removed or reset since the vsync thread last looked)
+    // wakes that thread to look again: it recovers the devices, and asleep it
+    // would not before some unrelated request.
+    // luna patch (7): a frame put off asks for its next try, always: gpui
+    // takes it for shown and will not ask.
+    fn after_present(&self, presented: anyhow::Result<Presented>) {
+        let mut owed = self.put_off.get();
+        match presented.log_err() {
+            Some(Presented::Shown) => {
+                PRESENTS.with(|n| n.set(n.get() + 1));
+                put_off::report(true, owed.shown(Instant::now()));
+            }
+            Some(Presented::PutOff) => {
+                put_off::report(false, owed.put_off(Instant::now()));
+                try_again_after(self.hwnd, owed.gap());
+            }
+            None => frame_demand_event().set(),
+        }
+        self.put_off.set(owed);
+    }
+
+    /// luna patch (7): tries again to show a frame put off, if there is one and
+    /// it is time to. `false` while it still waits: nothing new is to be drawn
+    /// then.
+    pub(crate) fn show_waiting_frame(&self) -> bool {
+        if !self.renderer.borrow().has_waiting_frame() {
+            return true;
+        }
+        match self.put_off.get().turn(Instant::now(), is_window_presentable(self.hwnd)) {
+            Turn::Try => {}
+            Turn::Later(left) => {
+                try_again_after(self.hwnd, left);
+                return false;
+            }
+            // `resume_waiting_frame` asks once it is shown.
+            Turn::Hidden => return false,
+        }
+        let presented = self.renderer.borrow_mut().present_waiting_frame();
+        if let Some(presented) = presented {
+            self.after_present(presented);
+        }
+        !self.renderer.borrow().has_waiting_frame()
+    }
+
+    /// luna patch (7): the window may be on the screen again: it shows what it
+    /// owes.
+    pub(crate) fn resume_waiting_frame(&self) {
+        if self.put_off.get().owed() && is_window_presentable(self.hwnd) {
+            self.hurry_waiting_frame();
+            ask_vsync_thread(self.hwnd);
+        }
+    }
+
+    /// luna patch (7): see `PutOff::hurry`.
+    pub(crate) fn hurry_waiting_frame(&self) {
+        self.put_off.update(|mut owed| {
+            owed.hurry(Instant::now());
+            owed
+        });
     }
 
     #[inline]
@@ -259,13 +328,17 @@ impl WindowsWindowState {
 }
 
 impl WindowsWindowInner {
+    pub(crate) fn unregister(&self) {
+        if let Some(platform) = self.platform.upgrade() {
+            platform.unregister_window(self.hwnd);
+        }
+    }
+
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
     pub(crate) fn visibility(&self) -> WindowVisibility {
-        let is_visible =
-            unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        if is_visible {
+        if is_window_presentable(self.hwnd) {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -275,20 +348,20 @@ impl WindowsWindowInner {
     fn new(context: &mut WindowCreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Result<Rc<Self>> {
         let state = WindowsWindowState::new(
             hwnd,
-            &context.directx_devices,
+            &context.graphics,
             cs,
             context.current_cursor,
             context.cursor_visible.clone(),
             context.display,
             context.min_size,
             context.appearance,
-            context.disable_direct_composition,
-            context.invalidate_devices.clone(),
             context.draw_coordinator.clone(),
         )?;
 
         Ok(Rc::new(Self {
             hwnd,
+            platform: context.platform.clone(),
+            destroyed: Cell::new(false),
             dialog_owner: crate::dialog::DialogOwner::new(hwnd),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
@@ -303,6 +376,7 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            windows_build_number: context.windows_build_number,
         }))
     }
 
@@ -431,10 +505,10 @@ struct WindowCreateContext {
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
     platform_window_handle: HWND,
+    platform: Weak<WindowsPlatformInner>,
     appearance: WindowAppearance,
-    disable_direct_composition: bool,
-    directx_devices: DirectXDevices,
-    invalidate_devices: Arc<AtomicBool>,
+    windows_build_number: u32,
+    graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
 }
@@ -460,9 +534,9 @@ impl WindowsWindow {
             validation_number,
             main_receiver,
             platform_window_handle,
-            disable_direct_composition,
-            directx_devices,
-            invalidate_devices,
+            platform,
+            windows_build_number,
+            graphics,
             draw_coordinator,
         } = creation_info;
         register_window_class(icon);
@@ -515,7 +589,7 @@ impl WindowsWindow {
 
             (dwexstyle, dwstyle)
         };
-        if !disable_direct_composition {
+        if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
         // luna patch: an unattended window (set_unattended_windows) never
@@ -551,10 +625,10 @@ impl WindowsWindow {
             validation_number,
             main_receiver,
             platform_window_handle,
+            platform,
             appearance,
-            disable_direct_composition,
-            directx_devices,
-            invalidate_devices,
+            windows_build_number,
+            graphics,
             draw_coordinator,
             parent_hwnd,
         };
@@ -584,6 +658,9 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if params.kind == WindowKind::PopUp {
+            hide_dwm_border(hwnd, windows_build_number);
+        }
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
@@ -623,14 +700,14 @@ impl WindowsWindow {
             }));
         }
 
-        Ok(Self(this))
+        Ok(Self { inner: this })
     }
 }
 
 impl rwh::HasWindowHandle for WindowsWindow {
     fn window_handle(&self) -> std::result::Result<rwh::WindowHandle<'_>, rwh::HandleError> {
         let raw = rwh::Win32WindowHandle::new(unsafe {
-            NonZeroIsize::new_unchecked(self.0.hwnd.0 as isize)
+            NonZeroIsize::new_unchecked(self.inner.hwnd.0 as isize)
         })
         .into();
         Ok(unsafe { rwh::WindowHandle::borrow_raw(raw) })
@@ -645,17 +722,25 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
-        self.0.dialog_owner.close();
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
-        // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
-        // resulting visibility report has nothing to notify.
-        self.0.state.callbacks.visibility_change.take();
+        if self.inner.destroyed.get() {
+            return;
+        }
+        self.inner.unregister();
+        // Hiding the HWND can report deactivation and visibility changes after
+        // the GPUI window is gone.
+        self.inner.state.callbacks.active_status_change.take();
+        self.inner.state.callbacks.visibility_change.take();
+        self.inner.dialog_owner.close();
+        unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         // clone this `Rc` to prevent early release of the pointer
-        let this = self.0.clone();
-        self.0
+        let this = self.inner.clone();
+        self.inner
             .executor
             .spawn(async move {
                 this.dialog_owner.when_idle().await;
+                if this.destroyed.get() {
+                    return;
+                }
                 let handle = this.hwnd;
                 unsafe {
                     RevokeDragDrop(handle).log_err();
@@ -688,11 +773,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let hwnd = self.0.hwnd;
+        let hwnd = self.inner.hwnd;
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
 
-        self.0
+        self.inner
             .executor
             .spawn(async move {
                 unsafe {
@@ -731,7 +816,7 @@ impl PlatformWindow for WindowsWindow {
             GetCursorPos(&mut point)
                 .context("unable to get cursor position")
                 .log_err();
-            ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
+            ScreenToClient(self.inner.hwnd, &mut point).ok().log_err();
             point
         };
         logical_point(point.x as f32, point.y as f32, scale_factor)
@@ -765,8 +850,8 @@ impl PlatformWindow for WindowsWindow {
         let detail_string = detail.map(|detail| detail.to_string());
         let answers = answers.to_vec();
         let dialog = crate::dialog::show_dialog(
-            Some(self.0.dialog_owner.clone()),
-            &self.0.executor,
+            Some(self.inner.dialog_owner.clone()),
+            &self.inner.executor,
             move |handle| {
                 unsafe {
                     let mut config = TASKDIALOGCONFIG::default();
@@ -829,7 +914,7 @@ impl PlatformWindow for WindowsWindow {
                 }
             },
         );
-        self.0
+        self.inner
             .executor
             .spawn(async move {
                 if let futures::future::Either::Left((result, _)) =
@@ -848,14 +933,14 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn activate(&self) {
-        let hwnd = self.0.hwnd;
+        let hwnd = self.inner.hwnd;
         // luna patch: a window made never to activate is never activated,
         // and above all sends no synthesized input (the SendInput below).
         if is_unattended(hwnd) {
             return;
         }
-        let this = self.0.clone();
-        self.0
+        let this = self.inner.clone();
+        self.inner
             .executor
             .spawn(async move {
                 this.set_window_placement().log_err();
@@ -911,8 +996,8 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.0.hwnd;
-        self.0
+        let hwnd = self.inner.hwnd;
+        self.inner
             .executor
             .spawn(async move {
                 let info = FLASHWINFO {
@@ -928,11 +1013,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.0.hwnd == unsafe { GetActiveWindow() }
+        self.inner.hwnd == unsafe { GetActiveWindow() }
     }
 
     fn visibility(&self) -> WindowVisibility {
-        self.0.visibility()
+        self.inner.visibility()
     }
 
     fn is_hovered(&self) -> bool {
@@ -948,46 +1033,47 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) }
+        unsafe { SetWindowTextW(self.inner.hwnd, &HSTRING::from(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))
             .ok();
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.state.background_appearance.set(background_appearance);
-        let hwnd = self.0.hwnd;
+        let hwnd = self.inner.hwnd;
+        let build_number = self.inner.windows_build_number;
 
         // using Dwm APIs for Mica and MicaAlt backdrops.
         // others follow the set_window_composition_attribute approach
         match background_appearance {
             WindowBackgroundAppearance::Opaque => {
-                set_window_composition_attribute(hwnd, None, 0);
+                set_window_composition_attribute(hwnd, build_number, None, 0);
             }
             WindowBackgroundAppearance::Transparent => {
-                set_window_composition_attribute(hwnd, None, 2);
+                set_window_composition_attribute(hwnd, build_number, None, 2);
             }
             WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
+                set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
             }
             WindowBackgroundAppearance::MicaBackdrop => {
                 // DWMSBT_MAINWINDOW => MicaBase
-                dwm_set_window_composition_attribute(hwnd, 2);
+                dwm_set_window_composition_attribute(hwnd, build_number, 2);
             }
             WindowBackgroundAppearance::MicaAltBackdrop => {
                 // DWMSBT_TABBEDWINDOW => MicaAlt
-                dwm_set_window_composition_attribute(hwnd, 4);
+                dwm_set_window_composition_attribute(hwnd, build_number, 4);
             }
         }
     }
 
     fn minimize(&self) {
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
+        unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
     }
 
     fn zoom(&self) {
         unsafe {
-            if IsWindowVisible(self.0.hwnd).as_bool() {
-                ShowWindowAsync(self.0.hwnd, SW_MAXIMIZE).ok().log_err();
+            if IsWindowVisible(self.inner.hwnd).as_bool() {
+                ShowWindowAsync(self.inner.hwnd, SW_MAXIMIZE).ok().log_err();
             } else if let Some(mut status) = self.state.initial_placement.take() {
                 status.state = WindowOpenState::Maximized;
                 self.state.initial_placement.set(Some(status));
@@ -996,8 +1082,8 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        if unsafe { IsWindowVisible(self.0.hwnd).as_bool() } {
-            self.0.toggle_fullscreen();
+        if unsafe { IsWindowVisible(self.inner.hwnd).as_bool() } {
+            self.inner.toggle_fullscreen();
         } else if let Some(mut status) = self.state.initial_placement.take() {
             status.state = WindowOpenState::Fullscreen;
             self.state.initial_placement.set(Some(status));
@@ -1017,7 +1103,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0
+        self.inner
             .state
             .callbacks
             .active_status_change
@@ -1025,12 +1111,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.state.last_visibility.set(Some(self.0.visibility()));
-        self.0.state.callbacks.visibility_change.set(Some(callback));
+        self.inner
+            .state
+            .last_visibility
+            .set(Some(self.inner.visibility()));
+        self.inner
+            .state
+            .callbacks
+            .visibility_change
+            .set(Some(callback));
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0
+        self.inner
             .state
             .callbacks
             .hovered_status_change
@@ -1058,7 +1151,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.0
+        self.inner
             .state
             .callbacks
             .hit_test_window_control
@@ -1066,7 +1159,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0
+        self.inner
             .state
             .callbacks
             .appearance_changed
@@ -1077,33 +1170,24 @@ impl PlatformWindow for WindowsWindow {
     // only once it has asked for a frame (FRAME_DEMAND_PROP, see
     // begin_vsync_thread), instead of on every vsync whether anything changed
     // or not: gpui wakes the platform when a window becomes dirty and asks for
-    // a follow-up frame while it stays so. A present that succeeded is
-    // counted, so that a draw_window that presented nothing can ask again
-    // (events.rs). One that failed (the device removed or reset since the
-    // vsync thread last looked) wakes that thread to look again: it recovers
-    // the devices, and asleep it would not before some unrelated request.
+    // a follow-up frame while it stays so. What became of the frame is dealt
+    // with in WindowsWindowState::after_present.
     fn draw(&self, scene: &Scene) {
-        // luna patch (6): identify a stall inside Draw.
-        let _diagnostic = crate::diagnostics::Draw::enter(false);
         let drawn = self
             .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get());
-        if drawn.log_err().is_some() {
-            PRESENTS.with(|n| n.set(n.get() + 1));
-        } else {
-            frame_demand_event().set();
-        }
+        self.state.after_present(drawn);
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let hwnd = self.0.hwnd;
+        let hwnd = self.inner.hwnd;
         Some(Rc::new(move || request_frame_on_vsync(hwnd)))
     }
 
     fn schedule_frame(&self) {
-        request_frame_on_vsync(self.0.hwnd);
+        request_frame_on_vsync(self.inner.hwnd);
     }
 
     #[cfg(feature = "test-support")]
@@ -1119,7 +1203,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn get_raw_handle(&self) -> HWND {
-        self.0.hwnd
+        self.inner.hwnd
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
@@ -1134,7 +1218,8 @@ impl PlatformWindow for WindowsWindow {
                 + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
         };
 
-        self.0.update_ime_position(self.0.hwnd, caret_position);
+        self.inner
+            .update_ime_position(self.inner.hwnd, caret_position);
     }
 
     fn play_system_bell(&self) {
@@ -1144,10 +1229,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let action_handler = A11yActionHandler(callbacks.action);
-        let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
+        let is_focused = unsafe { GetForegroundWindow() } == self.inner.hwnd;
 
         let adapter = accesskit_windows::Adapter::new(
-            accesskit_windows::HWND(self.0.hwnd.0),
+            accesskit_windows::HWND(self.inner.hwnd.0),
             is_focused,
             action_handler,
         );
@@ -1666,13 +1751,10 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
-    let mut version = unsafe { std::mem::zeroed() };
-    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
-
+fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
     // using SetWindowCompositionAttributeType as a fallback
-    if !status.is_ok() || version.dwBuildNumber < 22621 {
+    if windows_build_number < 22621 {
         return;
     }
 
@@ -1690,11 +1772,32 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
     }
 }
 
-fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
-    let mut version = unsafe { std::mem::zeroed() };
-    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+/// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
+fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
+    // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
+    if windows_build_number < 22000 {
+        return;
+    }
 
-    if !status.is_ok() || version.dwBuildNumber < 17763 {
+    let color = DWMWA_COLOR_NONE;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &color as *const _ as *const _,
+            std::mem::size_of_val(&color) as u32,
+        )
+        .log_err();
+    }
+}
+
+fn set_window_composition_attribute(
+    hwnd: HWND,
+    windows_build_number: u32,
+    color: Option<Color>,
+    state: u32,
+) {
+    if windows_build_number < 17763 {
         return;
     }
 
@@ -1746,6 +1849,26 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     } else {
         unsafe { RemovePropW(hwnd, w!("NonRudeHWND")) }.log_err();
     }
+}
+
+/// Whether the window's contents can reach the screen: it's shown, not
+/// minimized, and not cloaked by DWM, which hides windows on other virtual
+/// desktops without changing their visible state.
+pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok_and(|()| cloaked != 0)
 }
 
 #[cfg(test)]
@@ -1836,9 +1959,23 @@ pub(crate) fn request_frame_on_vsync(hwnd: HWND) {
     ask_vsync_thread(hwnd);
 }
 
-fn ask_vsync_thread(hwnd: HWND) {
+pub(crate) fn ask_vsync_thread(hwnd: HWND) {
     unsafe { SetPropW(hwnd, FRAME_DEMAND_PROP, Some(HANDLE(1 as _))).log_err() };
     frame_demand_event().set();
+}
+
+/// luna patch (7): the next try of a frame put off, at the next vsync or,
+/// after a timer (`events.rs`), at the first one `gap` from now. The timer
+/// asks the vsync thread too, so that one thread paces every try.
+fn try_again_after(hwnd: HWND, gap: Duration) {
+    if !gap.is_zero() {
+        // Rounded up: a timer that comes early finds it is not time yet.
+        let gap = gap.as_millis() as u32 + 1;
+        if unsafe { SetTimer(Some(hwnd), PUT_OFF_TIMER_ID, gap, None) } != 0 {
+            return;
+        }
+    }
+    ask_vsync_thread(hwnd);
 }
 
 /// How many frames in a row a window may ask for again on its own after a
@@ -1875,6 +2012,15 @@ pub(crate) fn retry_frame(hwnd: HWND) {
     }
 }
 
+/// How often the vsync thread looks whether a window hidden on another
+/// virtual desktop is shown again, which no message says.
+const LOOK_AGAIN_MS: u32 = 250;
+
+/// Shown and not minimized, and yet not on the screen: DWM cloaks it.
+pub(crate) fn is_only_cloaked(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
 /// Signaled when a window wants a frame, and to stop the vsync thread, so an
 /// idle vsync thread can sleep on it instead of waking on every vsync.
 pub(crate) struct FrameDemandEvent(isize);
@@ -1885,12 +2031,15 @@ impl FrameDemandEvent {
     }
 
     /// Waits until a window wants a frame or the thread is to stop.
-    pub(crate) fn wait(&self) {
+    /// With `look_again`, for `LOOK_AGAIN_MS` at most.
+    pub(crate) fn wait(&self, look_again: bool) {
+        let timeout = if look_again {
+            LOOK_AGAIN_MS
+        } else {
+            windows::Win32::System::Threading::INFINITE
+        };
         unsafe {
-            windows::Win32::System::Threading::WaitForSingleObject(
-                HANDLE(self.0 as _),
-                windows::Win32::System::Threading::INFINITE,
-            )
+            windows::Win32::System::Threading::WaitForSingleObject(HANDLE(self.0 as _), timeout)
         };
     }
 }

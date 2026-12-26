@@ -888,7 +888,18 @@ impl RenderOnce for PropertyValue {
         let state = window.use_keyed_state(self.key, cx, |window, cx| {
             TextareaState::new(window, cx).soft_wrap(true).auto_grow(1, 200).default_value(self.value)
         });
-        Textarea::new(&state).readonly(true).appearance(false).bordered(false).xsmall().w_full().text_size(u(12.)).line_height(u(16.))
+        // A field takes the theme's text color unless it is given one; a value
+        // keeps the color of what it stands in.
+        let color = window.text_style().color;
+        Textarea::new(&state)
+            .readonly(true)
+            .appearance(false)
+            .bordered(false)
+            .xsmall()
+            .w_full()
+            .text_color(color)
+            .text_size(u(12.))
+            .line_height(u(16.))
     }
 }
 

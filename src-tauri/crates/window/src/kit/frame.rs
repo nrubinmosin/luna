@@ -482,7 +482,16 @@ mod tests {
                 cx.simulate_scale_factor_change(scale);
                 cx.run_until_parked();
                 let quads = cx.update(|window, _| window.painted_quads());
-                let faces: Vec<_> = quads.iter().filter(|q| !q.background.is_transparent()).collect();
+                // gpui paints a rounded quad in pieces: its inside, with square
+                // corners, and the strips round it, each with the whole's bounds.
+                let mut faces: Vec<gpui::Quad> = Vec::new();
+                for q in quads.into_iter().filter(|q| !q.background.is_transparent()) {
+                    match faces.iter_mut().find(|f| f.bounds == q.bounds && f.background == q.background) {
+                        Some(face) if q.corner_radii.top_left > face.corner_radii.top_left => *face = q,
+                        Some(_) => {}
+                        None => faces.push(q),
+                    }
+                }
                 if used == 0. {
                     assert_eq!(faces.len(), 1, "an empty meter paints only the track");
                     continue;

@@ -329,13 +329,6 @@ pub struct TermElement {
     pub bench: Option<Rc<RefCell<super::bench::FrameStats>>>,
 }
 
-impl IntoElement for TermElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 fn hsla(c: Rgb24) -> Hsla {
     colors::hsla(c)
 }
@@ -485,7 +478,7 @@ impl gpui::Element for TermElement {
             // A layer for the fills and one for the glyphs: outside one, gpui
             // looks up what each glyph overlaps and may give neighbors draw
             // calls of their own.
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 window.paint_quad(fill(bounds, st.default_bg));
                 for quad in st.backgrounds.drain(..) {
                     window.paint_quad(quad);
@@ -514,7 +507,7 @@ impl gpui::Element for TermElement {
             for (prim, color) in drawn.rows.iter().flat_map(|row| &row.shapes) {
                 paint_stroke(prim, *color, window);
             }
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 for g in drawn.rows.iter().flat_map(|row| &row.glyphs) {
                     let _ = if g.emoji {
                         window.paint_emoji(g.origin, g.font_id, g.id, st.font_size)

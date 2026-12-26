@@ -321,7 +321,10 @@ fn waiting_responds_to_the_mouse_only_while_a_chat_waits(cx: &mut TestAppContext
         let paints_face = |cx: &mut VisualTestContext| {
             cx.update(|window, _| {
                 let at = at.scale(window.scale_factor());
-                window.painted_quads().iter().any(|q| q.bounds.contains(&at) && q.background == face)
+                // A border is painted in strips with the bounds of the whole:
+                // only the mask says where one is.
+                let there = |q: &gpui::Quad| q.bounds.contains(&at) && q.content_mask.bounds.contains(&at);
+                window.painted_quads().iter().any(|q| there(q) && q.background == face)
             })
         };
         assert!(!paints_face(s.cx));

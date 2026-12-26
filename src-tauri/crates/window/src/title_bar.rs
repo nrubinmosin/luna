@@ -113,13 +113,6 @@ impl Controls {
 /// mouse) are the window's control areas.
 pub(crate) struct ControlAreas(pub(crate) Controls);
 
-impl IntoElement for ControlAreas {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ControlAreas {
     type RequestLayoutState = ();
     type PrepaintState = Vec<(WindowControlArea, Hitbox)>;

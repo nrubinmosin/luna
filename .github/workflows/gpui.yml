@@ -50,17 +50,18 @@ jobs:
           rustup show active-toolchain
           { sw_vers; uname -m; xcodebuild -version; rustc -V; cargo -V; } | tee ../out/versions.txt
 
-      # The patched gpui-pre-windows (vendor/) is a Windows-only dependency
-      # and must not be in this graph; gpui-pre-macos's CoreText text system
+      # The patched gpui_platform_windows and gpui_renderer_d3d11 (vendor/) are
+      # Windows-only dependencies and must not be in this graph;
+      # gpui_platform_macos's CoreText text system
       # (zed-font-kit, the font-kit feature) must be, or no glyph is drawn.
       - name: Dependency graph
         run: |
           cargo tree --locked -p luna -e normal --prefix none | sort -u > ../out/cargo-tree.txt
-          if grep -q '^gpui-pre-windows ' ../out/cargo-tree.txt; then
-            echo 'gpui-pre-windows is in the macOS graph' >&2; exit 1
+          if grep -E '^gpui_(platform_windows|renderer_d3d11) ' ../out/cargo-tree.txt; then
+            echo 'a Windows-only GPUI crate is in the macOS graph' >&2; exit 1
           fi
           grep -q '^zed-font-kit ' ../out/cargo-tree.txt || { echo 'no zed-font-kit: the window would draw no text' >&2; exit 1; }
-          grep -E '^(gpui-(pre|pre-macos|pre-apple|pre-platform|component|base)|zed-font-kit|luna-window) ' ../out/cargo-tree.txt
+          grep -E '^(gpui|gpui_platform(_macos|_apple)?|gpui-(component|base)|zed-font-kit|luna-window) ' ../out/cargo-tree.txt
 
       - name: Build
         run: |

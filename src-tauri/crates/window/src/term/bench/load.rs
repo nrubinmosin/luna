@@ -280,7 +280,7 @@ pub async fn run(
     cx: &mut AsyncApp,
 ) -> Result<Value, String> {
     #[cfg(windows)]
-    gpui_windows::observe_draws(frames::drawing);
+    gpui_platform_windows::observe_draws(frames::drawing);
     let rate = cycles_per_ms();
     let wait = |ms| Duration::from_millis(ms);
     let chosen: Vec<&'static Scenario> =

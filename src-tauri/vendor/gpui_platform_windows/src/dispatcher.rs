@@ -64,9 +64,12 @@ impl WindowsDispatcher {
         // the scenario to usually happen during shutdown, this leak is acceptable.
         let context = runnable.into_raw().as_ptr() as *mut c_void;
 
-        unsafe {
+        let submitted = unsafe {
             TrySubmitThreadpoolCallback(Some(run_work_callback), Some(context), Some(&environ))
-                .log_err();
+        };
+        // luna patch (8): the pool never saw the runnable, so it is ours still.
+        if submitted.log_err().is_none() {
+            crate::refused::REFUSED.run(unsafe { runnable_from(context) }, Duration::ZERO);
         }
     }
 
@@ -74,8 +77,9 @@ impl WindowsDispatcher {
         let context = runnable.into_raw().as_ptr() as *mut c_void;
 
         unsafe {
-            if let Ok(timer) = CreateThreadpoolTimer(Some(run_timer_callback), Some(context), None)
-            {
+            // luna patch (8): upstream drops the error, and the runnable with it.
+            let timer = CreateThreadpoolTimer(Some(run_timer_callback), Some(context), None);
+            if let Some(timer) = timer.log_err() {
                 // Negative FILETIME expresses a relative delay in 100ns ticks
                 let ticks = (duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
                 let due = (-ticks) as u64;
@@ -84,6 +88,8 @@ impl WindowsDispatcher {
                     dwHighDateTime: (due >> 32) as u32,
                 };
                 SetThreadpoolTimer(timer, Some(&due_time), 0, None);
+            } else {
+                crate::refused::REFUSED.run(runnable_from(context), duration);
             }
         }
     }
@@ -104,6 +110,8 @@ impl PlatformDispatcher for WindowsDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
+        // luna patch (8), here and in the two dispatches below.
+        crate::refused::REFUSED.next_chance();
         let priority = match priority {
             Priority::RealtimeAudio => {
                 panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
@@ -116,6 +124,7 @@ impl PlatformDispatcher for WindowsDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
+        crate::refused::REFUSED.next_chance();
         match self.main_sender.send(priority, runnable) {
             Ok(_) => {
                 if !self.wake_posted.swap(true, Ordering::AcqRel) {
@@ -145,6 +154,7 @@ impl PlatformDispatcher for WindowsDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
+        crate::refused::REFUSED.next_chance();
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 
@@ -170,6 +180,11 @@ impl PlatformDispatcher for WindowsDispatcher {
             timeEndPeriod(1);
         }))
     }
+}
+
+/// luna patch (8). SAFETY: `context` is a runnable's `into_raw`, taken back only once.
+unsafe fn runnable_from(context: *mut c_void) -> RunnableVariant {
+    unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) }
 }
 
 unsafe extern "system" fn run_work_callback(

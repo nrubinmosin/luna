@@ -1024,7 +1024,8 @@ fn only_the_windows_own_information_is_bridged() {
     use log_facade::Level::{Debug, Info, Warn};
     assert!(bridged(Warn, "gpui"));
     assert!(bridged(Info, "luna_window::panels"));
-    assert!(!bridged(Info, "gpui_windows::events"));
+    assert!(!bridged(Info, "gpui_platform_windows::events"));
+    assert!(!bridged(Info, "gpui_renderer_d3d11::directx_renderer"));
     assert!(!bridged(Info, ""));
     assert!(!bridged(Info, "luna_window_other"));
     assert!(!bridged(Debug, "luna_window::term::parser"));

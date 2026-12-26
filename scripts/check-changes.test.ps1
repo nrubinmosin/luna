@@ -112,7 +112,7 @@ inherits = "release"
     }
 
     Check 'vendored source needs a fragment' {
-        $path = 'src-tauri/vendor/gpui-pre-windows/src/lib.rs'
+        $path = 'src-tauri/vendor/gpui_platform_windows/src/lib.rs'
         Set-FixtureFile $path 'Changed.'
         try { Assert-Check 'slice/example' $path }
         finally { Remove-Item -LiteralPath (Join-Path $root $path) }

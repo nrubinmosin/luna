@@ -50,7 +50,7 @@ overflow-checks = true
 
 # scripts/fuzz.ps1 builds with --debug-assertions, which cargo fuzz hands only
 # to what is built for the target. Proc macros follow this instead, and they
-# must agree: gpui-pre, linked in with the app, derives through a macro that
-# gpui-pre-macros has only with debug assertions on.
+# must agree: gpui, linked in with the app, derives through a macro that
+# gpui-macros has only with debug assertions on.
 [profile.release.build-override]
 debug-assertions = true

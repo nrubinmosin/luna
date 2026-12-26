@@ -225,7 +225,7 @@ fn named(key: &str, m: Mods, modes: Modes) -> Option<Vec<u8>> {
 }
 
 /// The keypad (DECKPAM): SS3 p..y, SS3 M (Enter), SS3 k/m/j/o/n for + - * / .
-/// in application mode, the plain characters otherwise. gpui-pre 0.3.12's
+/// in application mode, the plain characters otherwise. gpui 0.3.0's
 /// Keystroke does not tell keypad keys from the main ones on any platform, so
 /// nothing produces "numpad*" names yet: this is the encoder half, ready for a
 /// platform layer that reports them.

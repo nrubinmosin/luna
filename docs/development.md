@@ -142,7 +142,7 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/check-changes.ps1` | validates changelog fragments and requires one for product changes on feature branches |
 | `./scripts/labels.ps1` | creates or updates the issue labels CONTRIBUTING.md lists; `-Prune` deletes every other label, `-DryRun` prints the `gh` calls instead. Needs `gh`, logged in |
 | `./scripts/gate.ps1 -Windows` | adds CI's Windows clippy and [release-flavor check](#ci). The test builds below run no clippy, so this is the local check for a lint in Windows-only code. It does not check the tests without what `debug_assertions` gates, as CI builds them (`windows-tests.ps1 -Check` does) |
-| `./scripts/windows-tests.ps1 -Build -Run` | the workspace unit tests and the vendored GPUI Windows crate tests cross-built as Windows executables (files named by cargo's JSON messages), copied to a folder of their own and run on this machine. `-Build` and `-Run` also work separately. `-Dir` selects the staging folder, which defaults to `test-build/windows-tests`. `-Build` writes only into a folder directly in `test-build/`. `-Filter checkout::tests,codex::trust::tests` runs tests matching either name fragment. Pass comma-separated fragments with `pwsh -File` or a string array from a PowerShell session. A filtered run fails before any test for a fragment that no test's name contains, and if no tests pass. Tests behind `debug_assertions` (many of the native window's) are in neither profile it builds: it refuses a filter that names only those, says at its end which of them a wider one left out, and points to `linux-check.ps1 -Filter`, which runs them, as CI's `rust-linux` does. `-Package luna-docker-proxy,luna-window` builds the tests of the named crates alone, which holds the build lock for much less time (`gpui-pre-windows` only when named; `-p luna` still compiles the window and GPUI it depends on), and stages them into `test-build/windows-tests-package`, leaving the full set's executables; `-Run -Package` runs the named crates' alone, and fails for one with none there. On a PC it builds in the `quick` [profile](#toolchains), and in the release's with `-Full`. `-Check` type-checks those crates' tests with `-Build`'s profile and flags without building them (the integration tests too, which `-Build` leaves out), so a test that uses what only `debug_assertions` builds have fails here rather than in CI. It takes `-Package` and the build lock: about 2 minutes the first time in a checkout and under a minute after an edit, where CI's `-Build` step takes about 18. The results go to the output stream, so `*> log` keeps them. |
+| `./scripts/windows-tests.ps1 -Build -Run` | the workspace unit tests and the vendored GPUI Windows crate tests cross-built as Windows executables (files named by cargo's JSON messages), copied to a folder of their own and run on this machine. `-Build` and `-Run` also work separately. `-Dir` selects the staging folder, which defaults to `test-build/windows-tests`. `-Build` writes only into a folder directly in `test-build/`. `-Filter checkout::tests,codex::trust::tests` runs tests matching either name fragment. Pass comma-separated fragments with `pwsh -File` or a string array from a PowerShell session. A filtered run fails before any test for a fragment that no test's name contains, and if no tests pass. Tests behind `debug_assertions` (many of the native window's) are in neither profile it builds: it refuses a filter that names only those, says at its end which of them a wider one left out, and points to `linux-check.ps1 -Filter`, which runs them, as CI's `rust-linux` does. `-Package luna-docker-proxy,luna-window` builds the tests of the named crates alone, which holds the build lock for much less time (`gpui_platform_windows` only when named; `-p luna` still compiles the window and GPUI it depends on), and stages them into `test-build/windows-tests-package`, leaving the full set's executables; `-Run -Package` runs the named crates' alone, and fails for one with none there. On a PC it builds in the `quick` [profile](#toolchains), and in the release's with `-Full`. `-Check` type-checks those crates' tests with `-Build`'s profile and flags without building them (the integration tests too, which `-Build` leaves out), so a test that uses what only `debug_assertions` builds have fails here rather than in CI. It takes `-Package` and the build lock: about 2 minutes the first time in a checkout and under a minute after an edit, where CI's `-Build` step takes about 18. The results go to the output stream, so `*> log` keeps them. |
 | `./scripts/linux-check.ps1` | the workspace built for Linux and all its unit tests run there, the Unix code (`keeper/`, `procs/unix.rs`, parts of `pty/`) included, which the Windows build leaves out (`gate.ps1 -Group rust` and the macOS workflow compile it too). `-Filter relay,mcp::size` runs the tests whose names contain any of the fragments, all in one build, and fails before any test for a fragment that is in no test's name, or in ignored tests' alone. Checkout mounted read-only, on Windows as a copy made before the build ([why](#linux-checks-on-windows)); caches in named volumes |
 | `./scripts/docker-proxy-test.ps1` | builds a per-run copy of the Linux sidecar under the build lock and exercises its API and approval socket against Docker Desktop with the pinned local env-luna image and Ryuk 0.12.0. Pulls Ryuk if absent and removes the test pull afterward. See [Docker API proxy](architecture/docker-proxy.md). |
 | `./scripts/docker-proxy-build-test.ps1` | exercises buildx 0.39.1, Compose 5.8.1, image ownership, notices and refused builds through the standalone proxy. Pulls the pinned Docker CLI image if needed and removes that pull and the labeled test resources afterward. |
@@ -391,20 +391,22 @@ build alone (the `luna_test` cfg both build scripts set for
 The window crate, `src-tauri/crates/window` (package `luna-window`), is a
 member of the workspace `src-tauri/Cargo.toml` makes, on its lockfile, and
 builds with the app: every script above that builds the exe builds it. Its
-pins are exact (`gpui-pre`, `gpui-pre-platform` and `gpui-component`, one
-snapshot), and GPUI's Windows crate is vendored and patched
+pins are exact (`gpui`, `gpui_platform` and `gpui-component`, moved
+together), and GPUI's Windows crate and its Direct3D renderer are vendored and patched
 (`src-tauri/vendor/`, PATCHES.md says what and why; `cargo fmt` and clippy
-leave it alone, and so does the text check). Its six patches, each marked
+leave them alone, and so does the text check). Its nine patches, each marked
 `luna patch`: shaders compiled at runtime (so a Linux cross-build of a
 release builds), unattended windows (the test build's and the shots'
 background mode), frames on demand (no redraw on every vsync), frames
 through input (a window presents on every vsync for a second after the
-person's input, for variable-refresh monitors), an opaque swap chain, and
-Draw and Present diagnostics. `scripts/windows-tests.ps1` builds the
-vendored crate's unit tests explicitly because it sits outside the
-workspace, and runs them on Windows locally and in CI. It skips upstream
-tests that write to the system clipboard or credential store, and a
-keyboard mapper test that assumes a specific host layout.
+person's input, for variable-refresh monitors), an opaque swap chain,
+Draw and Present diagnostics, presents that do not wait for the GPU, bounds
+on the glyphs a window keeps and on tasks the thread pool refuses, and a
+missing monitor logged once. `scripts/windows-tests.ps1` builds the vendored
+crates' unit tests explicitly because they sit outside the workspace, and runs
+them on Windows locally and in CI. It skips upstream tests that write to the
+system clipboard or credential store, and a keyboard mapper test that assumes a
+specific host layout.
 How the window works:
 [architecture/native-window.md](architecture/native-window.md).
 
@@ -550,7 +552,7 @@ with one maintainer.
 
 `.github/workflows/gpui.yml` builds the app with its native window on a
 `macos-15` runner (Apple silicon), on pushes to `gpui/**` and `stage6/0.20`
-and by hand: the dependency graph checked (no gpui-pre-windows, CoreText's
+and by hand: the dependency graph checked (none of GPUI's Windows crates, CoreText's
 zed-font-kit present), the window crate's tests, the app's unit tests
 (reported, not yet required) and the window's shots, uploaded as one artifact.
 macOS is built and tested there only ([ADR-0030](adr/0030-scope-of-0-20.md)).

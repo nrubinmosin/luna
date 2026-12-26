@@ -306,6 +306,9 @@ impl Render for LunaWindow {
             && self.primary.workspace.read(cx).state.focus_target().is_some_and(|target| {
                 matches!(target, Target::Docker(id) if cx.try_global::<crate::Registry>().is_none_or(|registry| registry.0.contains(&id)))
             });
+        // The board's shade falls on the orphan line, or on the status bar
+        // where there is none.
+        let shaded = self.models.status.read(cx).orphans().is_empty();
         // GPUI paints a div's border after its children. Finish the frame
         // together with the main content, then paint overlays above both.
         let body = div()
@@ -357,8 +360,16 @@ impl Render for LunaWindow {
                     )
                     .child(self.sidebar.clone().cached(sidebar)),
             )
-            .child(self.orphans.clone())
-            .child(self.status_bar.clone().cached(status));
+            .child(div().relative().w_full().flex_none().child(self.orphans.clone()).child(crate::kit::board_shade(&p, side)))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_none()
+                    .bg(crate::kit::head(&p))
+                    .children(shaded.then(|| crate::kit::board_shade(&p, side)))
+                    .child(self.status_bar.clone().cached(status)),
+            );
         let overlays =
             div().absolute().top(px(1.)).left(px(1.)).right(px(1.)).bottom(px(1.)).child(self.panels.clone()).child(self.dialogs.clone());
         #[cfg(feature = "shots")]

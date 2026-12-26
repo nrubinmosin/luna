@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 # The core fingerprint (build.rs), on the sha2 the exe links (below).
 sha2 = "0.10"
 # The Windows exe's icon and version resource (build.rs), compiled with the
-# toolchain's llvm-rc: the crate and version gpui-pre's build script already
+# toolchain's llvm-rc: the crate and version gpui's build script already
 # embeds its manifest with.
 embed-resource = "3"
 # The Visual C++ runtime linked statically and the Universal CRT
@@ -256,6 +256,8 @@ members = [".", "crates/window", "crates/docker-proxy"]
 exclude = ["vendor"]
 resolver = "2"
 
-# GPUI's Windows platform crate with Luna's patches (vendor/PATCHES.md).
+# GPUI's Windows platform crate and its Direct3D renderer with Luna's patches
+# (vendor/PATCHES.md).
 [patch.crates-io]
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

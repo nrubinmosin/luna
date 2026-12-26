@@ -14,7 +14,9 @@ use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use gpui::{AnyWindowHandle, App, AppContext, AsyncApp, Entity, EntityInputHandler, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,7 +59,7 @@ fn measure(
         crate::keys::bind(cx);
         let scene = demo::scenes().into_iter().find(|s| s.name == scene).expect("the scene");
         cx.spawn(async move |cx| {
-            let summary = match open(&scene, size, cx) {
+            let summary = match open(&scene, size, cx).await {
                 Ok(opened) => {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
                     bench(opened, cx).await
@@ -138,7 +140,7 @@ pub fn run(out: PathBuf, only: Vec<String>, size: Option<(f32, f32)>, scale: Opt
                     "pane-header-narrow" => 1018.,
                     _ => SIZE.0,
                 };
-                let shot = match open(scene, size.unwrap_or((width * at, SIZE.1 * at)), cx) {
+                let shot = match open(scene, size.unwrap_or((width * at, SIZE.1 * at)), cx).await {
                     Ok(opened) => {
                         let window = opened.window;
                         // The scene before closes only now: closing the last
@@ -181,12 +183,13 @@ fn terminal(opened: &Opened, id: &str, cx: &mut AsyncApp) -> Option<Entity<TermP
 
 /// The scene's window, off screen and never activated, over its fake host,
 /// `(w, h)` big.
-fn open(scene: &Scene, (w, h): (f32, f32), cx: &mut AsyncApp) -> Result<Opened, String> {
+async fn open(scene: &Scene, (w, h): (f32, f32), cx: &mut AsyncApp) -> Result<Opened, String> {
     #[cfg(windows)]
-    gpui_windows::set_unattended_windows(true);
+    gpui_platform_windows::set_unattended_windows(true);
     let (host, _mailbox, inbox) = scene.host();
     let fake = host.clone();
-    cx.update(|cx| {
+    let made = Rc::new(RefCell::new(None));
+    let (models, window) = cx.update(|cx| {
         let models = Models::new(host, scene.theme, false, cx);
         theme::apply_to_components(&models.shell.read(cx).palette(), cx);
         crate::pump(models.clone(), inbox, cx);
@@ -210,16 +213,17 @@ fn open(scene: &Scene, (w, h): (f32, f32), cx: &mut AsyncApp) -> Result<Opened, 
             inactive_frame_interval: None,
             ..Default::default()
         };
-        let (window_models, mut root_view) = (models.clone(), None);
-        let window = cx
-            .open_window(options, |window, cx| {
-                let view = cx.new(|cx| root::LunaWindow::new(window_models, window, cx));
-                root_view = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .map_err(|e| format!("{e:#}"))?;
-        Ok(Opened { window: window.into(), view: root_view.expect("the view was made"), host: fake, models })
-    })
+        let (window_models, root_view) = (models.clone(), made.clone());
+        let window = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| root::LunaWindow::new(window_models, window, cx));
+            *root_view.borrow_mut() = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        });
+        (models, window)
+    });
+    let window = window.await.map_err(|e| format!("{e:#}"))?;
+    let view = made.take().expect("the view was made");
+    Ok(Opened { window: window.into(), view, host: fake, models })
 }
 
 /// What a scene shows once its window has laid out: a terminal scene's

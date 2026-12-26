@@ -41,8 +41,13 @@ The models ask the host nothing until the window has opened (lib.rs
 accounts, the CLIs and the update check all wait for it.
 A window that cannot open at all (no usable Direct3D device, shaders that do
 not compile at startup) has started nothing: `luna_window::run` returns why,
-and lib.rs `run` logs it and ends the launch; a core already running runs on
-with its sessions. On macOS gpui ends the process as it quits.
+and lib.rs `run` logs it, says so in a message box on Windows and ends the
+launch; a core already running runs on with its sessions. A panic on the
+window's thread before the window is open ends the same way, from the panic
+hook (`end_on_a_panic_before_the_window`): gpui builds the root view and
+draws the first frame inside a window procedure, where a panic aborts the
+process before `run` could catch it. On macOS gpui ends the process as it
+quits.
 
 ### Linux guest relay
 
@@ -448,6 +453,17 @@ board's cache contains all its panes, so output in one terminal invalidates
 the board. Frames come on demand (vendor/PATCHES.md, patch 3), so the window
 draws only when something changes.
 
+On Windows a present never waits for the GPU on the window's thread
+(vendor/PATCHES.md, patch 7). When the GPU is behind, the finished frame is put
+off and tried again once per vsync, and nothing new is drawn until it has gone
+through. Then the newest state is drawn, whether or not anything asks for it.
+Refused for 500 ms, it is tried less and less often, down to every 250 ms, until
+a frame is shown or the person uses the window. A window that is minimized,
+hidden or on another virtual desktop does not try, and shows the frame once it
+is back.
+Input is handled meanwhile. What is on the screen is stale until then, and
+[diagnostics.md](diagnostics.md) says how that is recorded.
+
 On a variable-refresh monitor (G-SYNC, FreeSync) whose refresh follows the
 window's presents, frames on demand alone let the refresh fall to the panel's
 floor between them, and the whole monitor stutters while Luna is used. So
@@ -477,6 +493,8 @@ and while the pointer is outside the views offer no tooltip
 
 The sidebar region is 232 px at 100% when pinned and 26 px when unpinned,
 with a 6 px inset to its left and a 6 px gap to the board.
+The panes' soft shadow on the orphan line or the status bar below them is
+drawn on that bar (`kit::board_shade`), which would cover what they cast.
 The root lays out the sidebar to the left of the board and paints it after
 the board, so the unpinned list can open across the board without changing
 the pane widths. The top-left pin stays in place. The frame expands or
@@ -1069,7 +1087,7 @@ Alt+digit, Ctrl+= or Ctrl+0; Codex's 0x1f is its Ctrl+/.
 
 Ctrl+1-4, Ctrl+Shift+1-4 and Alt+1-4 go by the physical key, as the page's `e.code`
 did. gpui on Windows names a key by the character the layout gives it
-(vendor/gpui-pre-windows events.rs `parse_normal_key`, `MapVirtualKeyW`),
+(vendor/gpui_platform_windows events.rs `parse_normal_key`, `MapVirtualKeyW`),
 and with Shift by its shifted character, the Shift dropped: the digit row's
 first key is `ctrl-1` on US QWERTY and `ctrl-&` on French AZERTY, Ctrl+Shift
 on it `ctrl-!` (which the binding `ctrl-shift-1` never matched) and
@@ -1090,7 +1108,7 @@ with 3 held is the terminal's (0x1f) and Shift+3 is the layout's. What no
 event can settle is Ctrl+Shift+Divide with 3 and Shift both down: it reads
 as Ctrl+Shift+3. One
 that means nothing goes on to the bindings and the terminal. No gpui patch. The bindings stay for macOS, Linux
-and the tests. Seen in the code of gpui-pre-windows 0.3.12 and Win32's
+and the tests. Seen in the code of gpui_platform_windows 0.3.0 and Win32's
 documentation, not yet on a machine with an AZERTY layout.
 
 **Seams** (`workspace::Seams`) are where the next slices plug in: `new_chat`
@@ -1755,7 +1773,7 @@ Tab and Shift+Tab for the same PTY input path as the other terminal keys.
   the virtual key's own letter (`MapVirtualKeyW` gives A-Z for VK_A-VK_Z in
   every layout), so Ctrl+C and Ctrl+V work on a Cyrillic layout as the page's
   physical-key match does. The keypad half of DECKPAM is in the encoder, but
-  gpui-pre 0.3.12 does not tell keypad keys from the main ones, so nothing
+  gpui 0.3.0 does not tell keypad keys from the main ones, so nothing
   reaches it. Ctrl+Backspace is BS to a Windows console, which ConPTY turns
   back into the key, and ESC DEL (Alt+Backspace) to a Unix program: a Docker
   environment, or a Linux or macOS host.
@@ -2767,7 +2785,7 @@ Regular and Bold of Microsoft's release 2407.24, under the SIL Open Font
 License 1.1 (`assets/fonts/OFL.txt`, and in the third-party notices).
 
 **Scale** (`scale.rs`). GPUI draws at the display's scaling already: the exe
-is per-monitor DPI aware (v2, gpui-pre's manifest) and gpui-pre-windows
+is per-monitor DPI aware (v2, gpui's manifest) and gpui_platform_windows
 answers `WM_DPICHANGED`. On top of that the window has one scale of its
 own, the person's choice (`WindowState::ui_scale`, kept with the chat list,
 one of 80% to 250%) times the system's text size: Windows' "Text size"
@@ -2799,8 +2817,8 @@ crate's tests take no system text size, and the shots none either
 The test build with `LUNA_TEST_WINDOW=background` (`test-build.ps1
 -Background`) opens the window past the right edge of every display
 (`offscreen.rs`), without focus, having turned on the patched
-gpui-pre-windows' switch for unattended windows
-(`gpui_windows::set_unattended_windows`; the shots harness does too). That
+gpui_platform_windows' switch for unattended windows
+(`gpui_platform_windows::set_unattended_windows`; the shots harness does too). That
 crate keeps such a window where it is put, shows it there without activating
 it or moving it in the z-order, keeps it off the taskbar and has a click not
 activate it (vendor/PATCHES.md, patch 2). Without the switch a `focus: false`
@@ -3017,7 +3035,7 @@ their own.
 ## Platforms
 
 Windows is home. The exe's Windows manifest is gpui's, linked in by
-gpui-pre's build script, for every mode of the exe (the window, the core,
+gpui's build script, for every mode of the exe (the window, the core,
 the watcher): Common Controls 6, per-monitor DPI awareness (v2),
 `asInvoker`, Windows 10 as supported OS, and the segment heap. build.rs adds
 the exe's other resources and no manifest, as two would be a duplicate
@@ -3028,8 +3046,8 @@ identity.rs), compiled by embed-resource with the toolchain's llvm-rc, so a
 Linux host cross-builds them. It also links the Visual C++ runtime
 statically and the Universal CRT dynamically (`static_vcruntime`). The exe
 runs without a separate `vcruntime140.dll`. macOS is built and tested in CI only
-(`.github/workflows/gpui.yml`): gpui-pre-windows and its patches are not in
-its graph, and gpui-pre-platform's `font-kit` feature gives it CoreText
+(`.github/workflows/gpui.yml`): GPUI's Windows crates and their patches are not in
+its graph, and gpui_platform's `font-kit` feature gives it CoreText
 (without it no glyph is drawn) and `runtime_shaders` compiles the Metal
 shaders at startup. Linux compiles and runs the tests, with no window system
 of its own: gpui's X11 and Wayland backends are not turned on.

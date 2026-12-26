@@ -18,7 +18,7 @@ Two principles shape everything else:
 
 | Layer | Choice |
 | --- | --- |
-| UI | GPUI (`gpui-pre`) with gpui-component, in the `luna-window` crate ([native window](native-window.md)) |
+| UI | GPUI with gpui-component, in the `luna-window` crate ([native window](native-window.md)) |
 | Async runtime | tokio, owned by Luna (`runtime.rs`) |
 | Terminals | Luna's terminal panes over `alacritty_terminal` |
 | Editor | gpui-component's editor for the library's files |

@@ -27,22 +27,22 @@ shots = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 getrandom = "0.4.3"
-# gpui-component 0.10.0 pins gpui-pre =0.3.12 (its Cargo.toml); the platform
-# crate is pinned to the same snapshot. gpui-pre-windows is patched in the
-# workspace (../../vendor/PATCHES.md). Pre-1.0: the snapshot moves only on
-# purpose, all three together.
-gpui = { package = "gpui-pre", version = "=0.3.12" }
+# gpui-component 1.1.0 pins gpui =0.3.0 (its Cargo.toml); the platform crate is
+# pinned to the same release. Its Windows platform and renderer crates are
+# patched in the workspace (../../vendor/PATCHES.md). GPUI is pre-1.0: it moves
+# only on purpose, all of them together.
+gpui = "=0.3.0"
 # runtime_shaders: on macOS (and only there) the Metal shaders are compiled at
-# startup, so a build needs no Metal toolchain. font-kit: gpui-pre-macos's
+# startup, so a build needs no Metal toolchain. font-kit: gpui_platform_macos's
 # CoreText text system; without it macOS falls back to gpui's NoopTextSystem,
 # which lays text out but draws no glyph. Only the macOS crate reads either.
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"] }
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
 # Its Root, theme, inputs and editor. The library uses Markdown and account
 # settings use JSON and TOML highlighting. The grammars are C, compiled by
 # clang-cl on Windows.
-gpui-component = { version = "=0.10.0", features = ["tree-sitter-markdown", "tree-sitter-toml"] }
+gpui-component = { version = "=1.1.0", features = ["tree-sitter-markdown", "tree-sitter-toml"] }
 # The pinned renderer's native link and heading colors.
-gpui-base = "=0.10.0"
+gpui-base = "=1.1.0"
 # The clock times the panels say (a limit's reset, a check's), on the local
 # zone; the version the app already links.
 jiff = "1"
@@ -78,13 +78,13 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # The patched platform crate itself, for its switch for unattended windows
 # (vendor/PATCHES.md, patch 2): gpui reaches it through gpui_platform.
-gpui_windows = { package = "gpui-pre-windows", version = "=0.3.12" }
+gpui_platform_windows = "=0.3.0"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"
 # TestAppContext, VisualTestContext and #[gpui::test].
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
