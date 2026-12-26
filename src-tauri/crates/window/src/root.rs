@@ -9,6 +9,7 @@
 
 use crate::banner::Banner;
 use crate::board::Board;
+use crate::carry::{self, Carry};
 use crate::dialogs::DialogLayer;
 use crate::font::FAMILY;
 use crate::identity::Target;
@@ -35,6 +36,8 @@ pub struct LunaWindow {
     pub(crate) banner: Entity<Banner>,
     pub(crate) sidebar: Entity<Sidebar>,
     pub(crate) board: Entity<Board>,
+    /// A chat on its way to a pane under the mouse.
+    pub(crate) carry: Entity<Carry>,
     pub(crate) orphans: Entity<OrphanLine>,
     pub(crate) status_bar: Entity<StatusBar>,
     /// The library, settings and accounts windows, over all of it.
@@ -93,12 +96,14 @@ impl LunaWindow {
                 crate::library::signal::backgrounded(cx);
             }
         }));
+        let carry = cx.new(|_| Carry::default());
         let mut this = LunaWindow {
             primary: models.clone(),
             title_bar: cx.new(|cx| TitleBar::new(models.clone(), cx)),
             banner: cx.new(|cx| Banner::new(models.clone(), cx)),
-            sidebar: cx.new(|cx| Sidebar::new(models.clone(), cx)),
-            board: cx.new(|cx| Board::new(models.clone(), window, cx)),
+            sidebar: cx.new(|cx| Sidebar::new(models.clone(), carry.clone(), cx)),
+            board: cx.new(|cx| Board::new(models.clone(), carry.clone(), window, cx)),
+            carry,
             orphans: cx.new(|cx| OrphanLine::new(models.clone(), cx)),
             status_bar: cx.new(|cx| StatusBar::new(models.clone(), cx)),
             panels: cx.new(|cx| PanelLayer::new(models.clone(), cx)),
@@ -114,6 +119,14 @@ impl LunaWindow {
         this.follow_focus(cx);
         this.rescale(window, cx);
         this
+    }
+
+    /// `chat` on its way over pane `pane`, as the mouse takes it there.
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn demo_carry(&self, chat: &str, pane: usize, _: &mut Window, cx: &mut Context<Self>) {
+        let state = &self.primary.workspace.read(cx).state;
+        let on = (state.board, state.layout());
+        self.carry.update(cx, |c, cx| c.demo(chat.into(), pane, on, cx));
     }
 
     #[cfg(any(test, luna_test))]
@@ -317,7 +330,7 @@ impl Render for LunaWindow {
             .flex()
             .flex_col()
             .bg(p.ground)
-            .border_1()
+            .border(title_bar::FRAME)
             .border_color(p.raise)
             .child(self.title_bar.clone().cached(bar))
             // Uncached: the bar's control areas, in every frame (title_bar.rs).
@@ -374,6 +387,8 @@ impl Render for LunaWindow {
             div().absolute().top(px(1.)).left(px(1.)).right(px(1.)).bottom(px(1.)).child(self.panels.clone()).child(self.dialogs.clone());
         #[cfg(feature = "shots")]
         let overlays = overlays.children(self.gallery.map(|page| crate::kit::gallery::gallery(&p, page, window, cx)));
+        let blocked = self.overlay_open(cx);
+        let follow = carry::follow(&self.carry, &self.primary, blocked, window, cx);
         div()
             .id("luna-window")
             .key_context(CONTEXT)
@@ -442,6 +457,8 @@ impl Render for LunaWindow {
             .text_color(p.text)
             .child(body)
             .child(overlays)
+            // Last: the last asked of a move or a release (carry.rs).
+            .child(follow)
     }
 }
 

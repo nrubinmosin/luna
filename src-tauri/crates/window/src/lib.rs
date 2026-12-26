@@ -13,6 +13,7 @@ pub mod account_hooks;
 mod accounts;
 mod banner;
 mod board;
+mod carry;
 mod chat_ids;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;

@@ -1,11 +1,12 @@
 //! The board's chats, by target and folder. The same pin holds the list beside the
 //! board or leaves a strip that opens over it under the pointer.
 
+use crate::carry::{self, Carry, apart};
 use crate::chat_ids::ChatId;
 use crate::dto::LinkState;
 use crate::identity::Target;
 use crate::kit::paint::source_list_shadow;
-use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, dot, face, field, list, menu, row_dot, selected_text, tips_on};
+use crate::kit::{Button, Line, MenuItem, Pick, R_CARD, Tipped, badge, dot, face, field, list, menu, row_dot, selected_text, tips_on};
 use crate::models::Models;
 use crate::state::Place;
 mod groups;
@@ -73,6 +74,12 @@ struct KeyboardMenu {
     items: Vec<(RowAction, FocusHandle)>,
 }
 
+impl KeyboardMenu {
+    fn stop(&self, action: RowAction) -> Option<FocusHandle> {
+        self.items.iter().find(|(key, _)| *key == action).map(|(_, focus)| focus.clone())
+    }
+}
+
 #[derive(Clone)]
 struct RowFocus {
     row: FocusHandle,
@@ -86,21 +93,59 @@ enum RowAction {
     Properties,
     Rename,
     Copy(ChatId),
+    /// To this pane of the board on screen.
+    Pane(usize),
+    /// To a pane the board gets for it.
+    AddPane,
     Delete,
 }
 
+/// What of a chat its row's menu goes by.
+#[derive(Clone, Copy)]
+struct Offers {
+    online: bool,
+    has_session: bool,
+    /// It has a question standing, without which there is no item to clear it.
+    asks: bool,
+    /// The panes of the board on screen, and the one the chat stands in.
+    panes: usize,
+    pane: Option<usize>,
+}
+
 impl RowAction {
-    const MENU: [Self; 6] =
-        [Self::ClearQuestion, Self::Properties, Self::Rename, Self::Copy(ChatId::Luna), Self::Copy(ChatId::Session), Self::Delete];
+    /// In the order the menu shows them.
+    const MENU: [Self; 11] = [
+        Self::ClearQuestion,
+        Self::Properties,
+        Self::Rename,
+        Self::Copy(ChatId::Luna),
+        Self::Copy(ChatId::Session),
+        Self::Pane(0),
+        Self::Pane(1),
+        Self::Pane(2),
+        Self::Pane(3),
+        Self::AddPane,
+        Self::Delete,
+    ];
+
+    /// One of the row of panes, a single stop for Up and Down.
+    fn places(self) -> bool {
+        matches!(self, Self::Pane(_) | Self::AddPane)
+    }
 
     fn needs_link(self) -> bool {
         matches!(self, Self::ClearQuestion | Self::Properties | Self::Delete)
     }
 
-    /// `asks`: the chat has a question standing, without which there is no
-    /// item to clear it.
-    fn enabled(self, online: bool, has_session: bool, asks: bool) -> bool {
-        (online || !self.needs_link()) && (has_session || self != Self::Copy(ChatId::Session)) && (asks || self != Self::ClearQuestion)
+    fn enabled(self, o: Offers) -> bool {
+        (o.online || !self.needs_link())
+            && match self {
+                Self::Copy(ChatId::Session) => o.has_session,
+                Self::ClearQuestion => o.asks,
+                Self::Pane(n) => n < o.panes && o.pane != Some(n),
+                Self::AddPane => o.panes < 4,
+                _ => true,
+            }
     }
 
     fn item(self) -> (&'static str, &'static str) {
@@ -109,6 +154,8 @@ impl RowAction {
             Self::Properties => ("properties", "Properties…"),
             Self::Rename => ("rename", "Rename…"),
             Self::Copy(id) => id.item(),
+            Self::Pane(n) => [("pane-1", "1"), ("pane-2", "2"), ("pane-3", "3"), ("pane-4", "4")][n],
+            Self::AddPane => ("pane-add", "+"),
             Self::Delete => ("delete", "Delete…"),
         }
     }
@@ -116,6 +163,7 @@ impl RowAction {
 
 pub struct Sidebar {
     models: Models,
+    carry: Entity<Carry>,
     pub(crate) renaming: Option<Renaming>,
     pub(crate) renders: usize,
     over: bool,
@@ -135,13 +183,25 @@ pub struct Sidebar {
 }
 
 impl Sidebar {
-    pub fn new(models: Models, cx: &mut Context<Self>) -> Sidebar {
+    pub fn new(models: Models, carry: Entity<Carry>, cx: &mut Context<Self>) -> Sidebar {
+        cx.observe(&carry, |this, carry, cx| {
+            // A chat taken out of a list open over the board: the list goes
+            // back, off the pane it covers. The moves are the carry's, so it
+            // does not hear of the pointer leaving.
+            if carry.read(cx).over().is_some() {
+                this.over = false;
+                this.hovered_row = None;
+            }
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| cx.notify()).detach();
         cx.observe(&models.core, |_, _, cx| cx.notify()).detach();
         cx.observe(&models.workspace, |_, _, cx| cx.notify()).detach();
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
         Sidebar {
             models,
+            carry,
             renaming: None,
             renders: 0,
             over: false,
@@ -228,15 +288,26 @@ impl Sidebar {
     }
 
     fn open_from_keyboard(&mut self, id: &Place, at: Point<Pixels>, restore: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(owner) = crate::target_models(&id.target(), cx) else { return };
-        let online = connected(&owner, cx);
+        let Some(offers) = self.offers(id, cx) else { return };
         let items: Vec<_> = RowAction::MENU.into_iter().map(|action| (action, cx.focus_handle())).collect();
-        let asks = owner.workspace.read(cx).asks(id.id());
-        if let Some((_, focus)) = items.iter().find(|(action, _)| action.enabled(online, false, asks)) {
+        if let Some((_, focus)) = items.iter().find(|(action, _)| action.enabled(offers)) {
             focus.focus(window, cx);
         }
         self.menu = Some(RowMenu { chat: id.to_owned(), at, keyboard: Some(KeyboardMenu { restore, items }) });
         cx.notify();
+    }
+
+    fn offers(&self, place: &Place, cx: &App) -> Option<Offers> {
+        let owner = crate::target_models(&place.target(), cx)?;
+        let ws = owner.workspace.read(cx);
+        let board = &self.workspace().read(cx).state;
+        Some(Offers {
+            online: connected(&owner, cx),
+            has_session: ws.state.find(place.id()).is_some_and(|chat| chat.session_id.is_some()),
+            asks: ws.asks(place.id()),
+            panes: board.layout(),
+            pane: board.pane_of(place),
+        })
     }
 
     fn navigate(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -244,19 +315,27 @@ impl Sidebar {
         let mods = ev.keystroke.modifiers;
         let tabs = key == "tab" && (mods == Modifiers::none() || mods == Modifiers { shift: true, ..Modifiers::none() });
         let arrows = (key == "up" || key == "down") && mods == Modifiers::none();
+        let sideways = (key == "left" || key == "right") && mods == Modifiers::none();
         if let Some((place, menu)) = self.menu.as_ref().and_then(|menu| menu.keyboard.as_ref().map(|keys| (&menu.chat, keys)))
-            && (tabs || arrows)
+            && (tabs || arrows || sideways)
         {
-            let Some(owner) = crate::target_models(&place.target(), cx) else { return };
-            let online = connected(&owner, cx);
-            let has_session = owner.workspace.read(cx).state.find(place.id()).is_some_and(|chat| chat.session_id.is_some());
-            let asks = owner.workspace.read(cx).asks(place.id());
-            let items: Vec<_> =
-                menu.items.iter().filter(|(action, _)| action.enabled(online, has_session, asks)).map(|(_, focus)| focus).collect();
-            let len = items.len();
-            let i = items.iter().position(|focus| focus.is_focused(window)).unwrap_or(0);
-            let next = if mods.shift || key == "up" { (i + len - 1) % len } else { (i + 1) % len };
-            items[next].focus(window, cx);
+            let Some(offers) = self.offers(place, cx) else { return };
+            let items: Vec<_> = menu.items.iter().filter(|(action, _)| action.enabled(offers)).collect();
+            let i = items.iter().position(|(_, focus)| focus.is_focused(window)).unwrap_or(0);
+            // Left and Right go along the row of panes; the other keys
+            // take that row as one item.
+            let stops: Vec<usize> = if sideways {
+                if !items[i].0.places() {
+                    return;
+                }
+                (0..items.len()).filter(|&n| items[n].0.places()).collect()
+            } else {
+                (0..items.len()).filter(|&n| n == 0 || !(items[n].0.places() && items[n - 1].0.places())).collect()
+            };
+            let len = stops.len();
+            let at = stops.iter().rposition(|&n| n <= i).unwrap_or(0);
+            let next = if mods.shift || key == "up" || key == "left" { (at + len - 1) % len } else { (at + 1) % len };
+            items[stops[next]].1.focus(window, cx);
         } else if tabs {
             if mods.shift {
                 window.focus_prev(cx);
@@ -300,6 +379,9 @@ impl Sidebar {
             RowAction::Properties => crate::panels::properties_from_pane(owner, id, window, cx),
             RowAction::Rename => self.rename(place, window, cx),
             RowAction::Copy(id) => id.copy(&owner, place, cx),
+            // The board is this window's, whichever target the chat is of.
+            RowAction::Pane(n) => self.workspace().update(cx, |w, cx| w.send(n, place.clone(), cx)),
+            RowAction::AddPane => self.workspace().update(cx, |w, cx| w.add_pane(place.clone(), cx)),
             RowAction::Delete => {
                 let seam = owner.workspace.read(cx).seams.delete_chat.clone();
                 match seam {
@@ -310,12 +392,47 @@ impl Sidebar {
         }
     }
 
+    /// The menu's panes of the board on screen, each a button that sends the
+    /// chat there, and "+", a pane more for it.
+    fn panes_line(&self, menu_at: &RowMenu, offers: Offers, cx: &mut Context<Self>) -> Line {
+        let state = &self.workspace().read(cx).state;
+        let actions = (0..offers.panes).map(RowAction::Pane).chain((offers.panes < 4).then_some(RowAction::AddPane));
+        let picks = actions.map(|action| {
+            let (key, label) = action.item();
+            let says = match action {
+                RowAction::Pane(n) => {
+                    let to = n + 1;
+                    match (offers.pane, state.seat(n).is_some()) {
+                        (Some(at), _) if at == n => format!("In pane {to} now"),
+                        (Some(_), true) => format!("Swap with pane {to}"),
+                        (Some(_), false) => format!("Move to pane {to}"),
+                        (None, true) => format!("Put in pane {to}. The chat there leaves the board and runs on"),
+                        (None, false) => format!("Put in pane {to}"),
+                    }
+                }
+                _ => "Add a pane and put the chat there".to_owned(),
+            };
+            let (sidebar, chat) = (cx.entity().downgrade(), menu_at.chat.clone());
+            Pick {
+                id: format!("sidebar-menu-{key}"),
+                label: label.into(),
+                on: matches!(action, RowAction::Pane(n) if offers.pane == Some(n)),
+                tip: self.tips.then(|| says.into()),
+                focus: menu_at.keyboard.as_ref().and_then(|keys| keys.stop(action)),
+                on_click: Rc::new(move |window, cx| {
+                    let _ = sidebar.update(cx, |this, cx| this.act(action, &chat, window, cx));
+                }),
+            }
+        });
+        Line::Picks("Pane".into(), picks.collect())
+    }
+
     fn menu(&self, p: &Palette, menu_at: &RowMenu, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
-        let owner = crate::target_models(&menu_at.chat.target(), cx);
-        let online = owner.as_ref().is_some_and(|m| connected(m, cx));
-        let asks = owner.is_some_and(|m| m.workspace.read(cx).asks(menu_at.chat.id()));
+        let offers =
+            self.offers(&menu_at.chat, cx).unwrap_or(Offers { online: false, has_session: false, asks: false, panes: 1, pane: None });
+        let Offers { online, asks, .. } = offers;
         let item = |action: RowAction| {
-            let enabled = action.enabled(online, chat.session_id.is_some(), asks);
+            let enabled = action.enabled(offers);
             let (key, label) = action.item();
             let id = menu_at.chat.clone();
             let sidebar = cx.entity().downgrade();
@@ -328,13 +445,7 @@ impl Sidebar {
             )
             .enabled(enabled)
             .hint((!online && action.needs_link()).then(|| OFFLINE.into()))
-            .with_focus(
-                menu_at
-                    .keyboard
-                    .as_ref()
-                    .filter(|_| enabled)
-                    .and_then(|keys| keys.items.iter().find(|(key, _)| *key == action).map(|(_, focus)| focus.clone())),
-            )
+            .with_focus(menu_at.keyboard.as_ref().filter(|_| enabled).and_then(|keys| keys.stop(action)))
             .danger(matches!(action, RowAction::Delete));
             Line::Item(match action {
                 RowAction::Copy(id) => id.decorate(item, chat, self.tips, true),
@@ -346,6 +457,8 @@ impl Sidebar {
             item(RowAction::Rename),
             item(RowAction::Copy(ChatId::Luna)),
             item(RowAction::Copy(ChatId::Session)),
+            Line::Rule,
+            self.panes_line(menu_at, offers, cx),
             Line::Rule,
             item(RowAction::Delete),
         ];
@@ -387,7 +500,7 @@ impl Sidebar {
         let fg = if selected { selected_text(p) } else { p.text };
         let hover = if selected { fg.opacity(0.2) } else { p.frame.opacity(0.22) };
         let red = rgb(gb::NEUTRAL_RED);
-        div()
+        apart(div(), &self.carry)
             .id(SharedString::from(format!("row-{key}")))
             .selector(move || selector.clone())
             .track_focus(focus)
@@ -502,6 +615,19 @@ impl Sidebar {
                     this.act(action, &id, window, cx);
                 }
             }))
+            .when(editing.is_none(), |row| {
+                let (carry, chat) = (self.carry.clone(), place.clone());
+                row.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                        let keyboard = window.focused(cx);
+                        let state = &this.workspace().read(cx).state;
+                        let (board, layout) = (state.board, state.layout());
+                        carry.update(cx, |c, _| c.press(&chat, None, (board, layout), e.position, keyboard));
+                    }),
+                )
+            })
+            .when(self.carry.read(cx).carried() == Some(&place), |row| row.opacity(carry::TAKEN))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener({

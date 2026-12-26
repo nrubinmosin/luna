@@ -11,7 +11,8 @@ on that line. You can do this while working in another pane.
 
 Luna's native window has a sidebar of chats, a board of terminal panes and a
 status bar. The title bar holds the board controls, Menu and the theme switch. Drag it
-to move the window or double-click it to maximize. The window uses Cascadia
+to move the window or double-click it to maximize. In a maximized window, close
+answers up to the very top right corner of the screen. The window uses Cascadia
 Mono and offers light, dark and system themes. On Windows and macOS Luna
 follows the system preference for reduced motion. Screen readers are unsupported.
 
@@ -229,6 +230,16 @@ their buttons. On a row, **Enter** opens the chat, **F2** renames it, and
 the row menu. Use the arrow keys to choose an item and **Enter** to run it.
 Press **F6** again to return to the board.
 
+The row menu's **Pane** buttons send the chat to a pane of the board on
+screen. A chat that is not on the board takes the pane; the chat that was there
+leaves the board, runs on and stays listed. A chat already in another pane
+swaps places with the one there. The pane it is in now is marked. **+** adds a
+pane for it, up to four. **Left** and **Right** move along the buttons.
+
+**Dragging.** Drag a chat's row onto a pane to put it there by the same rules,
+or a pane's title bar onto another pane to swap the two. The pane it would land
+in is marked. **Esc**, or letting go anywhere else, changes nothing.
+
 **Panes.** The title bar shows the status, draft indicator, name, helper
 counts, launch folder, model, effort, provider-colored account and context
 use. Click a helper count to open the Working or Waiting tab for that chat.
@@ -238,7 +249,8 @@ shows its repository name, with ⎇ for a worktree.
 
 The **…** menu always offers **Copy Luna ID**, **Copy session ID**,
 **Rename** and **Delete**. Use
-**Move to pane N** and **Swap with pane N** to arrange chats on the board.
+**Move to pane N** and **Swap with pane N** to arrange chats on the board, or
+drag the title bar onto another pane.
 **Minimize** takes the chat off the board. As a pane narrows, the helper
 counts shorten and effort, context, Minimize and then model move into **…**.
 The model, effort, account and context are shown whole while the bar has room

@@ -158,6 +158,8 @@ pub struct Face {
     /// The gloss's inset from each side, a fraction of the width.
     inset: f32,
     interactive: bool,
+    /// How far past its edges it answers the pointer.
+    reach: Edges<Pixels>,
     /// A pill's swell: how much bigger under the pointer, and
     /// how big held, as scales.
     swell: Option<(f32, f32)>,
@@ -176,6 +178,7 @@ fn face(look: Look, radius: Pixels) -> Face {
         hr: u(4.),
         inset: 0.04,
         interactive: false,
+        reach: Edges::default(),
         swell: None,
         enabled: true,
         pop: None,
@@ -210,6 +213,13 @@ impl Face {
     /// It answers the pointer: lit under it, held down while pressed.
     pub fn hover(mut self) -> Self {
         self.interactive = self.enabled;
+        self
+    }
+
+    /// Lit by the pointer this far past its edges too, where the control's
+    /// click is taken there.
+    pub fn reach(mut self, reach: Edges<Pixels>) -> Self {
+        self.reach = reach;
         self
     }
 
@@ -344,7 +354,7 @@ impl Element for Face {
         window: &mut Window,
         _: &mut App,
     ) -> Option<Hitbox> {
-        self.interactive.then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        self.interactive.then(|| window.insert_hitbox(bounds.extend(self.reach), HitboxBehavior::Normal))
     }
 
     fn paint(

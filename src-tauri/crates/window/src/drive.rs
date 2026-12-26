@@ -17,6 +17,11 @@
 //!   counts by), as on its row.
 //! - `put 2 3`: the list's third chat into pane 2, as a pane's menu does;
 //!   `swap 1 2`, `unseat 1` likewise; `toboard`: the peek's To board.
+//! - `send 2 3`: the list's third chat to pane 2, as its row's menu does, and
+//!   `add-pane 3`, that menu's "+".
+//! - `carry 3 2`: the third chat's row pressed, the mouse's own events then
+//!   given to the window over pane 2, and let go there; `carry 3 2 esc`: Esc
+//!   before the release (carry.rs). The pane marked on the way goes to the log.
 //! - `dump`: the board's state into Luna's log, for the script to read, with
 //!   what has the keyboard (the peek's frame, a terminal, the window), what each
 //!   row shows, and its question's words.
@@ -164,7 +169,37 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     pane.update(cx, |p, cx| p.focus(window, cx));
                 }
             }
-            "row" | "clear-question" | "put" | "swap" | "unseat" | "toboard" | "dump" => {
+            "carry" => {
+                let mut words = rest.split_whitespace();
+                let mut number = || words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).wrapping_sub(1);
+                let (row, pane) = (number(), number());
+                let esc = words.next() == Some("esc");
+                let (ws, carry, target) = {
+                    let v = view.read(cx);
+                    (v.models().workspace.clone(), v.carry.clone(), v.target())
+                };
+                let (chat, on) = {
+                    let board = &crate::workspace::preferences(&ws, cx).read(cx).state;
+                    (ws.read(cx).state.numbered(board.board).get(row).cloned(), (board.board, board.layout()))
+                };
+                let (Some(chat), Some(at)) = (chat, carry.read(cx).middle_of(pane)) else {
+                    log::warn!("drive: {line}: no such chat or pane");
+                    return;
+                };
+                let keyboard = window.focused(cx);
+                carry.update(cx, |c, _| c.press(&crate::state::Place::new(&target, &chat), None, on, gpui::Point::default(), keyboard));
+                let modifiers = Modifiers::default();
+                let moved = gpui::MouseMoveEvent { position: at, pressed_button: Some(gpui::MouseButton::Left), modifiers };
+                window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx);
+                log::warn!("drive: carry over pane {:?}", carry.read(cx).over().map(|i| i + 1));
+                if esc && let Ok(key) = Keystroke::parse_with_os("escape", OS) {
+                    window.dispatch_keystroke(key, cx);
+                    log::warn!("drive: carry after esc over pane {:?}", carry.read(cx).over().map(|i| i + 1));
+                }
+                let up = gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: at, modifiers, click_count: 1 };
+                window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+            }
+            "row" | "clear-question" | "put" | "send" | "add-pane" | "swap" | "unseat" | "toboard" | "dump" => {
                 let ws = view.read(cx).models().workspace.clone();
                 let board = view.read(cx).board.read(cx);
                 let keyboard = if board.peek_focus.is_focused(window) {
@@ -203,6 +238,16 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     ("put", [pane, n]) => {
                         if let Some(id) = listed(*n) {
                             w.put(pane.wrapping_sub(1), crate::state::Place::new(&target, &id), cx);
+                        }
+                    }
+                    ("send", [pane, n]) => {
+                        if let Some(id) = listed(*n) {
+                            w.send(pane.wrapping_sub(1), crate::state::Place::new(&target, &id), cx);
+                        }
+                    }
+                    ("add-pane", [n]) => {
+                        if let Some(id) = listed(*n) {
+                            w.add_pane(crate::state::Place::new(&target, &id), cx);
                         }
                     }
                     ("swap", [a, b]) => w.swap(a.wrapping_sub(1), b.wrapping_sub(1), cx),

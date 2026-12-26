@@ -19,6 +19,11 @@
 //! and the buttons call the window's own. On macOS the system's traffic
 //! lights stay, in a title bar made transparent over this one, and take the
 //! buttons' place.
+//!
+//! Maximized, close answers up to the window's top right corner, over the
+//! bar's padding and the window's frame: a pointer thrown there closes, as
+//! in any Windows window. Not maximized that corner resizes the window, and
+//! gpui's Windows hit-test puts it before every control.
 
 use crate::desktop::{self, Keeper};
 use crate::dto::ThemePref;
@@ -65,6 +70,26 @@ pub const COMPACT_BELOW: f32 = 980.;
 /// small screens the window is run on (the compact bar takes about 770 px
 /// with them); the status bar goes narrow at the same width (status/bar.rs).
 pub const NARROW_BELOW: f32 = 800.;
+
+/// The bar's padding at either end.
+const PAD: f32 = 4.;
+
+/// The window's frame round the bar (root.rs).
+pub(crate) const FRAME: Pixels = gpui::px(1.);
+
+#[cfg(test)]
+thread_local! {
+    /// The window maximized, for the tests: the test platform's never is.
+    pub(crate) static MAXIMIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_maximized(window: &Window) -> bool {
+    #[cfg(test)]
+    if MAXIMIZED.with(Cell::get) {
+        return true;
+    }
+    window.is_maximized()
+}
 
 /// Room left for macOS's traffic lights, at the bar's left.
 const TRAFFIC_LIGHTS: Pixels = gpui::px(72.);
@@ -211,7 +236,7 @@ impl Render for TitleBar {
         let tips = tips_on(window);
 
         let bar =
-            div().size_full().flex().items_center().gap(u(4.)).px(u(4.)).bg(head(&p)).text_color(p.title_fg).shadow(kit::under_bar(&p));
+            div().size_full().flex().items_center().gap(u(4.)).px(u(PAD)).bg(head(&p)).text_color(p.title_fg).shadow(kit::under_bar(&p));
         let bar = bar.when(kit::native_controls(), |bar| bar.pl(TRAFFIC_LIGHTS));
 
         let name = div()
@@ -297,7 +322,7 @@ impl Render for TitleBar {
 
         let panels = self.panels_menu(&p, narrow.then_some(auto_tile), cx);
 
-        let maximized = window.is_maximized();
+        let maximized = is_maximized(window);
         bar.child(name)
             .children((!compact).then(|| div().flex_none().child("Board")))
             .child(boards)
@@ -419,7 +444,8 @@ fn window_buttons(p: &Palette, controls: &Controls, maximized: bool, cx: &Contex
         return Vec::new();
     }
     let part = |id: &'static str, area: WindowControlArea, which: Control| {
-        kit::control(id, p, which, maximized)
+        let corner = (maximized && which == Control::Close).then(|| kit::Corner { top: FRAME, right: u(PAD) + FRAME, bar: height() });
+        kit::control(id, p, which, maximized, corner)
             .selector(move || id.into())
             .on_click(cx.listener(move |this, _, window, cx| {
                 // Windows does these itself, from the hit-test.

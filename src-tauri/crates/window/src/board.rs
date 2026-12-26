@@ -1,7 +1,6 @@
 //! The board: the panes of the board on screen in its layout, each with its
 //! chat's title bar and terminal, and the peek, a chat held up full size over
-//! the board (src/features/panes/PaneGrid.tsx and Pane.tsx, without drag and
-//! drop: a pane's menu moves and swaps chats instead).
+//! the board (src/features/panes/PaneGrid.tsx and Pane.tsx).
 //!
 //! - Layouts: one pane; two side by side; one left and two stacked right;
 //!   two columns of two. Each divider drags (`Held`, `follow`), and is drawn
@@ -12,6 +11,7 @@
 //!   go. Another board or layout under a drag ends it, keeping nothing.
 //! - A pane's title bar: the chat's state, name, helpers and metadata pills.
 //!   Its menu holds the details that do not fit, the session ID and chat actions.
+//!   Carried onto another pane with the mouse, the two swap (carry.rs).
 //! - The peek: a chat not on the board comes up over it, with To board, Put
 //!   in pane N and Close; a pane of the board held up says Back. It opens
 //!   with the keyboard on its frame, where Esc closes it (root.rs); a click
@@ -26,6 +26,7 @@
 
 pub(crate) mod header;
 
+use crate::carry::Carry;
 use crate::kit::{R_CARD, card_shadow, face, tips_on};
 use crate::models::{Models, NewEpoch};
 use crate::rename::Renaming;
@@ -112,6 +113,7 @@ use crate::state::Place;
 
 pub struct Board {
     models: Models,
+    carry: Entity<Carry>,
     /// Each chat's terminal, by chat id.
     terms: HashMap<Place, Entity<TermPane>>,
     /// Chats shown, the latest last.
@@ -143,7 +145,8 @@ pub struct Board {
 }
 
 impl Board {
-    pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> Board {
+    pub fn new(models: Models, carry: Entity<Carry>, window: &mut Window, cx: &mut Context<Self>) -> Board {
+        cx.observe(&carry, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| {
             if cx.global::<crate::Targets>().0.len() > 1 {
                 cx.notify();
@@ -184,6 +187,7 @@ impl Board {
         Board {
             peek_focus,
             models,
+            carry,
             terms: HashMap::new(),
             recent: Vec::new(),
             shown_last: HashSet::new(),
@@ -587,11 +591,25 @@ impl Board {
             .p(u(4.))
             .bg(p.surface)
             .shadow(card_shadow(p))
+            .relative()
+            .child(self.carry.read(cx).area(i))
             .capture_any_mouse_down(move |_, _, cx| ws.update(cx, |w, cx| w.set_active_pane(i, cx)));
+        // Where the chat under the pointer would land, over all of the pane.
+        let landing = (self.carry.read(cx).over() == Some(i)).then(|| {
+            let mark = p.accent();
+            div()
+                .selector(|| "landing".into())
+                .absolute()
+                .inset_0()
+                .rounded(u(R_CARD))
+                .border(u(2.))
+                .border_color(mark)
+                .bg(mark.opacity(0.14))
+        });
         let Some(id) = state.seat(i).cloned() else {
             // The hint wraps within its pane: a narrow pane would otherwise
             // push it out over its neighbors.
-            let hint = format!("Pane {} of {}: empty. A chat's row shows it; a pane's menu moves one here.", i + 1, state.layout());
+            let hint = format!("Pane {} of {}: empty. Drag a chat's row here, or pick this pane in the row's menu.", i + 1, state.layout());
             return frame
                 .child(
                     div()
@@ -605,6 +623,7 @@ impl Board {
                         .text_color(p.text_dim)
                         .child(div().w_full().text_center().child(hint)),
                 )
+                .children(landing)
                 .into_any_element();
         };
         let width = self.pane_width(state, splits, Some(i), window) - 8.;
@@ -622,7 +641,7 @@ impl Board {
         } else {
             self.body(p, &id, window, cx)
         };
-        frame.child(bar).child(body).into_any_element()
+        frame.child(bar).child(body).children(landing).into_any_element()
     }
 
     /// The sheet over the board.
@@ -804,6 +823,7 @@ impl Render for Board {
             window.defer(cx, move |window, cx| window.focus(&home, cx));
         }
         self.drop_stale_hold(state.board, state.layout());
+        self.carry.read(cx).forget_panes();
         self.look_up_repositories(&state, cx);
         let splits = self.splits(&state);
         // Let go, the PTYs are told the size their panes settled at.

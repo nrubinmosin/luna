@@ -37,7 +37,7 @@ pub use frame::{
     note, path_text, section, setting_row, sheet, well,
 };
 pub(crate) use frame::{alert_content, frame_with_close_focus};
-pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
+pub use menu::{DropItem, Dropdown, Line, MenuItem, Pick, caret, menu};
 pub(crate) use menu::{PANE_MENU_ROW_H, flat_key_target, key_target, menu_with_scroll, tab_controls};
 pub(crate) use paint::mix;
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
@@ -50,7 +50,7 @@ pub(crate) use paint::{H_SMALL, soft_text};
 pub use scroll::{End, end_fits, end_in_view, end_mark, end_seen, is_scroll_key, scroll, scroll_key};
 pub(crate) use text::bold;
 pub use tip::{Tipped, tips_on};
-pub use window_controls::{Control, control, native_controls};
+pub use window_controls::{Control, Corner, control, native_controls};
 
 pub(crate) use frame::target_path;
 

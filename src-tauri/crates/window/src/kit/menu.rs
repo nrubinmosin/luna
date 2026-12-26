@@ -4,7 +4,7 @@
 //! sunken field with the choice and a caret that turns, its list such a
 //! menu hung under it.
 
-use super::button::{OnClick, id_of};
+use super::button::{Button, OnClick, id_of};
 use super::paint::{
     H, R, R_MENU, R_WELL, Ringed, bar_edges, disabled_text, fade, hover_glow, menu_danger_text, menu_ground, menu_highlight, menu_shadow,
     ring, sunk, sunk_edged, vgrad,
@@ -30,6 +30,19 @@ pub enum Line {
     Heading(SharedString, Option<String>),
     /// A rule between groups.
     Rule,
+    /// A few buttons side by side after what they are about.
+    Picks(SharedString, Vec<Pick>),
+}
+
+/// One button of `Line::Picks`.
+pub struct Pick {
+    pub id: String,
+    pub label: SharedString,
+    /// What stands already: marked, and it takes no click.
+    pub on: bool,
+    pub tip: Option<SharedString>,
+    pub focus: Option<FocusHandle>,
+    pub on_click: OnClick,
 }
 
 pub struct MenuItem {
@@ -232,6 +245,26 @@ fn line(
 ) -> AnyElement {
     match l {
         Line::Rule => fade(p).into_any_element(),
+        Line::Picks(label, picks) => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(4.))
+            .px(u(8.))
+            .py(u(2.))
+            .text_color(p.text)
+            .whitespace_nowrap()
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .children(picks.into_iter().map(|pick| {
+                let Pick { id, label, on, tip, focus, on_click } = pick;
+                let button = Button::new(id, label).small().w(u(24.)).on(on);
+                let button = if on { button } else { button.on_click_rc(on_click) };
+                button
+                    .render(p)
+                    .when_some(focus.filter(|_| !on), |d, focus| d.track_focus(&focus))
+                    .when_some(tip, |d, tip| d.tip(true, p, vec![tip]))
+            }))
+            .into_any_element(),
         Line::Heading(text, selector) => div()
             .when_some(selector, |d, s| d.selector(move || s.clone()))
             .px(u(10.))

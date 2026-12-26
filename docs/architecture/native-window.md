@@ -533,7 +533,8 @@ confirmation. Right-click opens the Aqua menu at the pointer. Shift+F10
 and the Menu key open it at the focused row. The menu paints above the
 status bar. Copy Luna ID and Copy session ID copy the full IDs and show
 short hints where space permits. Copy session ID is disabled until the CLI
-ID is known.
+ID is known. The menu's row of panes (`Line::Picks`) is one stop for Up, Down
+and Tab, with Left and Right along it.
 Rename and Delete act on the target row without showing it on the board.
 
 The live list keeps folder-specific **+** controls and the draft and pane
@@ -548,7 +549,10 @@ the bar records where its drag area and buttons were laid out
 (`title_bar::Controls`) and root.rs draws `ControlAreas` after it, uncached,
 to make them control areas in every frame; before, a frame drawn for a
 terminal alone left none, and a click on close only took the keyboard off
-the terminal. Elsewhere the drag area starts the move and a
+the terminal. Maximized, close is larger by the bar's padding and the window's
+frame, up to the top right corner (`kit::Corner`), and its face, which stays
+where it was, lights over all of it. Not maximized the corner resizes: gpui's
+Windows hit test puts the frame before every control. Elsewhere the drag area starts the move and a
 double-click zooms. `kit::native_controls()` selects macOS's AppKit traffic
 lights on the left. Windows and Linux draw minimize, maximize (restore
 while maximized) and close on the right. The Linux close button and the
@@ -700,6 +704,25 @@ whose lists are available locally without opening a guest reader.
   the same row again puts it back), `open_chat` a notification's (never puts
   back), `to_board` seats the peeked chat (`auto_place`, or else the pane last
   worked in). Switching board or layout drops the peek and the active pane.
+- `send` is a chat sent to a pane by its row's menu or by the mouse: `swap`
+  where it stands in another pane, `put` where it stands in none, nothing in
+  its own. `add_pane` is the menu's "+": the layout one larger from what is on
+  screen in `tile_order`, not from what the larger layout last held, an empty
+  pane kept empty.
+- **Carrying a chat** (`carry.rs`): a row or a pane's title bar pressed and
+  moved 4 px. No gpui drag, for the dividers' reason and because gpui leaves
+  each move to the terminal under the pointer too, which reports motion to a
+  CLI that asks. root.rs draws `follow` last in every frame, so its
+  capture-phase listeners are the last asked: what was pressed has let go of
+  its press by then, and stopping the event there leaves out its click. The
+  pane under the pointer goes by hitbox (`is_hovered_at`), so a sidebar open
+  over the board, the peek, a panel or a dialog stands before it. Buttons in
+  the way are marked `apart` and start nothing. Esc is taken by a keystroke
+  interceptor held only while a chat moves. That, another board or layout,
+  the chat gone or a panel or dialog coming up calls it off: the keyboard goes
+  back where it was, and moves and the release are kept from everything until
+  the button is up. Files from outside the window come as gpui's own drag and
+  go to the terminal as before.
 - `put`, `swap` and `unseat` are the pane menu's moves; `evict` takes a
   deleted chat off every layout of every board, auto-tile closing each gap.
 

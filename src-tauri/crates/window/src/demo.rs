@@ -1176,6 +1176,27 @@ pub fn scenes() -> Vec<Scene> {
         sidebar_menu.window_act = Some(|w, _, cx| {
             w.sidebar.update(cx, |s, cx| s.open_menu("c-codex", gpui::point(crate::scale::u(172.), crate::scale::u(112.)), cx));
         });
+        // The menu's row of panes on boards of one, three and four, and for a
+        // chat that stands in none.
+        let row_menu = |name, layout, chat: &'static str| {
+            let mut scene = chats(name, chats_state(layout, true));
+            scene.window_act = Some(match chat {
+                "c-codex" => |w, _, cx| {
+                    w.sidebar.update(cx, |s, cx| s.open_menu("c-codex", gpui::point(crate::scale::u(172.), crate::scale::u(112.)), cx));
+                },
+                _ => |w, _, cx| {
+                    w.sidebar.update(cx, |s, cx| s.open_menu("c-notes", gpui::point(crate::scale::u(172.), crate::scale::u(112.)), cx));
+                },
+            });
+            scene
+        };
+        let row_menus = [
+            row_menu("sidebar-menu-one-pane", 1, "c-notes"),
+            row_menu("sidebar-menu-three-panes", 3, "c-codex"),
+            row_menu("sidebar-menu-four-panes", 4, "c-codex"),
+        ];
+        let mut carried = chats("carry-over-pane", chats_state(3, true));
+        carried.window_act = Some(|w, window, cx| w.demo_carry("c-notes", 1, window, cx));
         let mut bottom_state = chats_state(2, true);
         let example = bottom_state.find("c-notes").unwrap().clone();
         let folder = bottom_state.folders.last_mut().unwrap();
@@ -1276,6 +1297,7 @@ pub fn scenes() -> Vec<Scene> {
             sidebar_overlay,
             sidebar_menu,
             bottom_menu,
+            carried,
             peek,
             menu,
             menu_narrow_left,
@@ -1294,6 +1316,7 @@ pub fn scenes() -> Vec<Scene> {
             part,
             aside,
         ]);
+        out.extend(row_menus);
         out.extend(crate::status::demo::scenes(theme));
         for (name, act) in crate::viewer::demo::scenes() {
             let pinned = matches!(name, "viewer-narrow-board" | "viewer-stress-board");

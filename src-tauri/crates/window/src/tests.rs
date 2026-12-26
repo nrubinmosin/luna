@@ -198,6 +198,31 @@ fn the_window_controls_stay_control_areas_in_a_frame_that_reuses_the_bar(cx: &mu
     assert_eq!(controls.laid(), laid);
 }
 
+/// Maximized, close answers up to the window's top right corner, its face
+/// where it was; not maximized the corner is the frame's.
+#[cfg(all(debug_assertions, not(target_os = "macos")))]
+#[gpui::test]
+fn close_answers_to_the_corner_of_a_maximized_window(cx: &mut TestAppContext) {
+    use gpui::{WindowControlArea, point, px};
+    let f = open(cx, ThemePref::Light, state(LinkState::Up));
+    let controls = f.view.read_with(f.cx, |v, cx| v.title_bar.read(cx).controls.clone());
+    let area = |of| controls.laid().into_iter().find(|&(area, _)| area == of).unwrap().1;
+    let window = f.cx.update(|window, _| window.viewport_size());
+    let rest = (area(WindowControlArea::Close), area(WindowControlArea::Max), f.cx.debug_bounds("theme"));
+    let corner =
+        [point(window.width - px(0.5), px(0.5)), point(rest.0.center().x, px(0.5)), point(window.width - px(0.5), rest.0.center().y)];
+    assert!(corner.iter().all(|at| !rest.0.contains(at)));
+
+    crate::title_bar::MAXIMIZED.with(|m| m.set(true));
+    f.view.update(f.cx, |v, cx| v.title_bar.update(cx, |_, cx| cx.notify()));
+    f.cx.run_until_parked();
+    let close = area(WindowControlArea::Close);
+    crate::title_bar::MAXIMIZED.with(|m| m.set(false));
+    assert!(corner.iter().all(|at| close.contains(at)), "{close:?}");
+    assert_eq!((close.left(), close.bottom()), (rest.0.left(), rest.0.bottom()), "it grew to the corner alone");
+    assert_eq!((area(WindowControlArea::Max), f.cx.debug_bounds("theme")), (rest.1, rest.2), "and moved nothing");
+}
+
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn custom_close_uses_the_desktop_close_handler(cx: &mut TestAppContext) {

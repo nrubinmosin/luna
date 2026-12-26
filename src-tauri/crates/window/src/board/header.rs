@@ -1,6 +1,7 @@
 //! A pane's responsive title bar and its overflow menu.
 
 use super::{Board, DIVIDER, MenuAt, Splits};
+use crate::carry::{self, apart};
 use crate::chat_ids::ChatId;
 use crate::dialogs::rows::HelperCounts;
 use crate::font::FAMILY;
@@ -16,8 +17,8 @@ use crate::theme::Palette;
 use crate::workspace::{CLEAR_QUESTION, CLEAR_QUESTION_TIP, Live};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Div, Font, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, deferred, div, font, px,
+    AnyElement, App, AppContext, Bounds, Context, Div, Font, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, deferred, div, font, px,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -282,7 +283,7 @@ impl Board {
                 let opener = crate::dialogs::pane_opener(&anchor, place);
                 let place = place.clone();
                 let owner = owner.clone();
-                look.trim(face)
+                apart(look.trim(face), &self.carry)
                     .flex_grow(1.)
                     .flex_basis(whole.min(u(HELPERS_CAP)))
                     .max_w(whole)
@@ -436,7 +437,7 @@ impl Board {
                 let tip_id = SharedString::from(format!("folder-tip:{label}\n{}", path.unwrap_or_default()));
                 let tips = std::iter::once(label.into()).chain(path.map(|path| paths.full_display(path).into_owned().into())).collect();
                 let tip = div().id(tip_id).absolute().inset_0().tip(self.tips, p, tips);
-                look.trim(capsule_gel(neutral, true, content))
+                apart(look.trim(capsule_gel(neutral, true, content)), &self.carry)
                     .flex_shrink(1.)
                     .min_w(u(if worktree { 46. } else { 32. }))
                     .max_w(u(FOLDER_MAX))
@@ -451,12 +452,16 @@ impl Board {
             });
         let control = |suffix: &str| {
             let key = format!("{key}-{suffix}");
-            div().flex_none().id(SharedString::from(key.clone())).selector(move || key.clone()).cursor_pointer()
+            apart(div(), &self.carry).flex_none().id(SharedString::from(key.clone())).selector(move || key.clone()).cursor_pointer()
         };
         let draft = live.draft_tag().map(|tag| tag.replace(" · ", ", "));
         let show_minimize = matches!(at, MenuAt::Pane(_)) && look.shows("unseat", renaming);
         let show_close = matches!(at, MenuAt::Pane(_));
         let (button_w, gap, pad) = if look.width < 190. { (18., 3., 4.) } else { (H, if look.narrow() { 3. } else { 5. }, 5.) };
+        let from = match at {
+            MenuAt::Pane(i) if !look.peek => Some(i),
+            _ => None,
+        };
         let mut bar = div()
             .id(SharedString::from(format!("{key}-bar")))
             .tab_group()
@@ -473,6 +478,20 @@ impl Board {
             .rounded(u(6.))
             .bg(head(p))
             .text_color(p.text)
+            // Taken by the mouse to another pane; the peek stands in none.
+            .when_some(from.filter(|_| !renaming), |bar, pane| {
+                let (carry, chat) = (self.carry.clone(), place.clone());
+                bar.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        let keyboard = window.focused(cx);
+                        let state = &this.workspace().read(cx).state;
+                        let (board, layout) = (state.board, state.layout());
+                        carry.update(cx, |c, _| c.press(&chat, Some(pane), (board, layout), e.position, keyboard));
+                    }),
+                )
+                .when(self.carry.read(cx).carried() == Some(place), |bar| bar.opacity(carry::TAKEN))
+            })
             .child(if look.tight() {
                 status_dot(p, status)
                     .id(SharedString::from(format!("{key}-status")))

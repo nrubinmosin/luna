@@ -4635,3 +4635,367 @@ fn a_board_switched_back_to_nudges_its_rebuilt_terminal_for_the_whole_time(cx: &
     let full = sent[0];
     assert_eq!(sent, [full, full - 1], "the row went back with the next frame, not after the nudge's 60 ms");
 }
+
+/// A chat sent to a pane: from its row's menu, and carried there with the
+/// mouse (carry.rs). Selectors are recorded only in builds with debug
+/// assertions.
+#[cfg(debug_assertions)]
+mod sent {
+    use super::*;
+    use gpui::{Modifiers, MouseButton, Pixels, Point, point, px};
+
+    fn at(w: &mut W<'_>, selector: &'static str) -> Point<Pixels> {
+        w.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center()
+    }
+
+    fn drawn(w: &mut W<'_>, selector: &'static str) -> bool {
+        w.cx.debug_bounds(selector).is_some()
+    }
+
+    fn click(w: &mut W<'_>, selector: &'static str) {
+        let at = at(w, selector);
+        w.cx.simulate_click(at, Modifiers::none());
+        w.cx.run_until_parked();
+    }
+
+    fn row_menu(w: &mut W<'_>, row: &'static str) {
+        let at = at(w, row);
+        w.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        w.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        w.cx.run_until_parked();
+    }
+
+    fn press(w: &mut W<'_>, at: Point<Pixels>) {
+        w.cx.simulate_mouse_move(at, None, Modifiers::none());
+        w.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        w.cx.run_until_parked();
+    }
+
+    fn pull(w: &mut W<'_>, at: Point<Pixels>) {
+        w.cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+        w.cx.run_until_parked();
+    }
+
+    fn release(w: &mut W<'_>, at: Point<Pixels>) {
+        w.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        w.cx.run_until_parked();
+    }
+
+    /// The pane marked as where the chat would land, by its place.
+    fn landing(w: &mut W<'_>, pane: &'static str) -> bool {
+        let pane = w.cx.debug_bounds(pane).unwrap();
+        w.cx.debug_bounds("landing").is_some_and(|mark| pane.contains(&mark.center()))
+    }
+
+    #[gpui::test]
+    fn the_row_menus_panes_put_swap_and_add(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        // Off the board: it takes the pane, whose chat stays listed.
+        row_menu(&mut w, "row-c-notes");
+        assert!(drawn(&mut w, "sidebar-menu-pane-2") && !drawn(&mut w, "sidebar-menu-pane-3"), "the panes there are");
+        click(&mut w, "sidebar-menu-pane-2");
+        assert!(!drawn(&mut w, "sidebar-menu"));
+        assert_eq!(w.seats(), [s("c-parser"), s("c-notes")]);
+        assert!(w.state().find("c-codex").is_some());
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-notes"), "with the keyboard");
+        // On it: the two swap.
+        row_menu(&mut w, "row-c-notes");
+        click(&mut w, "sidebar-menu-pane-1");
+        assert_eq!(w.seats(), [s("c-notes"), s("c-parser")]);
+        // Its own pane does nothing, and the menu stays.
+        row_menu(&mut w, "row-c-notes");
+        click(&mut w, "sidebar-menu-pane-1");
+        assert!(drawn(&mut w, "sidebar-menu"));
+        assert_eq!(w.seats(), [s("c-notes"), s("c-parser")]);
+        w.keys("escape");
+        // "+" up to four.
+        row_menu(&mut w, "row-c-codex");
+        click(&mut w, "sidebar-menu-pane-add");
+        assert_eq!(w.seats(), [s("c-notes"), s("c-parser"), s("c-codex")]);
+        w.ws(|w, cx| w.set_layout(4, cx));
+        row_menu(&mut w, "row-c-codex");
+        assert!(drawn(&mut w, "sidebar-menu-pane-4") && !drawn(&mut w, "sidebar-menu-pane-add"));
+    }
+
+    #[gpui::test]
+    fn the_row_menus_panes_say_what_they_do(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.ws(|w, cx| {
+            w.state.auto_tile = false;
+            w.unseat(1, cx);
+        });
+        let says = |w: &mut W<'_>, row: &'static str, button: &'static str| {
+            row_menu(w, row);
+            let over = at(w, button);
+            w.cx.simulate_mouse_move(over, None, Modifiers::none());
+            w.cx.executor().advance_clock(Duration::from_secs(1));
+            w.cx.run_until_parked();
+            assert!(drawn(w, "tip"), "{row} {button}");
+            let said = crate::kit::tip::SHOWN_TIP.with(|lines| lines.borrow()[0].to_string());
+            w.keys("escape");
+            said
+        };
+        assert_eq!(says(&mut w, "row-c-parser", "sidebar-menu-pane-1"), "In pane 1 now");
+        assert_eq!(says(&mut w, "row-c-parser", "sidebar-menu-pane-2"), "Move to pane 2");
+        assert_eq!(says(&mut w, "row-c-notes", "sidebar-menu-pane-2"), "Put in pane 2");
+        assert_eq!(says(&mut w, "row-c-notes", "sidebar-menu-pane-1"), "Put in pane 1. The chat there leaves the board and runs on");
+        assert_eq!(says(&mut w, "row-c-notes", "sidebar-menu-pane-add"), "Add a pane and put the chat there");
+        w.ws(|w, cx| w.put(1, "c-notes", cx));
+        assert_eq!(says(&mut w, "row-c-notes", "sidebar-menu-pane-1"), "Swap with pane 1");
+    }
+
+    #[gpui::test]
+    fn the_keyboard_goes_along_the_row_menus_panes(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 3);
+        // c-parser, in pane 1: its buttons are 2, 3 and "+".
+        sidebar_keys(&mut w, "f6 tab shift-f10 down down down down enter");
+        assert_eq!(w.seats(), [s("c-codex"), s("c-parser"), s("c-notes")], "the first that does something");
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"));
+        // In pane 2 now: 1, 3, "+", and round again; Up and Down leave the row.
+        sidebar_keys(&mut w, "f6 tab shift-f10 down down down down right right right right enter");
+        assert_eq!(w.seats(), [s("c-codex"), s("c-notes"), s("c-parser")]);
+        sidebar_keys(&mut w, "f6 tab shift-f10 up up left enter");
+        assert_eq!(w.state().layout(), 4, "Left from the first is the last, \"+\"");
+        assert_eq!(w.state().pane_of("c-parser"), Some(2));
+        sidebar_keys(&mut w, "f6 tab shift-f10 down down down down down enter");
+        assert!(drawn(&mut w, "delete"), "one step down leaves the row for Delete");
+    }
+
+    #[gpui::test]
+    fn a_row_carried_to_a_pane_is_seated_there(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        pull(&mut w, row + point(px(2.), px(0.)));
+        assert!(!drawn(&mut w, "landing"));
+        pull(&mut w, pane);
+        assert!(landing(&mut w, "pane-2"));
+        let other = at(&mut w, "pane-1");
+        pull(&mut w, other);
+        assert!(landing(&mut w, "pane-1"), "marked while over it");
+        pull(&mut w, pane);
+        release(&mut w, pane);
+        assert!(!drawn(&mut w, "landing"));
+        assert_eq!(w.seats(), [s("c-parser"), s("c-notes")]);
+        assert_eq!(w.state().peek, None, "no click of the row's");
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-notes"));
+        // One on the board swaps; a press, one move's worth and the release.
+        let row = at(&mut w, "row-c-notes");
+        press(&mut w, row);
+        release(&mut w, other);
+        assert_eq!(w.seats(), [s("c-notes"), s("c-parser")]);
+        // Its own pane is no place to land.
+        let row = at(&mut w, "row-c-notes");
+        press(&mut w, row);
+        pull(&mut w, other);
+        assert!(!drawn(&mut w, "landing"));
+        release(&mut w, other);
+        assert_eq!((w.seats(), w.state().peek), (vec![s("c-notes"), s("c-parser")], None));
+    }
+
+    #[gpui::test]
+    fn a_title_bar_carried_to_another_pane_swaps_the_two(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 3);
+        let (bar, to) = (at(&mut w, "pane-1-name"), at(&mut w, "pane-3"));
+        press(&mut w, bar);
+        pull(&mut w, to);
+        assert!(landing(&mut w, "pane-3"));
+        release(&mut w, to);
+        assert_eq!(w.seats(), [s("c-notes"), s("c-codex"), s("c-parser")]);
+        // Into an empty pane it moves.
+        w.ws(|w, cx| {
+            w.state.auto_tile = false;
+            w.unseat(1, cx);
+        });
+        let (bar, to) = (at(&mut w, "pane-1-name"), at(&mut w, "pane-2"));
+        press(&mut w, bar);
+        pull(&mut w, to);
+        release(&mut w, to);
+        assert_eq!(w.seats(), [None, s("c-notes"), s("c-parser")]);
+        // A button on the bar is not a handle.
+        let (menu, to) = (at(&mut w, "pane-2-menu"), at(&mut w, "pane-3"));
+        press(&mut w, menu);
+        pull(&mut w, to);
+        assert!(!drawn(&mut w, "landing"));
+        release(&mut w, to);
+        assert_eq!(w.seats(), [None, s("c-notes"), s("c-parser")]);
+    }
+
+    /// A press that does not move is what it was: the row's click, a button,
+    /// a rename; and one after a carry too.
+    #[gpui::test]
+    fn a_press_that_does_not_move_stays_a_click(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let (row, off) = (at(&mut w, "row-c-notes"), at(&mut w, "sidebar-pin"));
+        press(&mut w, row);
+        pull(&mut w, off);
+        release(&mut w, off);
+        assert_eq!(w.state().peek, None);
+        press(&mut w, row);
+        pull(&mut w, row + point(px(1.), px(1.)));
+        release(&mut w, row + point(px(1.), px(1.)));
+        assert_eq!(w.state().peek, Some(Peek::Chat("c-notes".into())));
+        w.keys("escape");
+        click(&mut w, "row-rename-c-parser");
+        assert!(drawn(&mut w, "rename-input"));
+        // The name being typed takes the mouse for its text.
+        let (input, pane) = (at(&mut w, "rename-input"), at(&mut w, "pane-2"));
+        press(&mut w, input);
+        pull(&mut w, pane);
+        assert!(!drawn(&mut w, "landing"));
+        release(&mut w, pane);
+        assert_eq!(w.seats(), [s("c-parser"), s("c-codex")]);
+    }
+
+    /// Esc, a release where no pane is, a button up the window did not hear
+    /// of, another board: nothing changes, and the keyboard is where it was.
+    #[gpui::test]
+    fn a_carry_called_off_changes_nothing(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.focus("c-parser");
+        let (row, pane, off) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"), at(&mut w, "status-power"));
+        let same = |w: &mut W<'_>, why: &str| {
+            assert!(!drawn(w, "landing"), "{why}");
+            assert_eq!((w.seats(), w.state().peek), (vec![s("c-parser"), s("c-codex")], None), "{why}");
+            assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"), "{why}");
+        };
+        press(&mut w, row);
+        pull(&mut w, pane);
+        w.keys("escape");
+        same(&mut w, "Esc");
+        pull(&mut w, pane);
+        assert!(!drawn(&mut w, "landing"), "off until the next press");
+        // Let go over the row it came from: no click of it.
+        release(&mut w, row);
+        same(&mut w, "the release after Esc");
+        assert!(w.typed("c-parser").is_empty(), "the Esc is not the CLI's");
+        w.keys("escape");
+        assert_eq!(w.typed("c-parser"), ["\u{1b}"], "the next one is");
+
+        press(&mut w, row);
+        pull(&mut w, pane);
+        pull(&mut w, off);
+        release(&mut w, off);
+        same(&mut w, "let go off the board");
+
+        press(&mut w, row);
+        pull(&mut w, pane);
+        w.cx.simulate_mouse_move(pane, None, Modifiers::none());
+        w.cx.run_until_parked();
+        same(&mut w, "a release not heard of");
+        release(&mut w, pane);
+        same(&mut w, "nor made up for");
+
+        press(&mut w, row);
+        pull(&mut w, pane);
+        w.ws(|w, cx| w.set_layout(3, cx));
+        assert!(!drawn(&mut w, "landing"), "another layout");
+        let before = w.seats();
+        release(&mut w, pane);
+        assert_eq!(w.seats(), before);
+    }
+
+    #[gpui::test]
+    fn a_dialog_coming_up_calls_a_carry_off(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        pull(&mut w, pane);
+        assert!(drawn(&mut w, "landing"));
+        w.keys("ctrl-n");
+        assert!(w.cx.update(|_, cx| crate::dialogs::showing(cx)));
+        assert!(!drawn(&mut w, "landing"));
+        release(&mut w, pane);
+        assert_eq!(w.seats(), [s("c-parser"), s("c-codex")]);
+    }
+
+    /// A CLI that asks for every motion of the mouse hears none of a carry
+    /// over its terminal, nor its release; it does before and after.
+    #[gpui::test]
+    fn the_terminal_under_a_carry_gets_nothing_of_it(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        assert!(w.host.output("c-codex", b"\x1b[?1003h\x1b[?1006h"));
+        w.settle("c-codex");
+        let (row, pane) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-2"));
+        let step = |n: f32| pane + point(px(30. * n), px(0.));
+        w.cx.simulate_mouse_move(step(0.), None, Modifiers::none());
+        w.cx.run_until_parked();
+        let before = w.typed("c-codex").len();
+        assert!(before > 0, "it does ask");
+        press(&mut w, row);
+        for n in [0., 1., 2.] {
+            pull(&mut w, step(n));
+        }
+        w.keys("escape");
+        pull(&mut w, step(1.));
+        release(&mut w, step(1.));
+        assert_eq!(w.typed("c-codex").len(), before);
+        w.cx.simulate_mouse_move(step(3.), None, Modifiers::none());
+        w.cx.run_until_parked();
+        assert!(w.typed("c-codex").len() > before);
+    }
+
+    /// The list open over the board stands before the pane under it, and
+    /// goes back as the chat is taken out onto the board.
+    #[gpui::test]
+    fn a_row_is_carried_out_of_a_sidebar_open_over_the_board(cx: &mut TestAppContext) {
+        let mut w = open(cx, demo::kept(&demo::chats_state(2, false)));
+        let pin = at(&mut w, "sidebar-pin");
+        w.cx.simulate_mouse_move(pin, None, Modifiers::none());
+        w.cx.run_until_parked();
+        let row = at(&mut w, "row-c-notes");
+        assert!(w.cx.debug_bounds("pane-1").unwrap().contains(&row), "the list covers pane 1");
+        press(&mut w, row);
+        pull(&mut w, row + point(px(10.), px(0.)));
+        assert!(!drawn(&mut w, "landing"));
+        let pane = at(&mut w, "pane-2");
+        pull(&mut w, pane);
+        assert!(landing(&mut w, "pane-2"));
+        assert_eq!(w.cx.debug_bounds("sidebar-frame").unwrap().size.width, px(26.));
+        pull(&mut w, row);
+        assert!(landing(&mut w, "pane-1"), "the pane is in reach where the list was");
+        release(&mut w, row);
+        assert_eq!(w.seats(), [s("c-notes"), s("c-codex")]);
+    }
+
+    /// The peek stands before the board: nothing lands under it, and its own
+    /// title bar carries nothing.
+    #[gpui::test]
+    fn nothing_is_carried_from_or_under_the_peek(cx: &mut TestAppContext) {
+        let mut w = chats(cx, 2);
+        w.ws(|w, cx| w.show_chat("c-codex", cx));
+        let (row, pane, bar) = (at(&mut w, "row-c-notes"), at(&mut w, "pane-1"), at(&mut w, "peek-name"));
+        for from in [row, bar] {
+            press(&mut w, from);
+            pull(&mut w, pane);
+            assert!(!drawn(&mut w, "landing"));
+            release(&mut w, pane);
+            assert_eq!((w.seats(), w.state().peek), (vec![s("c-parser"), s("c-codex")], Some(Peek::Pane(1))));
+        }
+    }
+
+    /// A chat of an environment goes as one of This PC does, and the same ID
+    /// on This PC stays where it is.
+    #[gpui::test]
+    fn an_environments_chat_goes_to_a_pane_the_same_way(cx: &mut TestAppContext) {
+        use crate::state::Place;
+        const ROW: &str = "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-row-c-parser";
+        let mut w = chats(cx, 2);
+        w.cx.simulate_resize(gpui::size(px(1280.), px(1000.)));
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+        let place = Place::new(&guest.host.binding().target, "c-parser");
+        w.ws(|w, cx| {
+            w.clear_board(cx);
+            w.set_layout(2, cx);
+            w.put(0, "c-parser", cx);
+        });
+        let (row, pane) = (at(&mut w, ROW), at(&mut w, "pane-2"));
+        press(&mut w, row);
+        pull(&mut w, pane);
+        release(&mut w, pane);
+        assert_eq!((w.state().seat(0).cloned(), w.state().seat(1).cloned()), (Some("c-parser".into()), Some(place.clone())));
+        row_menu(&mut w, ROW);
+        click(&mut w, "sidebar-menu-pane-1");
+        assert_eq!((w.state().seat(0).cloned(), w.state().seat(1).cloned()), (Some(place), Some("c-parser".into())));
+    }
+}

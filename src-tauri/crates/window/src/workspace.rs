@@ -2351,6 +2351,25 @@ impl Workspace {
         self.changed(cx);
     }
 
+    /// A chat sent to a pane: a button of its row's menu, or carried there
+    /// with the mouse (carry.rs).
+    pub(crate) fn send(&mut self, pane: usize, place: crate::state::Place, cx: &mut Context<Self>) {
+        if self.frozen || !self.state.send(pane, &place) {
+            return;
+        }
+        self.focus_request = Some(place);
+        self.changed(cx);
+    }
+
+    /// The row's menu's "+": one pane more, with the chat in it.
+    pub(crate) fn add_pane(&mut self, place: crate::state::Place, cx: &mut Context<Self>) {
+        if self.frozen || self.state.add_pane(&place).is_none() {
+            return;
+        }
+        self.focus_request = Some(place);
+        self.changed(cx);
+    }
+
     pub fn swap(&mut self, a: usize, b: usize, cx: &mut Context<Self>) {
         if self.frozen {
             return;

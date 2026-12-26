@@ -6,7 +6,7 @@
 //! Plain data and the rules that change it, ported from the page's stores
 //! (src/features/chats/chats.store.ts, src/features/panes/panes.store.ts)
 //! with what 0.20 cut left out: groups are five fixed boards, chats have no
-//! color, no chat or pane is dragged. What is only about this run
+//! color. What is only about this run
 //! (the peek, the pane last worked in, each chat's context and draft) is not
 //! kept: `#[serde(skip)]` here, or in the workspace (workspace.rs).
 
@@ -1201,6 +1201,52 @@ impl WindowState {
         }
     }
 
+    /// `chat` sent to pane `pane`, from its row's menu or carried there with
+    /// the mouse: where it stands in another pane the two swap, otherwise it
+    /// takes the pane (`put`). False where that changes nothing.
+    pub fn send(&mut self, pane: usize, chat: impl Into<Place>) -> bool {
+        let chat = &chat.into();
+        if pane >= self.layout() {
+            return false;
+        }
+        match self.pane_of(chat) {
+            Some(at) if at == pane => return false,
+            Some(at) => {
+                self.swap(at, pane);
+                // As in `put`: under a target's empty sheet it takes no key.
+                if matches!(self.peek, Some(Peek::Vacant(_))) {
+                    self.peek = None;
+                }
+            }
+            None => self.put(pane, chat),
+        }
+        true
+    }
+
+    /// The board one pane larger, `chat` in the new one: the others keep the
+    /// places auto-tile grows them into (`tile_order`), an empty one stays
+    /// empty, and so does the one the chat leaves. The pane it is in then;
+    /// None on a board of four.
+    pub fn add_pane(&mut self, chat: impl Into<Place>) -> Option<usize> {
+        let chat = chat.into();
+        let n = self.layout();
+        if n >= 4 {
+            return None;
+        }
+        let at = tile_order(n + 1)[n];
+        let mut slots: Slots = Default::default();
+        for (from, to) in tile_order(n).iter().zip(tile_order(n + 1)) {
+            slots[*to] = self.current().live()[*from].clone().filter(|p| *p != chat);
+        }
+        slots[at] = Some(chat);
+        let board = self.current_mut();
+        board.layout = (n + 1) as u8;
+        board.slots[n] = slots;
+        self.peek = None;
+        self.active_pane = at;
+        Some(at)
+    }
+
     /// The chat in pane `pane` off the board; it runs on and stays listed.
     /// Auto-tile closes the gap, one pane fewer.
     pub fn unseat(&mut self, pane: usize) {
@@ -1685,6 +1731,62 @@ mod tests {
         s.put(3, "b");
         s.swap(0, 3);
         assert_eq!(live(&s), [None, None, Some("c")]);
+    }
+
+    /// The row's menu and a chat carried with the mouse: a chat on the board
+    /// swaps, one off it takes the pane, its own pane changes nothing.
+    #[test]
+    fn a_chat_sent_to_a_pane_swaps_or_takes_it() {
+        for auto in [true, false] {
+            let mut s = with(&["a", "b", "c"]);
+            s.auto_tile = auto;
+            s.set_layout(3);
+            s.put(0, "a");
+            s.put(1, "b");
+            assert!(s.send(1, "a"));
+            assert_eq!((live(&s), s.active_pane), (vec![Some("b"), Some("a"), None], 1), "swapped");
+            assert!(s.send(2, "a"));
+            assert_eq!(live(&s), [Some("b"), None, Some("a")], "an empty pane swaps too");
+            let before = s.clone();
+            assert!(!s.send(2, "a"), "where it stands");
+            assert!(!s.send(3, "a"), "no such pane");
+            assert_eq!(s, before);
+            assert!(s.send(0, "c"));
+            assert_eq!((live(&s), s.active_pane), (vec![Some("c"), None, Some("a")], 0), "b leaves the board");
+            assert!(s.find("b").is_some(), "and stays listed");
+            // Up over the board: it closes as the chat takes its pane.
+            s.peek = Some(Peek::Chat("b".into()));
+            assert!(s.send(1, "b"));
+            assert_eq!((live(&s), s.peek.clone()), (vec![Some("c"), Some("b"), Some("a")], None));
+            // One held up from its pane stays up, wherever that goes.
+            s.peek = Some(Peek::Pane(0));
+            assert!(s.send(1, "c"));
+            assert_eq!(s.peek, Some(Peek::Pane(1)));
+            s.peek = Some(Peek::Vacant(crate::identity::Target::ThisPc));
+            assert!(s.send(0, "c"));
+            assert_eq!(s.peek, None);
+        }
+    }
+
+    #[test]
+    fn a_pane_added_for_a_chat_keeps_the_others_in_place() {
+        let mut s = with(&["a", "b", "c", "d", "e"]);
+        s.set_layout(2);
+        // What the larger layout held before is not what is on screen.
+        s.current_mut().slots[2] = [Some("e".into()), Some("d".into()), None, None];
+        s.put(0, "a");
+        assert_eq!(s.add_pane("c"), Some(2));
+        assert_eq!((live(&s), s.active_pane), (vec![Some("a"), None, Some("c")], 2), "the empty pane stays");
+        s.put(1, "b");
+        s.peek = Some(Peek::Chat("d".into()));
+        assert_eq!(s.add_pane("d"), Some(2), "the left column splits");
+        assert_eq!((live(&s), s.peek.clone()), (vec![Some("a"), Some("b"), Some("d"), Some("c")], None));
+        assert_eq!(s.add_pane("e"), None, "four is the most");
+        // One on the board leaves its pane empty for the new one.
+        s.set_layout(1);
+        s.put(0, "a");
+        assert_eq!(s.add_pane("a"), Some(1));
+        assert_eq!(live(&s), [None, Some("a")]);
     }
 
     #[test]
