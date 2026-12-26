@@ -19,7 +19,8 @@ pub(super) struct Group {
     pub target: Target,
     pub models: Models,
     pub folders: Vec<(Folder, Vec<Chat>)>,
-    pub numbers: Vec<String>,
+    /// The listed number of each chat that has one.
+    pub numbers: HashMap<String, usize>,
     pub folded: bool,
     focused: bool,
 }
@@ -42,7 +43,7 @@ impl Group {
                         .into_iter()
                         .map(|(f, chats)| (f.clone(), chats.into_iter().cloned().collect()))
                         .collect(),
-                    numbers: if focused { state.numbered(board) } else { Vec::new() },
+                    numbers: if focused { state.numbered(board).into_iter().zip(1..).collect() } else { HashMap::new() },
                     folded: state.sidebar.folded,
                     focused,
                 }

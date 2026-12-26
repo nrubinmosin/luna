@@ -3,8 +3,9 @@
 pub mod keys;
 
 use std::cell::Cell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,6 +106,12 @@ static MODAL: AtomicU32 = AtomicU32::new(0);
 static SUPPRESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static RESUMED: AtomicU64 = AtomicU64::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+// The watchdog while it rests (`rest`). `RESTING`, and `CURRENT` and
+// `VISIBLE` where they end a rest, are `SeqCst`: the watchdog sets the one and
+// then reads the others, the window's thread the other way round, and one of
+// the two has to see what the other wrote.
+static RESTING: AtomicBool = AtomicBool::new(false);
+static WATCHER: Mutex<Option<Thread>> = Mutex::new(None);
 static COUNTS: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -165,10 +172,36 @@ struct Work {
 
 pub fn doing(activity: Activity) -> Breadcrumb {
     Breadcrumb(UI.get().then(|| {
-        let previous = CURRENT.swap(activity as usize, Relaxed);
+        let previous = CURRENT.swap(activity as usize, SeqCst);
         let since = if previous == Activity::Dispatch as usize { came_round() } else { elapsed_ms() };
+        if previous == Activity::Dispatch as usize {
+            rouse();
+        }
         Work { activity, previous, since, epoch: suppression_epoch() }
     }))
+}
+
+/// Asked by the watchdog, on its thread, before a long sleep: true while the
+/// window is hidden and its thread at nothing, and then this thread is
+/// unparked as soon as work starts there or the window shows. False, with no
+/// rest taken, while there is something to watch.
+pub fn rest() -> bool {
+    *WATCHER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+    RESTING.store(true, SeqCst);
+    let idle = !VISIBLE.load(SeqCst) && CURRENT.load(SeqCst) == Activity::Dispatch as usize;
+    if !idle {
+        RESTING.store(false, SeqCst);
+    }
+    idle
+}
+
+fn rouse() {
+    if RESTING.load(SeqCst)
+        && RESTING.swap(false, SeqCst)
+        && let Some(watcher) = WATCHER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        watcher.unpark();
+    }
 }
 
 impl Drop for Breadcrumb {
@@ -189,8 +222,10 @@ impl Drop for Breadcrumb {
 }
 
 pub fn visible(visible: bool) {
-    VISIBLE.store(visible, Relaxed);
-    if !visible {
+    VISIBLE.store(visible, SeqCst);
+    if visible {
+        rouse();
+    } else {
         keys::unfocused();
         SUPPRESSION_EPOCH.fetch_add(1, Relaxed);
     }
@@ -271,11 +306,45 @@ pub fn report(kind: &'static str, detail: &'static str, value: u64) {
 }
 
 #[cfg(test)]
-pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a rest taken on a thread of its own is ended by `wake`, well
+    /// before the rest would have run out.
+    fn ends_a_rest(wake: impl FnOnce()) -> bool {
+        let (resting, rested) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            let taken = rest();
+            resting.send(taken).unwrap();
+            let since = Instant::now();
+            // A park may return for no reason.
+            while taken && RESTING.load(SeqCst) && since.elapsed().as_secs() < 30 {
+                std::thread::park_timeout(std::time::Duration::from_secs(30));
+            }
+            since.elapsed().as_secs() < 30
+        });
+        assert!(rested.recv().unwrap(), "there was nothing to watch");
+        wake();
+        watcher.join().unwrap()
+    }
+
+    #[test]
+    fn a_watchdog_rests_only_over_a_hidden_idle_window_and_work_or_a_show_ends_it() {
+        let _test = TEST_LOCK.lock().unwrap();
+        start_ui();
+        assert!(!rest(), "the window shows");
+        visible(false);
+        {
+            let _working = doing(Activity::HostEvent);
+            assert!(!rest(), "its thread is at work");
+        }
+        assert!(ends_a_rest(|| visible(true)), "the show");
+        visible(false);
+        assert!(ends_a_rest(|| drop(doing(Activity::HostEvent))), "work of a hidden window");
+    }
 
     #[test]
     fn windows_modal_loops_file_dialogs_resume_and_hidden_idle_invalidate_probes() {

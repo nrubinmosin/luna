@@ -50,7 +50,7 @@ use crate::host::{Answer, Host, cmd};
 use crate::models::CoreLink;
 use crate::panels::cmd as panels_cmd;
 use crate::panels::{NewChatStart, Prefs};
-use crate::state::{Chat, NameSource, Placed, Status, WindowState};
+use crate::state::{Chat, Listed, NameSource, Placed, Status, WindowState};
 use crate::term::SessionSpec;
 use crate::term::paste::Provider;
 use gpui::{App, Context, Entity, Global, Task, WeakEntity, Window};
@@ -2793,15 +2793,16 @@ impl Workspace {
     /// A report's question is told once, by this window or the next, whether the
     /// chat's session still runs or not. One a guest's budget holds back is told
     /// by a later look. Whether it was told now.
-    fn tell_question(&mut self, id: &str, cx: &App) -> bool {
-        let Some(chat) = self.state.find(id).cloned() else { return false };
-        let asks = self.live.get(id).and_then(|live| live.question.clone());
+    fn tell_question(&mut self, at: Listed, cx: &App) -> bool {
+        let chat = self.state.listed(at);
+        let asks = self.live.get(&chat.id).and_then(|live| live.question.clone());
         let Some(q) = asks.filter(|q| !q.tell.is_empty() && chat.question_told.as_ref() != Some(&q.tell)) else { return false };
-        let (title, body) = question_notice(&q, provider_label(chat.provider), &self.notice_name(&chat));
-        if !self.on_notice(title, body, Some(id.to_owned()), cx) {
+        let (title, body) = question_notice(&q, provider_label(chat.provider), &self.notice_name(chat));
+        let id = chat.id.clone();
+        if !self.on_notice(title, body, Some(id), cx) {
             return false;
         }
-        self.state.find_mut(id).expect("found").question_told = Some(q.tell);
+        self.state.listed_mut(at).question_told = Some(q.tell);
         true
     }
 
@@ -2873,11 +2874,11 @@ impl Workspace {
     /// A chat's name as a notification says it: a guest's cut short, and
     /// without what could make it read as other words.
     fn notice_name(&self, chat: &Chat) -> String {
-        let name = self.state.find(&chat.id).map_or(&chat.name, |c| &c.name);
         if !self.host.session_paths().is_guest() {
-            return name.clone();
+            return chat.name.clone();
         }
-        name.chars()
+        chat.name
+            .chars()
             .filter(|c| !c.is_control() && !matches!(c,'\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
             .take(80)
             .collect()
@@ -3106,8 +3107,11 @@ impl Workspace {
         let mut by: HashMap<String, Look> = looks.into_iter().map(|l| (l.id.clone(), l)).collect();
         let (mut changed, mut redraw) = (false, false);
         let mut titles = Vec::new();
+        // Good for the whole pass: it adds, moves and removes no chat.
+        let listed = self.state.places_by_id();
         for (id, path) in asked {
-            let Some(chat) = self.state.find(id).cloned() else { continue };
+            let Some(&at) = listed.get(id) else { continue };
+            let chat = self.state.listed(at).clone();
             if self.exits.get(id) != fence.exits.get(id) {
                 continue;
             }
@@ -3116,7 +3120,7 @@ impl Workspace {
                 // No live session: anything but resting would be a lie.
                 self.announced.remove(id);
                 if chat.status != Status::Resting {
-                    self.state.find_mut(id).expect("found").status = Status::Resting;
+                    self.state.listed_mut(at).status = Status::Resting;
                     changed = true;
                 }
                 let live = question.map(|q| Live { question: Some(q), ..Live::default() });
@@ -3125,7 +3129,7 @@ impl Workspace {
                     self.live.extend(live.map(|live| (id.clone(), live)));
                     redraw = true;
                 }
-                changed |= self.tell_question(id, cx);
+                changed |= self.tell_question(at, cx);
                 titles.extend(self.title_to_look(&chat, path));
                 continue;
             };
@@ -3138,9 +3142,10 @@ impl Workspace {
             // The CLI's own title, a rename or the one it made up; the
             // opening prompt only until that exists.
             if let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) {
-                changed |= self.state.set_name(id, title, if meta.title_renamed { NameSource::Rename } else { NameSource::Cli });
+                let source = if meta.title_renamed { NameSource::Rename } else { NameSource::Cli };
+                changed |= self.state.listed_mut(at).set_name(title, source);
             } else if let Some(prompt) = meta.first_prompt.as_deref() {
-                changed |= self.state.set_name(id, prompt, NameSource::Prompt);
+                changed |= self.state.listed_mut(at).set_name(prompt, NameSource::Prompt);
             }
             let paths = self.state.session_paths;
             let cwd = meta.cwd.filter(|cwd| paths.valid_reported_cwd(cwd));
@@ -3163,7 +3168,7 @@ impl Workspace {
             if next != Status::Waiting {
                 self.announced.remove(id);
             } else if self.announced.insert(id.clone()) {
-                let name = self.notice_name(&chat);
+                let name = self.notice_name(self.state.listed(at));
                 self.on_notice(
                     format!("{} is waiting", provider_label(chat.provider)),
                     format!("\u{201c}{name}\u{201d} needs your input"),
@@ -3171,8 +3176,8 @@ impl Workspace {
                     cx,
                 );
             }
-            changed |= self.tell_question(id, cx);
-            let c = self.state.find_mut(id).expect("found");
+            changed |= self.tell_question(at, cx);
+            let c = self.state.listed_mut(at);
             if next != c.status {
                 c.status = next;
                 changed = true;

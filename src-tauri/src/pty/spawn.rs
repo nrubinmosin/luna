@@ -1361,8 +1361,11 @@ fn split_dsr(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
     }
     let tail = &data[start..];
     let keep = (1..DSR.len()).rev().find(|&n| tail.ends_with(&DSR[..n])).unwrap_or(0);
-    pieces.push(tail[..tail.len() - keep].to_vec());
-    *carry = tail[tail.len() - keep..].to_vec();
+    // The last piece is what was read, cut down where it stands: a read with
+    // no query in it, as nearly all are, is copied once.
+    *carry = data.split_off(data.len() - keep);
+    data.drain(..start);
+    pieces.push(data);
     pieces
 }
 

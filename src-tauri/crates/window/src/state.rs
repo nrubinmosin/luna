@@ -12,6 +12,7 @@
 
 use crate::term::paste::Provider;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// The boards, fixed: I to V.
 pub const BOARDS: usize = 5;
@@ -185,6 +186,18 @@ impl Chat {
             Provider::Claude => self.model.as_deref().unwrap_or("Claude Code default"),
             Provider::Codex => self.model.as_deref().or(self.model_seen.as_deref()).unwrap_or("Codex default"),
         }
+    }
+
+    /// Names it from `source`, where its name may still be replaced from
+    /// there; true when it changed.
+    pub fn set_name(&mut self, name: &str, source: NameSource) -> bool {
+        let name = name.trim();
+        if name.is_empty() || !may_rename(self.name_source, source) || (self.name == name && self.name_source == Some(source)) {
+            return false;
+        }
+        self.name = name.to_owned();
+        self.name_source = Some(source);
+        true
     }
 }
 
@@ -468,6 +481,14 @@ pub enum Peek {
 pub enum Placed {
     Pane(usize),
     Peek,
+}
+
+/// Where a chat is listed, as `WindowState::places_by_id` found it: good
+/// until a chat is added, moved or taken off the list.
+#[derive(Clone, Copy, Debug)]
+pub struct Listed {
+    folder: usize,
+    chat: usize,
 }
 
 /// Everything the window keeps, and what it holds only for this run.
@@ -918,6 +939,26 @@ impl WindowState {
         self.chats().find(|c| c.id == id)
     }
 
+    /// Every chat's place by its id, for a pass that looks many up: `find`
+    /// reads the list from its start for each.
+    pub fn places_by_id(&self) -> HashMap<String, Listed> {
+        let mut by_id = HashMap::new();
+        for (folder, f) in self.folders.iter().enumerate() {
+            for (chat, c) in f.chats.iter().enumerate() {
+                by_id.entry(c.id.clone()).or_insert(Listed { folder, chat });
+            }
+        }
+        by_id
+    }
+
+    pub fn listed(&self, at: Listed) -> &Chat {
+        &self.folders[at.folder].chats[at.chat]
+    }
+
+    pub fn listed_mut(&mut self, at: Listed) -> &mut Chat {
+        &mut self.folders[at.folder].chats[at.chat]
+    }
+
     /// The chats set to an account.
     pub fn chats_on<'a>(&'a self, provider: Provider, account: &'a str) -> impl Iterator<Item = &'a Chat> + 'a {
         self.chats().filter(move |c| c.provider == provider && c.account == account)
@@ -1024,14 +1065,7 @@ impl WindowState {
     /// Names a chat from `source`, where its name may still be replaced from
     /// there; true when it changed.
     pub fn set_name(&mut self, id: &str, name: &str, source: NameSource) -> bool {
-        let name = name.trim();
-        let Some(c) = self.find_mut(id) else { return false };
-        if name.is_empty() || !may_rename(c.name_source, source) || (c.name == name && c.name_source == Some(source)) {
-            return false;
-        }
-        c.name = name.to_owned();
-        c.name_source = Some(source);
-        true
+        self.find_mut(id).is_some_and(|c| c.set_name(name, source))
     }
 
     /// Folds a folder's chats away, or lists them again.

@@ -1570,8 +1570,10 @@ when it starts its session; luna_lib feeds it each `pty://output` chunk on the
 thread that reads the core's line (native.rs `Outputs`), with the chunk's
 `offset` where the core sends one (its text's place in all the session has
 sent, [pty and launch](pty-and-launch.md#scrollback-and-terminal-state)),
-and the sink queues it for the parser. A sink whose pane is gone says so,
-and the host lets go of it.
+and the sink queues it for the parser. A pane that goes takes its route back
+(`Host::unroute_output`) by the sink's identity, so a later pane of the
+session keeps its own; a chunk already on its way finds the sink refusing
+it.
 
 **The session.** `SessionSpec` names the session, its CLI and how it starts:
 `ensure_claude_session` or `ensure_codex_session`. Starting a session that

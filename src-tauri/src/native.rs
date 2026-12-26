@@ -220,12 +220,23 @@ impl Host for NativeHost {
         }
     }
 
-    fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
+    fn route_output(&self, session: &str, sink: Arc<dyn OutputSink>) {
         match &self.guest {
             Some(guest) => guest.outputs.route(session, sink),
             None => {
                 if let Some(outputs) = environments::native_outputs() {
                     outputs.route(session, sink);
+                }
+            }
+        }
+    }
+
+    fn unroute_output(&self, session: &str, sink: &Arc<dyn OutputSink>) {
+        match &self.guest {
+            Some(guest) => guest.outputs.unroute(session, sink),
+            None => {
+                if let Some(outputs) = environments::native_outputs() {
+                    outputs.unroute(session, sink);
                 }
             }
         }
@@ -414,13 +425,22 @@ impl Outputs {
         Self { budget: inbox.output_budget(&target), target, sinks: Mutex::default() }
     }
 
-    fn route(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
+    fn route(&self, session: &str, sink: Arc<dyn OutputSink>) {
         let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
-        let key = Qualified(self.target.clone(), session.to_owned());
-        match sink {
-            Some(sink) => sinks.insert(key, sink),
-            None => sinks.remove(&key),
-        };
+        sinks.insert(Qualified(self.target.clone(), session.to_owned()), sink);
+    }
+
+    /// Lets `session`'s route go while it still leads to `sink`: another may
+    /// have taken its place.
+    fn unroute(&self, session: &str, sink: &Arc<dyn OutputSink>) {
+        self.forget(&Qualified(self.target.clone(), session.to_owned()), sink);
+    }
+
+    fn forget(&self, key: &Qualified<String>, sink: &Arc<dyn OutputSink>) {
+        let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+        if sinks.get(key).is_some_and(|s| Arc::ptr_eq(s, sink)) {
+            sinks.remove(key);
+        }
     }
 
     #[cfg(test)]
@@ -449,10 +469,7 @@ impl Outputs {
         use luna_window::diagnostics::keys;
         let timing = keys::tracking().then(|| keys::Arrival { timing: keys::Timing::from_payload(payload), at: keys::now_us() });
         if !sink.metered_timed(data.as_bytes(), offset, origin.revision, Some(charge), timing) {
-            let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
-            if sinks.get(&key).is_some_and(|s| Arc::ptr_eq(s, &sink)) {
-                sinks.remove(&key);
-            }
+            self.forget(&key, &sink);
         }
     }
 }
@@ -1518,8 +1535,8 @@ mod tests {
         let guest = Outputs::new(&mailbox, Target::Docker(crate::environments::EnvironmentId::try_from("b".repeat(32)).unwrap()));
         let pane = || Arc::new(Pane(Mutex::default(), true, Mutex::default()));
         let (local, other) = (pane(), pane());
-        native.route("same", Some(local.clone()));
-        guest.route("same", Some(other.clone()));
+        native.route("same", local.clone());
+        guest.route("same", other.clone());
         let output = json!({"id":"same","data":"x"});
         native.feed(&output);
         assert!(local.0.lock().unwrap().is_empty());
@@ -1540,12 +1557,12 @@ mod tests {
         assert!(!luna_window::event::wants(luna_window::event::PTY_OUTPUT), "PTY output bypasses the inbox");
         let outputs = Outputs::default();
         let (a, b) = (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), false, Mutex::default())));
-        outputs.route("a", Some(a.clone()));
+        outputs.route("a", a.clone());
         let other =
             Binding { target: Target::Docker(crate::environments::EnvironmentId::try_from("b".repeat(32)).unwrap()), ..Default::default() };
         outputs.feed_at(&json!({"id":"a","data":"wrong target"}), &other);
         assert!(a.0.lock().unwrap().is_empty());
-        outputs.route("b", Some(b.clone()));
+        outputs.route("b", b.clone());
         assert!(outputs.any());
         outputs.feed(&json!({ "id": "a", "data": "hello ", "offset": 0 }));
         outputs.feed(&json!({ "id": "c", "data": "nobody's" }));
@@ -1557,9 +1574,29 @@ mod tests {
         outputs.feed(&json!({ "id": "b", "data": "x" }));
         outputs.feed(&json!({ "id": "b", "data": "y" }));
         assert_eq!(*b.0.lock().unwrap(), b"x");
-        outputs.route("a", None);
+        outputs.unroute("a", &sink_of(&a));
         outputs.feed(&json!({ "id": "a", "data": "!" }));
         assert_eq!(*a.0.lock().unwrap(), b"hello world");
+        assert!(!outputs.any());
+    }
+
+    fn sink_of(pane: &Arc<Pane>) -> Arc<dyn OutputSink> {
+        pane.clone()
+    }
+
+    /// A pane that goes lets go of its own route, without waiting for output,
+    /// and never of the one a later pane of its session took.
+    #[test]
+    fn an_old_pane_cannot_take_its_replacements_route() {
+        let outputs = Outputs::default();
+        let (old, new) =
+            (Arc::new(Pane(Mutex::default(), true, Mutex::default())), Arc::new(Pane(Mutex::default(), true, Mutex::default())));
+        outputs.route("a", old.clone());
+        outputs.route("a", new.clone());
+        outputs.unroute("a", &sink_of(&old));
+        outputs.feed(&json!({ "id": "a", "data": "x" }));
+        assert_eq!(*new.0.lock().unwrap(), b"x");
+        outputs.unroute("a", &sink_of(&new));
         assert!(!outputs.any());
     }
 

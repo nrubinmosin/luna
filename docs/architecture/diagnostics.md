@@ -20,6 +20,9 @@ longest completed activity since its last check. A block that crosses
 500 ms between two polls may have only an end line. Breadcrumbs can still
 be generic inside an uninstrumented call. Native move, size and menu loops,
 file pickers, system resume and idle hidden windows suppress probes.
+Over a hidden window whose thread has done nothing for a second, with
+nothing left to report, the watchdog sleeps up to 2 s at a time; work
+starting on that thread, or the window showing, wakes it at once.
 
 Key timing follows short terminal input through the shared Claude Code and
 Codex PTY path. Clipboard and published attachment pastes retain the usual

@@ -59,7 +59,7 @@ mod tests;
 use crate::desktop::{Clip, ClipboardGuard, Pending};
 use crate::dialogs::choice::{self, CodexDefaults};
 use crate::dto::LinkState;
-use crate::host::{Attachment, cmd};
+use crate::host::{Attachment, OutputSink, cmd};
 use crate::models::Models;
 use crate::scale::u;
 use crate::selector::Selector;
@@ -236,6 +236,15 @@ pub struct Exited {
 }
 
 impl EventEmitter<Exited> for TermPane {}
+
+impl Drop for TermPane {
+    /// A quiet session, or a chat deleted, sends no further chunk for the
+    /// host to find the pane gone by.
+    fn drop(&mut self) {
+        let sink: std::sync::Arc<dyn OutputSink> = self.parser.sink();
+        self.models.host.unroute_output(&self.spec.id, &sink);
+    }
+}
 
 /// Input waiting behind a paste whose clipboard has not been read yet.
 enum Queued {
@@ -683,7 +692,7 @@ impl TermPane {
         let relay = self.scope.revision();
         self.io.bind(self.scope.clone());
         self.round = self.parser.hold_at(relay);
-        self.models.host.route_output(&self.spec.id, Some(self.parser.sink()));
+        self.models.host.route_output(&self.spec.id, self.parser.sink());
         let finished = self.login_scope.as_ref().map(|_| {
             self.login_starts.retain_mut(|wait| matches!(wait.try_recv(), Ok(None)));
             let (done, wait) = oneshot::channel();

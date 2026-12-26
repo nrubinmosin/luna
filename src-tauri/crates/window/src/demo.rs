@@ -148,6 +148,12 @@ impl FakeHost {
         self.output_at(session, data, None)
     }
 
+    /// Whether a sink is routed for `session`.
+    #[cfg(test)]
+    pub(crate) fn routed(&self, session: &str) -> bool {
+        self.outputs.lock().unwrap().contains_key(session)
+    }
+
     /// `session` prints `text` as its next input reaches it.
     #[cfg(feature = "shots")]
     pub fn echo_next(&self, session: &str, text: String) {
@@ -251,12 +257,15 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn route_output(&self, session: &str, sink: Option<Arc<dyn OutputSink>>) {
+    fn route_output(&self, session: &str, sink: Arc<dyn OutputSink>) {
+        self.outputs.lock().unwrap().insert(session.to_owned(), sink);
+    }
+
+    fn unroute_output(&self, session: &str, sink: &Arc<dyn OutputSink>) {
         let mut outputs = self.outputs.lock().unwrap();
-        match sink {
-            Some(sink) => outputs.insert(session.to_owned(), sink),
-            None => outputs.remove(session),
-        };
+        if outputs.get(session).is_some_and(|s| Arc::ptr_eq(s, sink)) {
+            outputs.remove(session);
+        }
     }
 }
 

@@ -2863,6 +2863,18 @@ fn esc_and_a_digit_that_mean_nothing_go_on_to_the_terminal(cx: &mut TestAppConte
     assert_eq!(w.state().layout(), 2);
 }
 
+/// A pane that goes takes its output's route with it: a chat deleted has no
+/// output to come that would end it.
+#[gpui::test]
+fn a_deleted_chats_pane_leaves_no_output_route(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    assert!(w.host.routed("c-parser") && w.host.routed("c-codex"));
+    w.ws(|ws, cx| ws.remove_chat("c-codex", cx));
+    w.cx.run_until_parked();
+    assert!(!w.host.routed("c-codex"), "the closed pane's route is let go");
+    assert!(w.host.routed("c-parser"), "and no other");
+}
+
 #[gpui::test]
 fn new_chat_and_delete_go_to_their_seams(cx: &mut TestAppContext) {
     let mut w = chats(cx, 2);

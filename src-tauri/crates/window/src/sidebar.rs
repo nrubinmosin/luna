@@ -611,7 +611,7 @@ impl Sidebar {
             .child(div().flex_none().child(chats.len().to_string()))
             .child(new_here);
         let rows: Vec<AnyElement> = if folder.open {
-            chats.iter().map(|c| self.row(p, group, c, group.numbers.iter().position(|n| *n == c.id).map(|i| i + 1), window, cx)).collect()
+            chats.iter().map(|c| self.row(p, group, c, group.numbers.get(&c.id).copied(), window, cx)).collect()
         } else {
             Vec::new()
         };
