@@ -173,26 +173,42 @@ pub(in crate::agents) fn pick_from_list(
 /// it, the sends are merged per account (`merged`), so no older reading
 /// replaces a newer one: a window started again may be overtaken by a send
 /// of the last one's still on its way, and its first sends have nothing yet.
-pub fn account_usage(usage: HashMap<String, serde_json::Value>, sender: Option<String>, seq: Option<u64>) {
-    // The accounts there are, read before the registry is taken: one held
-    // that is no longer among them was deleted, and goes.
+/// One whose connection has ended by the time it is taken (`open`), however
+/// long the accounts took to list, is dropped: the accounts may be others by
+/// then, and nobody is left to send them again.
+pub fn account_usage(usage: HashMap<String, serde_json::Value>, sender: Option<String>, seq: Option<u64>, open: impl Fn() -> bool) {
+    // The accounts there are, read before the registry is taken: one held or
+    // sent that is not among them was deleted, and goes.
     let listed: Option<HashSet<String>> =
         crate::accounts::list_accounts().ok().map(|list| list.into_iter().map(|a| format!("{}/{}", a.provider.as_str(), a.name)).collect());
     let mut reg = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if open() {
+        take_usage(&mut reg, usage, sender, seq, listed.as_ref());
+    }
+}
+
+/// The send taken, or dropped as overtaken.
+fn take_usage(
+    reg: &mut super::super::registry::Registry,
+    usage: HashMap<String, serde_json::Value>,
+    sender: Option<String>,
+    seq: Option<u64>,
+    listed: Option<&HashSet<String>>,
+) {
     if let (Some(sender), Some(seq)) = (sender, seq) {
         if !take_send(&mut reg.usage_seqs, sender, seq) {
             return;
         }
     }
-    reg.usage = merged(&reg.usage, usage, listed.as_ref());
+    reg.usage = merged(&reg.usage, usage, listed);
 }
 
 /// The usage held once `sent` is taken, per account: the reading taken later
 /// (`takenAt`) stands. An account the send has with no time (no numbers yet:
 /// a window just started) or leaves out keeps a dated reading held, unless it
 /// was just made (`made`: an account made again at a name keeps nothing of
-/// the last one's) or is no longer an account (`listed`; where the accounts
-/// cannot be read, none left out is kept).
+/// the last one's). What is no longer an account (`listed`) is dropped, sent
+/// or held; where the accounts cannot be read, the sent ones alone stand.
 fn merged(
     held: &HashMap<String, serde_json::Value>,
     sent: HashMap<String, serde_json::Value>,
@@ -200,7 +216,7 @@ fn merged(
 ) -> HashMap<String, serde_json::Value> {
     let taken = |v: &serde_json::Value| v["takenAt"].as_str().and_then(|s| s.parse::<jiff::Timestamp>().ok());
     let mut out = HashMap::new();
-    for (key, new) in sent {
+    for (key, new) in sent.into_iter().filter(|(key, _)| listed.is_none_or(|l| l.contains(key))) {
         let made = new["made"].as_bool().unwrap_or(false);
         let keep = held.get(&key).filter(|old| match (taken(old), taken(&new)) {
             (Some(old_at), Some(new_at)) => old_at > new_at,
@@ -280,6 +296,31 @@ mod tests {
         assert!(take("w3", 1), "another window's run starts its own count");
     }
 
+    /// A send that comes after a later one of its window's changes nothing:
+    /// not a reading with no time, which the merge would take, nor an account
+    /// it still has.
+    #[test]
+    fn an_overtaken_send_changes_nothing() {
+        let mut reg = crate::agents::registry::Registry::default();
+        let at = |t: Option<&str>| serde_json::json!({ "signedIn": true, "limits": [], "takenAt": t, "made": t.is_none() });
+        let listed = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
+        let newer = [("claude/work".to_string(), at(Some("2026-11-22T10:05:00Z")))];
+        take_usage(&mut reg, newer.into(), Some("w1".into()), Some(2), Some(&listed(&["claude/work"])));
+        let held = reg.usage.clone();
+        let older = [("claude/work".to_string(), at(None)), ("claude/gone".to_string(), at(Some("2026-11-22T10:00:00Z")))];
+        take_usage(&mut reg, older.into(), Some("w1".into()), Some(1), Some(&listed(&["claude/work", "claude/gone"])));
+        assert_eq!(reg.usage, held);
+    }
+
+    /// A send whose window has gone while the accounts were listed changes
+    /// nothing, its count included.
+    #[test]
+    fn a_send_of_a_window_that_is_gone_changes_nothing() {
+        account_usage(HashMap::new(), Some("gone-window".into()), Some(1), || false);
+        let reg = reg().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!reg.usage_seqs.iter().any(|(sender, _)| sender == "gone-window"));
+    }
+
     /// A core that outlives any number of windows keeps the counts of the
     /// latest alone, and the one still sending is never among those let go.
     #[test]
@@ -337,6 +378,9 @@ mod tests {
         let got = merged(&held, few.clone(), Some(&deleted));
         assert!(!got.contains_key("codex/home") && got.contains_key("claude/fresh"));
         assert_eq!(merged(&held, few, None).len(), 1);
+        // Deleted since it was sent: not there again.
+        let got = merged(&held, sent, Some(&deleted));
+        assert!(!got.contains_key("codex/home") && !got.contains_key("claude/new") && got.contains_key("claude/work"), "{got:?}");
     }
 
     fn account(provider: Provider, name: &str) -> crate::accounts::AccountInfo {

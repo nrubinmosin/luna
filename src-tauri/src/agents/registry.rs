@@ -9,7 +9,7 @@ use crate::agents::notifier::system::SystemNews;
 use crate::agents::notifier::usage::QuotaTold;
 use crate::agents::owed::{Owed, Receipt, Requests};
 use crate::agents::spawn::{PlacesRefused, SpawnTaken};
-use crate::agents::teardown::{forget, Auto};
+use crate::agents::teardown::Auto;
 use crate::provider::Provider;
 use crate::throttle::now_ms;
 use std::collections::HashMap;
@@ -984,7 +984,9 @@ pub(super) fn authorize_send(caller: &str, target: &str) -> Result<Known, String
 
 /// Every chat's name and window group, sent whenever one changes: what
 /// `luna_session_list` calls the user's own chats and where it puts them, which
-/// the core otherwise knows only by id.
+/// the core otherwise knows only by id. Answered among the keystrokes
+/// (corecmd.rs `in_order`), as the last names sent stand, so what takes files
+/// is left to a thread (`let_go`: the helpers' file, the agents' log).
 pub fn chat_names(mut names: HashMap<String, String>, groups: Option<HashMap<String, u32>>) {
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
     // A row deleted while no core ran told nobody.
@@ -1001,10 +1003,17 @@ pub fn chat_names(mut names: HashMap<String, String>, groups: Option<HashMap<Str
         r.groups = groups;
     }
     drop(r);
-    for id in gone {
-        crate::log::info("agents", &format!("{id} has no row any more; letting go of what the last core kept of it"));
-        forget(&id);
-        crate::activity::forget(&id);
+    if !gone.is_empty() {
+        std::thread::spawn(move || gone.iter().for_each(|id| let_go(id)));
+    }
+}
+
+/// Forgets a chat that was gone from the window, if it is so still: not one
+/// started meanwhile, nor one a later list names.
+fn let_go(id: &str) {
+    let still = |r: &Registry| r.known.get(id).is_some_and(|k| k.waiting) && !r.names.contains_key(id);
+    if crate::agents::teardown::forget_if(id, still) {
+        crate::log::info("agents", &format!("{id} has no row any more; let go of what the last core kept of it"));
     }
 }
 
@@ -1021,6 +1030,56 @@ pub(super) fn gone_from_the_window(r: &Registry, names: &HashMap<String, String>
 mod tests {
     use super::*;
     use crate::agents::teardown::forget;
+
+    /// Letting go of a chat with no row is one step with the look at whether it
+    /// is gone still: a start of the chat as it is made keeps all that is its
+    /// own, and one that came before it keeps everything.
+    #[test]
+    fn letting_go_of_a_row_leaves_a_chat_started_meanwhile() {
+        let start = |id: &str| register(id, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        let waits = |id: &str, waiting| reg().lock().unwrap().known.get_mut(id).unwrap().waiting = waiting;
+        let read = |id: &str| crate::agents::read::transcripts().lock().unwrap().contains_key(id);
+        for id in ["lg-gone", "lg-started", "lg-named"] {
+            start(id);
+            waits(id, true);
+            crate::agents::read::transcripts().lock().unwrap().insert(id.into(), "C:\\p\\last.jsonl".into());
+        }
+        reg().lock().unwrap().names.insert("lg-named".into(), "back".into());
+
+        // The chat starts as the look at it is made: all it has by the time
+        // the look is over is its own.
+        let mut starting = None;
+        let took = crate::agents::teardown::forget_if("lg-started", |r| {
+            let gone = r.known["lg-started"].waiting;
+            let (begun, begins) = std::sync::mpsc::channel();
+            starting = Some(std::thread::spawn(move || {
+                begun.send(()).unwrap();
+                let token = register("lg-started", Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+                crate::agents::read::transcripts().lock().unwrap().insert("lg-started".into(), "C:\\p\\next.jsonl".into());
+                crate::activity::not_known_for_test("lg-started");
+                token
+            }));
+            begins.recv().unwrap();
+            // Time enough for it to get in, were the lock let go after this.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            gone
+        });
+        let token = starting.unwrap().join().unwrap().expect("token");
+        assert!(took);
+        assert_eq!(caller_of(&token).as_deref(), Some("lg-started"), "the start's token is not the last core's to revoke");
+        assert!(read("lg-started") && crate::activity::turns_counted("lg-started").is_some(), "nor what it has made since");
+
+        for id in ["lg-gone", "lg-started", "lg-named"] {
+            let_go(id);
+        }
+        let known = |id: &str| reg().lock().unwrap().known.contains_key(id);
+        assert_eq!((known("lg-gone"), read("lg-gone")), (false, false));
+        assert!(known("lg-started") && known("lg-named") && read("lg-named"));
+        reg().lock().unwrap().names.remove("lg-named");
+        for id in ["lg-started", "lg-named"] {
+            forget(id);
+        }
+    }
 
     #[test]
     fn lineage_and_reach() {

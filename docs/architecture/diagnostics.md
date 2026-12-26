@@ -1,8 +1,8 @@
 # Incident diagnostics
 
 The window and core each offer records to a bounded writer queue. The writer
-appends `DIAG` records to the existing private `luna.log`, using its shared
-rotation and lock. A record carries the time it was offered, the process ID,
+appends `DIAG` records to the existing private `luna.log`, through the log's
+own [queue](power-and-lifecycle.md#logging). A record carries the time it was offered, the process ID,
 an activity, and a measurement. The value is milliseconds for delays, bytes
 for terminal output, KiB for input pressure, and a local connection number
 for a link ending or reattaching. Other records count occurrences.

@@ -1263,7 +1263,12 @@ opens, its Refresh, a sign-in's end) are handed to the model
 core have them at once, not at the next round. A round whose numbers were
 taken before the ones held (a slow Refresh that fell back on its cache) moves
 only the identity (`Usage::apply`), and each send carries the window run's
-name and number (`sender`, `seq`), the core keeping the newest. An account
+name and number (`sender`, `seq`), the core keeping the newest. It takes them
+one at a time on a thread beside the keystrokes (coreproc.rs `InTurn`), since
+listing the accounts may wait for their folders and the settings. Of those sent
+meanwhile only the newest waits; the others are answered and dropped, as each
+send holds every account. A send whose connection has ended by
+then changes nothing, nor does what it says of an account deleted since. An account
 just made has nothing kept of one that had its path (`Vitals::forget_usage`),
 and each path has a generation, moved on when an account goes from it or is
 made at it (`usage_gen`): an answer asked under an older one, the poll's or

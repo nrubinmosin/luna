@@ -122,11 +122,36 @@ fn memory() -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(windows)]
-pub(super) fn sleep_gap_ms() -> u64 {
+pub(crate) fn sleep_gap_ms() -> u64 {
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
     // SAFETY: these functions read the system clocks without taking pointers.
     unsafe { GetTickCount64().saturating_sub(QueryUnbiasedInterruptTimePrecise() / 10_000) }
+}
+
+/// A clock that only goes forward, and stands still while the machine sleeps
+/// (`sleep_gap_ms` is what it leaves out).
+#[cfg(windows)]
+pub(crate) fn awake_ms() -> u64 {
+    use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
+    // SAFETY: reads a system clock, without taking pointers.
+    unsafe { QueryUnbiasedInterruptTimePrecise() / 10_000 }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn awake_ms() -> u64 {
+    clock_ms(libc::CLOCK_MONOTONIC)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn awake_ms() -> u64 {
+    clock_ms(libc::CLOCK_UPTIME_RAW)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub(crate) fn awake_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 #[cfg(unix)]
@@ -187,7 +212,7 @@ fn clock_ms(clock: libc::clockid_t) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn sleep_gap_ms() -> u64 {
+pub(crate) fn sleep_gap_ms() -> u64 {
     clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(clock_ms(libc::CLOCK_MONOTONIC))
 }
 
@@ -233,7 +258,7 @@ fn memory() -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn sleep_gap_ms() -> u64 {
+pub(crate) fn sleep_gap_ms() -> u64 {
     clock_ms(libc::CLOCK_MONOTONIC_RAW).saturating_sub(clock_ms(libc::CLOCK_UPTIME_RAW))
 }
 
@@ -248,6 +273,6 @@ fn memory() -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub(super) fn sleep_gap_ms() -> u64 {
+pub(crate) fn sleep_gap_ms() -> u64 {
     0
 }

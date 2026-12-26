@@ -145,8 +145,9 @@ fn remember_destination(id: &str, path: std::path::PathBuf) {
     }
 }
 
-pub(super) fn forget_transcript(id: &str) {
-    transcripts().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+/// Drops what is kept of `id`'s transcript, `known` being `transcripts`' map.
+pub(super) fn forget_transcript(known: &mut HashMap<String, std::path::PathBuf>, id: &str) {
+    known.remove(id);
     destinations().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
 }
 

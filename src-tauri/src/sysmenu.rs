@@ -105,6 +105,7 @@ pub(crate) fn watch_core_session_end() {
     unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if let Some((reason, close_app)) = end_session_notice(msg, wparam.0 != 0, lparam.0 as u32) {
             crate::lifecycle::exiting(reason);
+            crate::log::flush();
             if close_app {
                 crate::lifecycle::end_process();
             }
@@ -224,9 +225,12 @@ pub fn exit_with_session() {
             // Windows tells first, and the run is marked as ended on purpose
             // only once that is done, with how it went. Killed meanwhile, the
             // next start says the run ended without closing itself, which is
-            // then the truth.
+            // then the truth. Windows gives the whole of it a few seconds, so
+            // the time the writers took counts for what is waited for next.
             if first {
-                crate::lifecycle::exiting(&drained(why));
+                let began = std::time::Instant::now();
+                crate::lifecycle::exiting_since(&drained(why), began);
+                crate::log::flush();
             }
         }
         // SAFETY: passes on, unchanged, a message Windows handed this subclass.

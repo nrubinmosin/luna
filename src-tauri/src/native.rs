@@ -1066,6 +1066,7 @@ impl log_facade::Log for ToLunaLog {
 /// compile): nothing was started then (lib.rs `run`). On macOS that never
 /// comes back: gpui ends the process.
 pub(crate) fn run() -> Result<(), String> {
+    crate::log::start_queue();
     crate::diagnostics::start(true);
     if log_facade::set_boxed_logger(Box::new(ToLunaLog)).is_ok() {
         log_facade::set_max_level(log_facade::LevelFilter::Warn);
@@ -1114,9 +1115,10 @@ pub(crate) fn run() -> Result<(), String> {
             // it; the session's end drained every writer in its hook. Either
             // way the list is tried once more (the window's own flush just
             // now may have handed over a last change), and the log is where
-            // a failure can still be said.
+            // a failure can still be said. At the session's end it has what
+            // that end has left of its time.
             if crate::sysmenu::session_ending() {
-                if let Err(why) = environments::flush_workspaces(CHATS_DRAIN) {
+                if let Err(why) = environments::flush_workspaces(crate::lifecycle::left(crate::lifecycle::deadline())) {
                     crate::log::error("window", &format!("the chat list's last change was not saved: {why}"));
                 }
             } else {
@@ -1137,6 +1139,8 @@ pub(crate) fn run() -> Result<(), String> {
             crate::emit::stop();
             crate::power::clear();
             watch.borrow_mut().take();
+            // On macOS gpui ends the process from here.
+            crate::log::flush();
         }),
     };
     // `mailbox` lives as long as the window: dropping the last one would end

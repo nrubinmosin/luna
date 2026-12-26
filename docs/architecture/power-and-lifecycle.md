@@ -29,7 +29,7 @@ off when everything is done, and how its own processes start, update and end.
 | `coreproc.rs`, `corelink.rs`, `ipc.rs` | the core's life, the window's link, the frame protocol |
 | `elevation.rs` | no CLI as administrator: the window's de-elevated core start, the refusal everywhere a CLI starts |
 | `lifecycle.rs` | exit reasons, the `--watch-exit` watcher, `luna.run`, Restart window |
-| `log.rs` | `luna.log` |
+| `log.rs`, `log/queue.rs` | `luna.log`; the queue of lines on their way to it |
 
 ## The lifecycle record
 
@@ -747,8 +747,40 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
 - **Why Luna stopped** (`lifecycle.rs`): its own exits with a reason (tray Quit,
   an update, OS sign-out or shutdown); the `--watch-exit <pid>` watcher logs the
   exit code (a kill from outside vs. a crash, and whether Task Manager was
-  open); `luna.run` holds the last sign of life for the next launch, which
-  reports event-loop hangs, machine sleep and reboots in between.
+  open); `luna.run` (the core's: `luna.core.run`) holds the last sign of life
+  for the next launch, which reports event-loop hangs, machine sleep and
+  reboots in between.
+- **The heartbeat** (`lifecycle.rs` `Heart`), every 10 s, keeps that file fresh
+  and pings the window's event loop, one ping at a time. Every age is measured
+  on a clock that only goes forward and stands still while the machine sleeps
+  (`diagnostics::awake_ms`).
+  - "The event loop has not answered for N s" is the age of a ping the loop has
+    not run, from 30 s on. The core has no loop, sends no ping and never says it.
+  - "The heartbeat itself was held up for N s" is its own thread coming 20 s or
+    more late, in either process. That beat warns of nothing in the loop, which
+    may have been held along with it: the next one does, by the ping's true
+    age. Nor does the record then give the loop an age that the next start
+    would report as a frozen window.
+  - "Woke after N s asleep" goes by the system's count of its sleep, from 60 s on.
+  - A ping dropped without a run means the loop has ended: a long quit is not
+    taken for a hang.
+- **The run's record** is written by one thread (`Keeper::write_out`), always as
+  it is by then, and changed under a lock no write is done under. So an old
+  heartbeat cannot replace an exit's record, and whoever needs the file
+  written (an exit, the panic hook) waits for it only as long as it chooses to.
+- **The time of a way out** (`lifecycle::deadline`): its waits for the record and
+  for the log share 2 s, by the clock from `mark_exit` on, and each gets 50 ms
+  once those are over. A Quit's window marks its record and waits for it only
+  after the core has gone (`exit_written`), as the core does after its
+  sessions, so the two wait for a drive at the same time. This bounds those
+  waits alone: the chat list has its own limits (native-window.md), and other
+  file calls on the way out, such as removing `core.json`, have none. A way out
+  taken back (an install that failed) has 2 s of its own to get that into the
+  record, and gives its limit up. A panic with no way out noted has 2 s of its
+  own too, so one that was caught takes none from a later way out. At the end of the Windows
+  session the time the window's writers took counts as well, and what is left
+  bounds the last try at the chat list, since Windows gives the whole of it
+  about 5 s.
 
 ## Updates
 
@@ -871,7 +903,7 @@ text), notices, and the awake hold at INFO. The automatic restart countdown
 is INFO, and countdown cancellation or action failure still warns.
 Successful launch handovers, announced exits, ordinary build-to-build
 core replacements, and event-loop recovery are INFO. A stalled event loop, a
-lost core connection, and an unannounced exit are WARN.
+held heartbeat, a lost core connection, and an unannounced exit are WARN.
 
 A helper turn's line gives the CLI's arguments with the chat's hook
 URL, which carries its secret, as `<hook-url>`, and the
@@ -879,6 +911,35 @@ helper's identity line as its length (`background/run.rs` `args_for_log`).
 Sessions are named by id and chat name (`agents::label`). Every line names the version; each launch opens with a
 `START` line. gpui's and the window crate's own warnings and errors come in
 through the `log` facade (native.rs `ToLunaLog`).
+
+**The queue** (`log/queue.rs`). In the window and the core one thread writes the
+file, under the lock the processes share and across its rotation; the exit
+watcher, the keeper and the short-lived launches write their few lines
+themselves. Whoever logs a line hands it over and waits about 10 ms at most
+for it to be in the file, as it is while the file answers. The first line past
+that marks the file as behind, and nobody waits for it again until the queue is
+empty. What that leaves of a process that ends:
+
+| The end | The lines so far |
+| --- | --- |
+| A way out, a panic | `log::flush` waits for the queue as long as the way out has left (`lifecycle::deadline`); what the file has not taken by then is lost |
+| A crash, an abort, a kill, while the file answers | in the file before their callers went on |
+| The same, behind a file that does not answer | what is still in the queue is lost |
+
+The queue holds 1,024 lines and 1 MiB. INFO and DIAG lines are refused at three
+quarters of either, WARN and ERROR once it is full; the newest are the ones
+dropped. Once the queue is through, a line says how many of which level and
+from when to when. An append that failed part way leaves a piece of a
+line: the piece counts as refused, and the next line, whichever process writes
+it, starts on one of its own (`log.rs` `cut_short`). Lines the file refused (a full disk), and what a panic of the
+writer's own thread would have logged, are counted in the same way and said
+after the next line the file takes. A message is cut at 16 KiB, with how much
+is missing.
+A line keeps the time it was written at, so the two processes' lines may stand
+out of order after a wait.
+
+The settings' notice of choices they are about to drop (`log::write_checked`) is
+written by its caller: the settings are saved only if it is in the file.
 
 ## Failure modes
 

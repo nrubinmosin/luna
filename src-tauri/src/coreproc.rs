@@ -23,7 +23,7 @@ use crate::environments::coordinator;
 use crate::ipc::{self, Discovery, Event, Hello, Req, Res, Welcome};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -174,6 +174,8 @@ pub fn stop_from_args() -> bool {
 const STILL_RUNNING: i32 = 3;
 
 fn run(probe: bool) {
+    // Before the first line this process logs.
+    crate::log::start_queue();
     // Before anything is written there. A failure is logged and shown in
     // Settings' checks; the token folders below are made private regardless.
     let _ = crate::paths::protect_data_dir();
@@ -394,7 +396,8 @@ pub(crate) fn leave(reason: &str) -> ! {
 /// does (`see_removals_out`): the window that asked it to stop waits as long.
 #[cfg(not(test))]
 fn leave_telling(reason: &str, tell: &dyn Fn(usize)) -> ! {
-    crate::lifecycle::exiting(reason);
+    // Its record is waited for at the end (`end_process`).
+    crate::lifecycle::mark_exit(reason, Instant::now());
     let _ = std::fs::remove_file(ipc::discovery_file());
     #[cfg(unix)]
     if let Some(socket) = ENDPOINT.get() {
@@ -874,6 +877,9 @@ fn requests(
     // A frame dropped for its lane is logged once a connection, not once a
     // frame: the next would only say the same.
     let mut off_lane_logged = false;
+    let in_turn = InTurn::new(replies, |req, open| {
+        crate::corecmd::dispatch_as(&req.cmd, req.args, None, crate::agents::update_call_offs(), None, open)
+    });
     while let Some((kind, payload)) = ipc::read_next_frame(stream)? {
         // A frame of a kind no client sends is no client of this core's: the
         // connection ends, as with a frame that does not parse.
@@ -1009,26 +1015,119 @@ fn requests(
                     let _ = crate::corecmd::dispatch(cmd, req.args);
                 });
             }
-            cmd if crate::corecmd::in_order(cmd) => {
-                let _time = crate::diagnostics::time("inline-command", crate::corecmd::diagnostic_name(cmd));
-                answer(replies, req.id, crate::corecmd::dispatch(cmd, req.args));
-            }
-            _ => {
-                // The window an update's stop is asked on is its asker, if
-                // that stop freezes the chats (`agents::freeze_for_update`).
-                // The update's call offs are counted here, as the request is
-                // read: a call off read after it runs on a thread of its own
-                // too, and may get there before the stop freezes, which then
-                // refuses (`agents::freeze_for_update`).
-                let (replies, asker, call_offs) = (replies.clone(), caller.window, crate::agents::update_call_offs());
-                let logins = logins.cloned();
-                std::thread::spawn(move || {
-                    answer(&replies, req.id, crate::corecmd::dispatch_as(&req.cmd, req.args, asker, call_offs, logins))
-                });
-            }
+            _ => take_call(req, replies, &in_turn, caller.window, logins),
         }
     }
     Ok(())
+}
+
+/// The connection's calls that may wait for the disk and of which only the
+/// newest counts (`corecmd::in_turn`): one runs at a time, on a thread beside
+/// the keys, and one waits for it. A newer one takes the place of the one that
+/// waits, so a disk that hangs holds one thread and one call, however many are
+/// sent. Dropped as the connection ends, after which the one that waits is not
+/// begun, and the one under way changes nothing (`corecmd::dispatch_as`).
+struct InTurn {
+    replies: Replies,
+    run: fn(Req, &AtomicBool) -> Result<serde_json::Value, String>,
+    turn: Arc<Turn>,
+}
+
+struct Turn {
+    open: AtomicBool,
+    calls: Mutex<Calls>,
+}
+
+#[derive(Default)]
+struct Calls {
+    running: bool,
+    next: Option<Req>,
+}
+
+impl Turn {
+    fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The call to run now, or None, with which this thread's turn is over.
+    fn next(&self) -> Option<Req> {
+        let mut calls = self.calls();
+        let next = calls.next.take();
+        calls.running = next.is_some();
+        next
+    }
+}
+
+impl InTurn {
+    fn new(replies: &Replies, run: fn(Req, &AtomicBool) -> Result<serde_json::Value, String>) -> InTurn {
+        InTurn { replies: replies.clone(), run, turn: Arc::new(Turn { open: true.into(), calls: Mutex::default() }) }
+    }
+
+    fn take(&self, req: Req) {
+        let mut calls = self.turn.calls();
+        // Each is sent on a thread of its own in the window, so an older one
+        // may come second (`agents::account_usage`).
+        let seq = |req: &Req| req.args.get("seq").and_then(serde_json::Value::as_u64);
+        let over = match calls.next.take() {
+            Some(waits) if seq(&waits) > seq(&req) => {
+                calls.next = Some(waits);
+                Some(req)
+            }
+            waits => {
+                calls.next = Some(req);
+                waits
+            }
+        };
+        let idle = !std::mem::replace(&mut calls.running, true);
+        drop(calls);
+        // Taken, as far as its sender goes: what it said, the newer one says.
+        if let Some(over) = over {
+            answer(&self.replies, over.id, Ok(serde_json::Value::Null));
+        }
+        if idle {
+            let (replies, turn, run) = (self.replies.clone(), self.turn.clone(), self.run);
+            std::thread::spawn(move || {
+                while let Some(req) = turn.next() {
+                    let id = req.id;
+                    // A panic is this call's alone: the next has its turn.
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(req, &turn.open)));
+                    answer(&replies, id, ran.unwrap_or_else(|_| Err("the call failed; Luna's log says why".into())));
+                }
+            });
+        }
+    }
+}
+
+impl Drop for InTurn {
+    fn drop(&mut self) {
+        self.turn.open.store(false, Ordering::SeqCst);
+        self.turn.calls().next = None;
+    }
+}
+
+/// Answers a command asked as a call: among the keys, on the connection's own
+/// thread (`corecmd::in_order`), one at a time beside them (`InTurn`), or, as
+/// most are, on a thread of its own.
+fn take_call(req: Req, replies: &Replies, in_turn: &InTurn, asker: Option<crate::agents::Window>, logins: Option<&crate::pty::GuestUi>) {
+    if crate::corecmd::in_order(&req.cmd) {
+        let _time = crate::diagnostics::time("inline-command", crate::corecmd::diagnostic_name(&req.cmd));
+        answer(replies, req.id, crate::corecmd::dispatch(&req.cmd, req.args));
+        return;
+    }
+    if crate::corecmd::in_turn(&req.cmd) {
+        return in_turn.take(req);
+    }
+    // The window an update's stop is asked on is its asker, if that stop
+    // freezes the chats (`agents::freeze_for_update`). The update's call offs
+    // are counted here, as the request is read: a call off read after it runs
+    // on a thread of its own too, and may get there before the stop freezes,
+    // which then refuses (`agents::freeze_for_update`).
+    let (replies, call_offs) = (replies.clone(), crate::agents::update_call_offs());
+    let logins = logins.cloned();
+    std::thread::spawn(move || {
+        let open = AtomicBool::new(true);
+        answer(&replies, req.id, crate::corecmd::dispatch_as(&req.cmd, req.args, asker, call_offs, logins, &open))
+    });
 }
 
 /// A disappearing window cannot hold Quit open. Once committed, report
@@ -1388,7 +1487,7 @@ mod tests {
         let (_listener, mut client, stream) = crate::endpoint::tests::pair();
         let (tx, rx) = Outbox::new(4);
         let replies = Replies { tx, stream: Arc::new(stream.try_clone().unwrap()) };
-        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flushed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&flushed);
         let window = std::thread::spawn(move || {
             let (_, frame) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1531,6 +1630,68 @@ mod tests {
         // Turned away by the elevated core's own rule where the tests run
         // elevated, else read as a call: either way answered.
         assert!(answers[1].err.as_deref().is_none_or(|e| e.contains("bad arguments") || crate::elevation::refusal().is_some()));
+    }
+
+    /// A usage call whose disk hangs holds up nothing else the connection is
+    /// sent, and only the newest of those sent after it waits, whichever came
+    /// last: the others are answered at once and never run. Once the
+    /// connection has ended, the one under way knows, and the one that waits is
+    /// gone. Asked past `requests`, which turns every call away where the tests
+    /// run elevated.
+    #[test]
+    fn a_usage_call_that_hangs_holds_up_nothing_and_only_the_newest_waits_for_it() {
+        static DISK: Mutex<()> = Mutex::new(());
+        static BEGUN: AtomicU64 = AtomicU64::new(0);
+        static RAN: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+        for gone in [false, true] {
+            BEGUN.store(0, Ordering::SeqCst);
+            let busy = DISK.lock().unwrap();
+            let (_listener, _c, stream) = crate::endpoint::tests::pair();
+            let (tx, rx) = Outbox::new(16);
+            let replies = Replies { tx, stream: Arc::new(stream) };
+            let in_turn = InTurn::new(&replies, |req, open| {
+                BEGUN.fetch_add(1, Ordering::SeqCst);
+                drop(DISK.lock().unwrap());
+                RAN.lock().unwrap().push((req.id, open.load(Ordering::SeqCst)));
+                if req.id == 1 {
+                    std::panic::resume_unwind(Box::new("a panic is its own call's alone"));
+                }
+                Ok(serde_json::Value::Null)
+            });
+            let call = |id, cmd: &str, args| take_call(Req { id, cmd: cmd.into(), args }, &replies, &in_turn, None, None);
+            let usage = |id, seq: u64| call(id, "account_usage", serde_json::json!({ "usage": {}, "seq": seq }));
+            let next = |within| {
+                let (_, frame) = rx.recv_timeout(within).ok()?;
+                let (_, payload) = ipc::read_frame(&mut io::Cursor::new(frame)).unwrap();
+                let res = serde_json::from_slice::<Res>(&payload).unwrap();
+                Some((res.id, res.err.is_none()))
+            };
+            const SOON: Duration = Duration::from_secs(20);
+            usage(1, 1);
+            let until = Instant::now() + SOON;
+            while BEGUN.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            call(2, "power_state", serde_json::Value::Null);
+            assert_eq!(next(SOON), Some((2, true)), "the power state waits for the accounts");
+            call(3, "session_modes", serde_json::json!({ "id": "no-such-session" }));
+            assert_eq!(next(SOON), Some((3, true)));
+            usage(4, 2);
+            usage(5, 4);
+            assert_eq!(next(SOON), Some((4, true)), "a newer one took its place");
+            usage(6, 3);
+            assert_eq!(next(SOON), Some((6, true)), "older than the one that waits");
+            let turn = in_turn.turn.clone();
+            if gone {
+                drop(in_turn);
+                assert!(turn.calls().next.is_none(), "kept for a window that is gone");
+            }
+            drop(busy);
+            assert_eq!(next(SOON), Some((1, false)));
+            assert_eq!(next(if gone { Duration::from_millis(200) } else { SOON }), (!gone).then_some((5, true)));
+            let ran = std::mem::take(&mut *RAN.lock().unwrap());
+            assert_eq!(ran, [(1, !gone), (5, true)][..if gone { 1 } else { 2 }]);
+        }
     }
 
     /// What `requests` answers a `shutdown` asked by `caller` with, and

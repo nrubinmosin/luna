@@ -135,6 +135,11 @@ id and chat name, so a deleted one can still be told apart. What is said in a
 chat never goes in. Every line names the version; each launch opens with a
 `START` line naming version and build.
 
+If the drive the log is on does not answer, Luna goes on without waiting for it
+and writes the lines once it does. A warning then says how many lines are
+missing, if there were more than it could hold. If Luna is ended before the
+drive answers, the lines still waiting are lost.
+
 If Luna freezes or stops responding to input, note the approximate local
 time and whether the chat was on This PC or in a Docker environment. Include
 the lines from `luna.log` around that time when you report the problem. If the

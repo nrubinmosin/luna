@@ -95,6 +95,8 @@ pub(crate) fn background() -> bool {
 /// The exe: the window (native.rs), or, as its arguments say, the core, the
 /// exit watcher or the keeper.
 pub fn run() {
+    // Dropped last, whichever way this ends.
+    let _log = log::Flushed;
     #[cfg(all(luna_test, target_os = "linux"))]
     if corelink::test_start_from_args() {
         return;

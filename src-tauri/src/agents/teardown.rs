@@ -5,7 +5,7 @@
 
 use crate::agents::ask::live;
 use crate::agents::notifier::system::skills_result;
-use crate::agents::read::{forget_transcript, transcript_path};
+use crate::agents::read::{forget_transcript, transcript_path, transcripts};
 use crate::agents::registry::{authorize, descendants, label, named, persons_chat_in, reg, top_of, Known, Registry};
 use crate::agents::said::replies_since;
 use crate::throttle::now_ms;
@@ -199,7 +199,6 @@ fn remove(id: &str, known: Known, _held: &crate::background::DeleteClaim) -> Res
     let who = label(id);
     crate::background::remove(id);
     forget(id);
-    crate::activity::forget(id);
     crate::log::info("delete", &format!("helper {who}"));
     Ok(Removed { ok: true })
 }
@@ -346,7 +345,21 @@ pub fn news_for(caller: &str) -> Vec<String> {
 /// goes by itself once it has been idle for AUTO_DELETE_IDLE_MS, rather than
 /// hold its account and folder for good.
 pub fn forget(id: &str) {
+    forget_if(id, |_| true);
+}
+
+/// `forget`, if `still` says so of the registry: whether it did. The look and
+/// the removal of all that is kept in memory are one hold of the registry's
+/// lock, which a chat's start takes to register before it makes anything new
+/// (`register`): one started again meanwhile is seen, or keeps what it made.
+pub(super) fn forget_if(id: &str, still: impl FnOnce(&Registry) -> bool) -> bool {
+    // Before the registry's lock, as their readers take them.
+    let mut read = transcripts().lock().unwrap_or_else(|e| e.into_inner());
+    let mut asked = super::question::chats();
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if !still(&r) {
+        return false;
+    }
     let gone = r.known.get(id).cloned();
     let spawned = gone.as_ref().is_some_and(|k| k.parent.is_some() || k.orphan);
     let auto = r.auto.remove(id);
@@ -381,10 +394,11 @@ pub fn forget(id: &str) {
     // deleted session's id is not given out again, so neither count is missed.
     r.handovers.remove(id);
     r.hands_changed.remove(id);
-    drop(r);
-    forget_transcript(id);
+    forget_transcript(&mut read, id);
+    asked.remove(id);
     crate::cli::forget_session(id);
-    super::question::forget_question(id);
+    crate::activity::forget(id);
+    drop((r, asked, read));
     if spawned {
         crate::agentlog::ended(id, if auto.is_some_and(|a| a.deleting) { "auto-deleted" } else { "deleted" });
     }
@@ -401,6 +415,7 @@ pub fn forget(id: &str) {
     }
     // A core killed now must not bring it back.
     crate::background::save();
+    true
 }
 
 /// `id`'s helpers pass to `up`, or with no `up` stand alone (see `forget`).
