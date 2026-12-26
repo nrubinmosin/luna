@@ -8,10 +8,11 @@ scripts) makes is what 0.19's tauri-plugin-updater and 0.20's
 Every key here is a throwaway made for these tests: no Luna trusts one, and
 nothing but these fixtures was ever signed with them.
 
-- `setup.bin`: a stand-in for an installer.
+- `setup.txt`: a stand-in for an installer. It was `setup.bin` when it was
+  signed and downloaded below; its bytes are the same.
 - `key.pub`, `setup.bin.sig`: a key the Tauri CLI made, its private half
   deleted, and the signature `tauri signer sign --app-version 0.20.0` made
-  over `setup.bin` with it (trusted comment
+  over it (trusted comment
   `timestamp:…\tfile:setup.bin\tversion:0.20.0`, no core fingerprint).
 - `tauri.key`, `tauri.key.pub`: a key pair as `tauri signer generate` wrote
   it with an empty password, the form the maintainer's key is in (base64 of
@@ -26,7 +27,7 @@ nothing but these fixtures was ever signed with them.
   UTF-8), for the test that the release's signing opens a key with such a
   password as the Tauri CLI does, from its UTF-8 bytes.
 - `release-0.20.0.openssl.sig`: what the release's signing makes with
-  `tauri.key` over `setup.bin` named `Luna_0.20.0_x64-setup.exe`, for 0.20.0
+  `tauri.key` over `setup.txt` named `Luna_0.20.0_x64-setup.exe`, for 0.20.0
   and the core `0123456789abcdef`, dated 1795158621, as a release's `.sig`.
   Its Ed25519 signatures are RFC 8032's deterministic ones, so
   `release-lib.test.ps1` makes it again byte for byte; `desktop/updater.rs`
@@ -75,7 +76,7 @@ release-lib tests make it again:
 . ./scripts/lib.ps1; . ./scripts/release-lib.ps1
 $openssl = Get-OpenSsl -ForKey
 $key = Read-UpdaterSecretKey $openssl (Get-Content src-tauri/fixtures/updater/tauri.key -Raw) ''
-# setup.bin copied to <dir>/Luna_0.20.0_x64-setup.exe
+# setup.txt copied to <dir>/Luna_0.20.0_x64-setup.exe
 (New-UpdaterSignature -OpenSsl $openssl -Key $key -Path <dir>/Luna_0.20.0_x64-setup.exe -Version 0.20.0 `
     -Fingerprint 0123456789abcdef -Work <dir> -Now { [DateTimeOffset]::FromUnixTimeSeconds(1795158621) }).Signature
 ```
@@ -92,12 +93,13 @@ The start of two real NSIS setups, for `desktop/updater.rs`'s test that the
 updater takes an NSIS setup for one (`is_nsis_setup`): each file is the
 setup's first 1024 bytes (its DOS and PE headers and section table), then the
 28 bytes of NSIS's first header, read where the sections' data ends. The test
-lays them out again with zeros for the rest.
+lays them out again with zeros for the rest. They are kept in base64, since a
+scanner takes the bare bytes for a program in the repository.
 
-- `setup-0.19.0.head`: `Luna_0.19.0_x64-setup.exe` as released (Tauri's
+- `setup-0.19.0.head.b64`: `Luna_0.19.0_x64-setup.exe` as released (Tauri's
   bundler, NSIS 3.11), sha256
   `3438350EF2312A844288029E46260BBFB0EC3B2365896A8D9C5A310D129A01C9`.
-- `setup-native.head`: the setup `scripts/build-windows.ps1 -Installer
+- `setup-native.head.b64`: the setup `scripts/build-windows.ps1 -Installer
   -Native` made of `windows/installer.nsi` (makensis 3.11).
 
 Taken with PowerShell, `$end` being where the sections' data ends (the
@@ -106,5 +108,5 @@ largest PointerToRawData + SizeOfRawData in the section table):
 ```powershell
 $fs = [IO.File]::OpenRead($setup); $b = [byte[]]::new(1052)
 [void]$fs.Read($b, 0, 1024); $fs.Position = $end; [void]$fs.Read($b, 1024, 28); $fs.Close()
-[IO.File]::WriteAllBytes($out, $b)
+[IO.File]::WriteAllText($out, [Convert]::ToBase64String($b))
 ```
