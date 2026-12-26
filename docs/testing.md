@@ -172,7 +172,9 @@ recreated, stopped, started and removed. The run checks private home paths and l
 BuildKit builds a scratch image, and Ryuk 0.12.0 removes a disposable target
 through the filtered socket. Ryuk is pulled by digest when absent and removed
 afterward. The registry and lifecycle unit tests cover legacy removal and
-refused startup.
+refused startup. `Update` and `EndToEnd` also leave a program that cannot be
+read in the environment, which has to refuse the update by name, and then an
+`ssh-agent`, which has to let it through.
 The default run interrupts Update after installer and proxy creation,
 verifies rollback and checks the CLI, raw socket, a hidden foreign
 container and a bind outside projects answered through `held-answer no`, `held-answer yes`

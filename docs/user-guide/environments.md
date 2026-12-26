@@ -102,7 +102,8 @@ again when you click. It uses Windows Terminal when available and opens a
 console window otherwise. **Stop**, **Remove** and **Update** close open
 environment terminals and the work launched from them. End any unrelated process
 named in a refusal before trying the action again. Outside processes can block
-these actions. Luna's idle status, power checks, and **Quit** follow Luna's
+these actions, except an `ssh-agent`: it ends with the container, and the keys
+loaded in it are gone. Luna's idle status, power checks, and **Quit** follow Luna's
 sessions, helpers, removals, and pending starts.
 
 When Luna starts, it checks running containers and starts missing cores in them
@@ -131,6 +132,10 @@ the environment's container in Docker Desktop, which ends what runs in it, then
 choose **Update…**, which stays on its page while it is stopped. It runs after
 the update, with its chats still in the list.
 Where Luna has found no update for it yet, **Check again** looks for one.
+An environment with a core from 0.32.0 or earlier does not name an `ssh-agent`
+that holds it. End the agent there (`pkill -x ssh-agent`), or stop the container
+in Docker Desktop, which ends everything that runs in it, and update it once;
+later updates do not need that.
 
 Replacing the container ends the connection on purpose. The page and the
 sidebar say **Updating…** meanwhile, then **Connecting…** for up to a minute

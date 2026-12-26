@@ -111,12 +111,22 @@ receipt revalidation and spawn.
 
 After OS peer verification, a dedicated opening frame selects the
 `guest-control` role. `environments/control.rs` checks the guest identity
-and negotiates versions 1 through 5 independently of the app release.
+and negotiates versions 1 through 6 independently of the app release.
 Version 1 retains status and maintenance across builds. Version 2
 negotiates power and Library support independently. Version 3 adds live
 settings. Version 4 adds `SealForStop` and lets it and `Stop` name a
 process outside Luna's sessions. A version 3 connection still uses
 `Seal` followed by `Stop` and receives the generic Busy reply.
+Busy carries no reason. The host asks for a seal only of a guest that has just
+counted no work, so it does not tell a Busy to that as an open chat (`BUSY`): it
+says to try again in a moment and names no cause (`MOMENTARY`): it may be a
+start, a request, another seal or a chat opened since. `SealForStop` and `Stop` also look at the programs in the
+guest, so for a Busy to those it adds that a program may hold the environment
+(`UNNAMED`): a guest from before the refusal named what it could not read
+answers so to an ssh-agent, and the protocol's version does not tell one.
+The guest's log has the reason of every refused seal and stop, whatever the
+host's version can be told; a stop refused without a core (`inspect --stop`)
+writes it there too.
 Opening messages ignore extra fields. Requests after admission are
 strict. The reply
 echoes the native incarnation and names the guest incarnation. A scoped
@@ -546,6 +556,29 @@ signaling init. Refresh keeps the executable for the replacement.
 
 Both paths verify the process namespace under the seal, refuse unexpected
 processes and signal only the verified init child through a Linux pidfd.
+A process is told by its program, `/proc/<pid>/exe`. The kernel keeps that, and
+the environment with `LUNA_TERMINAL`, from the same user where a process made
+itself non-dumpable. One such is let go with the container: an `ssh-agent`,
+which does so to guard its keys and which a shell's startup file often leaves
+behind (`update.rs` `ssh_agent`). It has to run as the guest's user and go by
+that name in both `comm` and its whole first argument, and the guest's log names
+its pid as the environment stops. A program with that name that can be read is
+held to what it runs. Any other that cannot be read refuses the stop, by its
+`/proc/<pid>/comm`, as `OUTSIDE_WORK` does, so a host from control v4 on shows
+the name whatever its release.
+Each process is held by a pidfd from before the first read. It turns readable
+only as the last thread ends, so a program whose first thread is over, a zombie
+in `/proc`, counts as work while others run; and one that has not ended after
+the reads had its pid throughout, so they were all of it. That does not hold the
+name still: `ssh-agent command` leaves the agent to a child and becomes the
+command under its own pid. So an agent's name is read once more after the pidfd
+was looked at. The arguments would not do, as the agent keeps the command in its
+own. Where `pidfd_open` fails, a process is gone only if the kernel or `/proc`
+says that it is not there; else the refusal gives the call's error and names no
+program (`UNCHECKED`). It crosses as `OutsideProcess`, so a host from before it
+puts its words of a running process in front. A process that would
+refuse the stop gets 200 ms to finish ending, and the scan goes on to the next
+only within its two seconds.
 The host confirms that the same container stopped even if namespace exit
 cut off the reply. No guest PID is used as a host PID.
 
@@ -666,7 +699,7 @@ The core tries for two seconds with `registry.lock` held (`store.rs`
 fails leaves the original running, its receipt as it was and the journal in
 `RollingBack`: **Finish the update** then only drops the journal.
 
-A refusal because work runs (`BUSY`, `OUTSIDE_WORK`) is not recorded there:
+A refusal because work runs (`BUSY`, `UNNAMED`, `MOMENTARY`, `OUTSIDE_WORK`) is not recorded there:
 it changed nothing and holds no longer than that work. The window says it
 without the relay's mark (`control.rs` `in_words`) and lets go of it for good
 (`environments/work.rs` `weigh_refusal`) once the environment is stopped,

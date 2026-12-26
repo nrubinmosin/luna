@@ -260,10 +260,23 @@ fn status() -> Status {
 
 #[cfg(any(test, target_os = "linux"))]
 fn process_outcome(version: u16, error: &str) -> Outcome {
-    match error.strip_prefix(super::update::OUTSIDE_WORK) {
-        Some(detail) if version >= NAMED_REFUSAL => Outcome::OutsideProcess(detail.into()),
-        _ => Outcome::Busy,
+    if version < NAMED_REFUSAL {
+        return Outcome::Busy;
     }
+    match error.strip_prefix(super::update::OUTSIDE_WORK) {
+        Some(detail) => Outcome::OutsideProcess(detail.into()),
+        // Whole, for `outside_process` to know. A host from before that says it
+        // after its own words of a process, still with the reason.
+        None if error.starts_with(super::update::UNCHECKED) => Outcome::OutsideProcess(error.into()),
+        None => Outcome::Busy,
+    }
+}
+
+/// The host is told what its version can hear, the log always why.
+#[cfg(any(test, target_os = "linux"))]
+fn refuse(asked: &str, version: u16, error: &str) -> Outcome {
+    crate::log::warn("environments", &format!("{asked} was refused: {error}"));
+    process_outcome(version, error)
 }
 
 #[cfg(target_os = "linux")]
@@ -346,13 +359,16 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
             Action::Status => Outcome::State(status()),
             Action::SealForStop if version < NAMED_REFUSAL => Outcome::Unsupported,
             Action::Seal | Action::SealForStop => {
-                let admission = if action == Action::SealForStop { Maintenance::for_stop(dir) } else { Maintenance::take(dir) };
+                // A host from before `SealForStop` opens a stop with `Seal`; a
+                // later one asks with it whether the core may leave.
+                let (asked, admission) =
+                    if action == Action::SealForStop { ("a stop", Maintenance::for_stop(dir)) } else { ("a seal", Maintenance::take(dir)) };
                 match admission {
                     Ok(held) => {
                         seal = Some(held);
                         Outcome::State(status())
                     }
-                    Err(error) => process_outcome(version, &error),
+                    Err(error) => refuse(asked, version, &error),
                 }
             }
             Action::Unseal => {
@@ -361,7 +377,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
             }
             Action::Stop => match seal.take().ok_or_else(invalid)?.stop() {
                 Ok(()) => Outcome::Stopping,
-                Err(error) => process_outcome(version, &error),
+                Err(error) => refuse("a stop", version, &error),
             },
             Action::WindDown => {
                 // This request is idle-only. It cannot force a busy guest
@@ -730,13 +746,14 @@ impl Link {
             return Err(refused());
         }
         let sent = std::time::Instant::now();
+        let busy = busy(&action);
         match self.ask(action)? {
             Outcome::State(s) if s.acknowledged() => {}
             Outcome::State(_) => {
                 let _ = self.ask(Action::Unseal);
                 return Err(refused());
             }
-            Outcome::Busy => return Err(refused()),
+            Outcome::Busy => return Err(busy),
             Outcome::OutsideProcess(detail) => return Err(outside_process(detail)),
             _ => return Err(INVALID.into()),
         }
@@ -754,7 +771,10 @@ impl Sealed {
     }
 
     pub fn stop(mut self) -> Result<(), String> {
-        stopping(self.0.ask(Action::Stop)?)
+        match self.0.ask(Action::Stop)? {
+            Outcome::Busy => Err(busy(&Action::Stop)),
+            outcome => stopping(outcome),
+        }
     }
 }
 
@@ -769,6 +789,14 @@ fn stopping(outcome: Outcome) -> Result<(), String> {
 
 fn refused() -> String {
     format!("{REFUSED}{}", super::update::BUSY)
+}
+
+/// A Busy to `action` from a guest that counted no work a moment before
+/// (`Status::free`), so not told as an open chat. Only a stop looks at the
+/// programs in the guest.
+fn busy(action: &Action) -> String {
+    let why = if matches!(action, Action::SealForStop | Action::Stop) { super::update::UNNAMED } else { super::update::MOMENTARY };
+    format!("{REFUSED}{why}")
 }
 
 pub(super) fn maintenance_refused(error: &str) -> bool {
@@ -786,10 +814,12 @@ pub(super) fn in_words(error: String) -> String {
 }
 
 fn outside_process(detail: String) -> String {
-    if detail.len() <= 280 && detail.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-        format!("{}{}", super::update::OUTSIDE_WORK, detail)
-    } else {
+    if detail.len() > 280 || !detail.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         refused()
+    } else if detail.starts_with(super::update::UNCHECKED) {
+        format!("{REFUSED}{detail}")
+    } else {
+        format!("{}{}", super::update::OUTSIDE_WORK, detail)
     }
 }
 
@@ -812,17 +842,96 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_cannot_be_read_is_named_to_every_host_that_hears_names() {
+        let detail = "key-keeper, whose program Luna cannot read. Close it and retry.";
+        let error = format!("{}{detail}", super::super::update::OUTSIDE_WORK);
+        assert!(matches!(refuse("a stop", NAMED_REFUSAL - 1, &error), Outcome::Busy));
+        for version in [NAMED_REFUSAL, VERSION] {
+            assert_eq!(stopping(refuse("a stop", version, &error)).unwrap_err(), error);
+        }
+        // The rest is for the log alone.
+        assert!(matches!(refuse("a stop", VERSION, "a helper is in a turn"), Outcome::Busy));
+        let log = std::fs::read_to_string(crate::log::path()).unwrap();
+        for why in [error.as_str(), "a helper is in a turn"] {
+            assert!(log.contains(&format!("a stop was refused: {why}")), "{why}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scan_that_could_not_look_says_so_and_blames_no_program() {
+        use super::super::update::{OUTSIDE_WORK, UNCHECKED};
+        let reason = "Function not implemented (os error 38)";
+        let error = format!("{UNCHECKED}the system call pidfd_open failed: {reason}. Nothing was stopped.");
+        assert!(matches!(refuse("a stop", NAMED_REFUSAL - 1, &error), Outcome::Busy));
+        let told = stopping(refuse("a stop", NAMED_REFUSAL, &error)).unwrap_err();
+        // Nothing was stopped, so the host does not wait for an end.
+        assert!(maintenance_refused(&told));
+        assert_eq!(in_words(told), error);
+        assert!(!error.contains(OUTSIDE_WORK) && !luna_window::held_by_work(&error));
+        assert!(std::fs::read_to_string(crate::log::path()).unwrap().contains(&format!("a stop was refused: {error}")));
+    }
+
+    /// A link to a guest that has `replies` ready to its first requests.
+    #[cfg(target_os = "linux")]
+    fn scripted(version: u16, replies: Vec<Outcome>) -> Link {
+        let id = EnvironmentId::try_from("b".repeat(32)).unwrap();
+        let welcome = Welcome::Accepted {
+            power: false,
+            release: None,
+            version,
+            coordinator: ipc::incarnation(),
+            guest: open().guest,
+            incarnation: ipc::incarnation(),
+            library: false,
+        };
+        let mut said = ipc::encode(ipc::RES, &welcome).unwrap();
+        for (seq, result) in (1..).zip(replies) {
+            said.extend(ipc::encode(REPLY, &Response { seq, result }).unwrap());
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        io::Write::write_all(&mut file, &said).unwrap();
+        let mut guest = Command::new("/bin/sh");
+        guest.args(["-c", "cat \"$0\"; exec cat >/dev/null"]).arg(file.path());
+        let link = Link::connect(id, guest, None).unwrap();
+        assert_eq!(link.version, version);
+        link
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_without_a_reason_blames_a_program_only_where_a_stop_looked_for_one() {
+        use super::super::update::{MOMENTARY, UNNAMED};
+        let state = |sealed| Outcome::State(Status { incarnation: ipc::incarnation(), idle: true, pending_starts: 0, sealed });
+        let busy = || vec![state(false), Outcome::Busy];
+        assert_eq!(in_words(scripted(VERSION, busy()).seal().err().unwrap()), MOMENTARY);
+        assert_eq!(in_words(scripted(VERSION, busy()).seal_for_stop().err().unwrap()), UNNAMED);
+        // Before `SealForStop` the programs are looked at by the stop itself.
+        let old = NAMED_REFUSAL - 1;
+        assert_eq!(in_words(scripted(old, busy()).seal_for_stop().err().unwrap()), MOMENTARY);
+        let sealed = scripted(old, vec![state(false), state(true), Outcome::Busy]).seal_for_stop().ok().unwrap();
+        assert_eq!(in_words(sealed.stop().unwrap_err()), UNNAMED);
+        for why in [MOMENTARY, UNNAMED] {
+            assert!(why.starts_with("This environment is in use. Try again in a moment"));
+        }
+    }
+
+    #[test]
     fn a_refusal_is_said_without_the_relays_mark() {
-        use super::super::update::{BUSY, OUTSIDE_WORK};
+        use super::super::update::{BUSY, MOMENTARY, OUTSIDE_WORK, UNNAMED};
         let relayed = format!("docker exec failed (exit code: 1): {}\n", refused());
         for error in [refused(), relayed] {
             assert_eq!(in_words(error), BUSY);
+        }
+        for (action, why) in [(Action::SealForStop, UNNAMED), (Action::Stop, UNNAMED), (Action::Seal, MOMENTARY)] {
+            assert!(maintenance_refused(&busy(&action)));
+            assert_eq!(in_words(busy(&action)), why);
         }
         assert_eq!(in_words(INVALID.into()), INVALID);
         let silent = format!("{} docker info failed (exit code: 1): no such pipe", super::super::driver::ENGINE_UNAVAILABLE);
         assert_eq!(in_words(silent), "Docker Desktop does not answer.");
         // The window knows a refusal by these words.
-        for why in [BUSY.to_owned(), format!("{OUTSIDE_WORK}sleep. Close it and retry.")] {
+        for why in [BUSY.to_owned(), UNNAMED.to_owned(), MOMENTARY.to_owned(), format!("{OUTSIDE_WORK}sleep. Close it and retry.")] {
             assert!(luna_window::held_by_work(&why), "{why}");
         }
         assert!(!luna_window::held_by_work(INVALID));
