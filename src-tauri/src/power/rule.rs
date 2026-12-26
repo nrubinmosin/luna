@@ -24,8 +24,9 @@ fn last_of(summary: &Summary, now: Instant) -> Instant {
     summary.last_activity.unwrap_or(now)
 }
 
-/// One line naming every session that is active, or "" when none is.
-fn blockers(summary: &Summary) -> String {
+/// One line naming every session that is active, or "" when none is, for the
+/// log.
+pub(super) fn blockers(summary: &Summary) -> String {
     summary
         .sessions
         .iter()

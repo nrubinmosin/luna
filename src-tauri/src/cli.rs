@@ -52,9 +52,7 @@ pub(crate) mod probe;
 pub(crate) use probe::Tree as ProbeTree;
 mod state;
 
-#[cfg(test)]
-pub(crate) use canary::cause_outside;
-pub(crate) use canary::{guest_sandbox_bootstrap, guest_sandbox_thread_open, session_account_observed};
+pub(crate) use canary::{cause_outside, guest_sandbox_bootstrap, guest_sandbox_thread_open, session_account_observed};
 pub use canary::{
     session_awaits_start, session_ended, session_exited, session_running, session_start_through, session_stopped, Canary, LastWords,
 };

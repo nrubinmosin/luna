@@ -1088,7 +1088,8 @@ item. What it says and what it writes are worked out apart from what is drawn:
   numbers in a column of their own (`blocks`). **Let it run** opens after
   the dialog has been up for half a second and the script's end has been in view.
   All text of a script or a command goes through `kit::text::show`, which spells
-  out what would be invisible or turn the text around.
+  out what would be invisible or turn the text around, right-to-left letters
+  included.
 - The world is worked out once for each change of the overviews or the hooks
   (`Shown`), not for each frame: a key typed in the editor draws the panel too.
 

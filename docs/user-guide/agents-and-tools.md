@@ -447,9 +447,11 @@ Two things come to you instead:
 
 Luna opens a dialog. At its top is all that your answer covers: the command with
 its folder and arguments, or the patch. Below it are the session and the helper
-it is for. Line breaks and hidden characters are spelled out, and long names are
-cut. Choose **Deny** or allow within two minutes. The button to allow says how
-far your yes goes:
+it is for. Line breaks and hidden characters are spelled out, and so are Hebrew,
+Arabic and other right-to-left letters, whose order on the screen is not always
+that of the text. A line break shows as `\u{a}`, a tab as `\u{9}`, and text that spells such a
+thing itself as `\u{5c}u{a}`, so the two cannot be mistaken. Long names are cut. Choose **Deny** or allow within two
+minutes. The button to allow says how far your yes goes:
 
 | Button | Covers |
 | --- | --- |

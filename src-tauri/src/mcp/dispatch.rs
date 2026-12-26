@@ -42,16 +42,107 @@ const RUNS_MAX: usize = 50;
 
 /// One line per call in luna.log: who called what on whom, how it ended and
 /// how long it took. The arguments that steer a call are named; what is said
-/// through it (prompts, sent text, answers, notifications) is not.
+/// through it (prompts, sent text, answers, notifications) is not, nor what it
+/// searches for, which may be a prompt's words (`steering`). Where what it was
+/// given does not fit, a prompt's words may stand anywhere, so its line has
+/// none of it: which argument, and what is wrong with it (`misfit`).
 pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
     let started = Instant::now();
     let out = run(caller, params, this);
     let name = params["name"].as_str().unwrap_or("?");
     let a = &params["arguments"];
-    let mut line = format!("{} {name}", agents::label(caller));
-    if let Some(id) = this.resolved.get().map(String::as_str).or_else(|| a["id"].as_str()) {
-        line.push_str(&format!(" on {}", agents::label(id)));
+    let there_is = REMOVED.contains(&name) || names_as(true).iter().any(|n| n == name);
+    let mut line = format!("{} {}", agents::label(caller), if there_is { name } else { "a tool there is not" });
+    let misfit = misfit(a, this);
+    if misfit.is_none() {
+        if let Some(id) = this.resolved.get().map(String::as_str).or_else(|| a["id"].as_str()) {
+            line.push_str(&format!(" on {}", agents::label(id)));
+        }
+        line.push_str(&steering(a));
     }
+    let ms = started.elapsed().as_millis();
+    if this.canceled() {
+        crate::log::info("mcp", &format!("{line} canceled by the client after {ms}ms"));
+    } else if out["isError"] == true {
+        let e = out["content"][0]["text"].as_str().unwrap_or("");
+        let why = match misfit {
+            Some(what) => what.to_string(),
+            None if there_is => why_failed(name, e),
+            None => "unknown tool".into(),
+        };
+        crate::log::warn("mcp", &format!("{line} failed in {ms}ms: {why}"));
+    } else {
+        // The first block is the result's JSON; its few fields that say how
+        // the call went.
+        let v: Value = out["content"][0]["text"].as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null);
+        const OUTCOME: &[&str] = &[
+            "id",
+            "outcome",
+            "failed",
+            "finished",
+            "started",
+            "queued",
+            "turnsEnded",
+            "state",
+            "rest",
+            "acked",
+            "already",
+            "nextCursor",
+            "scheduled",
+            "n",
+        ];
+        let said = |k: &str, v: &Value| match k {
+            "failed" => format!("{k}={:?}", this.failed.get().map_or("its caller was told why", String::as_str)),
+            _ => format!("{k}={}", outcome_said(v)),
+        };
+        let got: Vec<String> = OUTCOME.iter().filter_map(|k| v.get(*k).filter(|v| !v.is_null()).map(|v| said(k, v))).collect();
+        crate::log::info("mcp", &format!("{line} in {ms}ms: {}", if got.is_empty() { "ok".to_string() } else { got.join(" ") }));
+    }
+    out
+}
+
+/// A field of a result as the log has it: a number, a yes or no, a word or an
+/// id, or a list of them. Of anything longer, which would be somebody's text,
+/// its length.
+fn outcome_said(v: &Value) -> String {
+    fn plain(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            Value::Array(items) => items.iter().all(plain),
+            Value::Object(_) => false,
+            Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        }
+    }
+    let whole = v.to_string();
+    if plain(v) {
+        whole
+    } else {
+        format!("({} characters)", whole.chars().count())
+    }
+}
+
+/// What of a call's arguments does not fit, for the log (`Call::misfit`): as
+/// their check said it, or an id that is no session's by its form alone.
+fn misfit<'a>(a: &Value, this: &'a Call) -> Option<&'a str> {
+    // Luna's ids and the CLIs' own.
+    let id = |v: &Value| v.as_str().is_none_or(|id| id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)));
+    let read = id(&a["id"]) && a["ids"].as_array().is_none_or(|ids| ids.iter().all(id));
+    this.misfit.get().map(String::as_str).or_else(|| (!read).then_some("an id no session can have"))
+}
+
+/// A failed call's error as the log has it: its opening, sessions named as the
+/// log names them. Three of `luna_session_answer`'s quote what the session asks
+/// (a command, a question, its options): its caller alone has those words.
+fn why_failed(name: &str, error: &str) -> String {
+    if name == "luna_session_answer" && agents::QUOTING.iter().any(|said| error.contains(said)) {
+        return "the answer does not fit what it asks; its caller was told how".into();
+    }
+    agents::for_log(error).chars().take(300).collect()
+}
+
+/// The arguments of a call that steer it, as its line in the log has them. A
+/// search is said by its length alone: `luna_run_list`'s goes through prompts.
+fn steering(a: &Value) -> String {
     const STEERING: &[&str] = &[
         "provider",
         "account",
@@ -82,7 +173,6 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
         "scope",
         "group",
         "state",
-        "q",
         "limit",
         "cursor",
         "allow",
@@ -98,41 +188,15 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
         "file",
         "names",
     ];
-    let set: Vec<String> = STEERING.iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| format!("{k}={v}"))).collect();
-    if !set.is_empty() {
-        line.push_str(&format!(" ({})", set.join(" ")));
+    let mut set: Vec<String> = STEERING.iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| format!("{k}={v}"))).collect();
+    if let Some(q) = a["q"].as_str() {
+        set.push(format!("q of {} characters", q.chars().count()));
     }
-    let ms = started.elapsed().as_millis();
-    if this.canceled() {
-        crate::log::info("mcp", &format!("{line} canceled by the client after {ms}ms"));
-    } else if out["isError"] == true {
-        let e = out["content"][0]["text"].as_str().unwrap_or("");
-        let e: String = e.chars().take(300).collect();
-        crate::log::warn("mcp", &format!("{line} failed in {ms}ms: {e}"));
+    if set.is_empty() {
+        String::new()
     } else {
-        // The first block is the result's JSON; its few fields that say how
-        // the call went.
-        let v: Value = out["content"][0]["text"].as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null);
-        const OUTCOME: &[&str] = &[
-            "id",
-            "outcome",
-            "failed",
-            "finished",
-            "started",
-            "queued",
-            "turnsEnded",
-            "state",
-            "rest",
-            "acked",
-            "already",
-            "nextCursor",
-            "scheduled",
-            "n",
-        ];
-        let got: Vec<String> = OUTCOME.iter().filter_map(|k| v.get(*k).filter(|v| !v.is_null()).map(|v| format!("{k}={v}"))).collect();
-        crate::log::info("mcp", &format!("{line} in {ms}ms: {}", if got.is_empty() { "ok".to_string() } else { got.join(" ") }));
+        format!(" ({})", set.join(" "))
     }
-    out
 }
 
 fn failure(caller: &str, text: String) -> Value {
@@ -180,7 +244,8 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
         a
     };
     if let Err(e) = arguments_fit(name, a, agents::is_persons_chat(caller)) {
-        return failure(caller, e);
+        let _ = this.misfit.set(e.logged);
+        return failure(caller, e.told);
     }
     let key = a["requestKey"].as_str().filter(|k| !k.is_empty() && KEYED.contains(&name));
     let Some(key) = key else { return act(caller, name, a, this) };
@@ -376,16 +441,21 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         },
         None => id.to_owned(),
     };
+    // serde quotes the value it stopped at.
+    let unread = |e: serde_json::Error| {
+        let _ = this.misfit.set("arguments that do not read".into());
+        format!("bad arguments: {e}")
+    };
     let out: Result<Value, String> = match name {
         "luna_session_list" => serde_json::from_value::<agents::SessionQuery>(a.clone())
-            .map_err(|e| format!("bad arguments: {e}"))
+            .map_err(unread)
             .and_then(|q| agents::session_list(caller, &q))
             .map(|p| json!(p)),
         "luna_session_get" => agents::scope_all(caller, scope)
             .and_then(|all| agents::session_get(caller, &id, all, &strings(&a["include"])))
             .map(|s| json!(s)),
         "luna_session_spawn" => folder_arg(a)
-            .and_then(|_| serde_json::from_value::<agents::SpawnParams>(a.clone()).map_err(|e| format!("bad arguments: {e}")))
+            .and_then(|_| serde_json::from_value::<agents::SpawnParams>(a.clone()).map_err(unread))
             .and_then(|p| agents::spawn_asking(caller, p, &|| this.canceled()))
             .map(|s| json!(s)),
         // Admitted for the whole send, the turn it starts included: a
@@ -748,6 +818,122 @@ mod tests {
 
     fn slot(caller: &str, key: &str) -> (String, String, String) {
         (caller.to_string(), "luna_session_send".to_string(), key.to_string())
+    }
+
+    /// What a session asks stays out of the log when an answer to it is refused,
+    /// and the caller is told as ever, the ask's words included.
+    #[test]
+    fn an_answers_refusal_keeps_the_ask_out_of_the_log() {
+        use crate::provider::Provider;
+        let run = crate::secret::random_hex(6);
+        let (chat, id, words) = (format!("ask-chat-{run}"), format!("ask-log-{run}"), format!("sweep-{run}"));
+        agents::register(&chat, Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({}));
+        agents::register(&id, Provider::Claude, "C:/p", "C:/acc/one", Some(&chat), false, json!({ "background": true }));
+        crate::background::take_up_for_test(&id, "C:/p", 1, &[], None);
+        crate::background::set_running_for_test(&id);
+        for _ in 0..2 {
+            crate::background::hold_permission_for_test(&id, json!({ "command": format!("{words} --all") }));
+        }
+        let answer = json!({ "name": "luna_session_answer", "arguments": { "id": id, "allow": false } });
+        let out = call(&chat, &answer, &Call::new());
+        let told = out["content"][0]["text"].as_str().unwrap();
+        assert!(out["isError"] == true && told.contains(&words), "{told}");
+        let lines = agents::test_support::logged(&run);
+        assert!(lines.iter().any(|l| l.contains("luna_session_answer") && l.contains("its caller was told how")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains(&words)), "{lines:?}");
+        assert_eq!(why_failed("luna_session_send", &"e".repeat(400)).len(), 300);
+        // One that quotes nothing of it is what a fault is found by.
+        let gone = json!({ "name": "luna_session_answer", "arguments": { "id": id, "allow": false, "askId": "a-gone" } });
+        let out = call(&chat, &gone, &Call::new());
+        let told = out["content"][0]["text"].as_str().unwrap();
+        assert!(told.contains("a-gone"), "{told}");
+        assert!(agents::test_support::logged(&run).iter().any(|l| l.ends_with(told)), "{told}");
+        crate::background::gone_for_test(&id);
+        agents::forget(&id);
+        agents::forget(&chat);
+    }
+
+    /// What a call searches for may be a prompt's words: its line says how long it
+    /// is, and names what steers the call as ever.
+    #[test]
+    fn a_calls_line_has_no_word_of_what_it_searches_for() {
+        let line = steering(&json!({ "q": "the words of a prompt", "limit": 5, "scope": "all" }));
+        assert_eq!(line, " (scope=\"all\" limit=5 q of 21 characters)");
+        assert_eq!(steering(&json!({ "prompt": "the words of a prompt" })), "");
+        assert_eq!(steering(&Value::Null), "");
+    }
+
+    /// A wait tells its caller why a turn failed in the CLI's own words, and the
+    /// log what kind of failure it was.
+    #[test]
+    fn a_wait_on_a_failed_turn_logs_its_kind_and_not_its_words() {
+        let run = crate::secret::random_hex(6);
+        let (chat, helper, words) = (format!("wf-{run}"), format!("wf-{run}-helper"), format!("words of plan {run}-plan"));
+        agents::register(&chat, crate::provider::Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({}));
+        agents::register(
+            &helper,
+            crate::provider::Provider::Claude,
+            "C:/p",
+            "C:/acc/one",
+            Some(&chat),
+            false,
+            json!({ "background": true }),
+        );
+        // Its caller is there to be told.
+        crate::background::idle_for_test(&chat, crate::provider::Provider::Claude, 1, false);
+        crate::background::failed_for_test(&helper, &words, "a result that says it failed: error_during_execution");
+        let asked = json!({ "name": "luna_session_wait", "arguments": { "id": helper, "afterTurn": 0, "timeoutSec": 5 } });
+        let out = call(&chat, &asked, &Call::new());
+        let told = out["content"][0]["text"].as_str().unwrap();
+        assert!(told.contains(&words), "{told}");
+        let lines = agents::test_support::logged(&helper);
+        let line = lines.iter().find(|l| l.contains("luna_session_wait")).unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(line.contains("failed=\"a result that says it failed: error_during_execution\""), "{line}");
+        assert_eq!(agents::test_support::logged(&words), Vec::<String>::new());
+        crate::background::remove(&chat);
+        crate::background::remove(&helper);
+        agents::forget(&helper);
+        agents::forget(&chat);
+    }
+
+    /// Whatever a result holds under a name the log prints, no text goes there.
+    #[test]
+    fn a_results_field_is_logged_only_where_it_is_no_text() {
+        for (v, said) in [
+            (json!(3), "3"),
+            (json!(true), "true"),
+            (json!("turn_done"), "\"turn_done\""),
+            (json!(["b1-2", "b3"]), "[\"b1-2\",\"b3\"]"),
+            (json!("a plan"), "(8 characters)"),
+            (json!(["b1", "a plan"]), "(15 characters)"),
+            (json!({ "id": 1 }), "(8 characters)"),
+        ] {
+            assert_eq!(outcome_said(&v), said);
+        }
+    }
+
+    /// A call that does not fit has none of what it was given in the log, where
+    /// a prompt may have been put in any place: the argument and what is wrong
+    /// with it. Its caller is told as ever.
+    #[test]
+    fn a_call_that_does_not_fit_is_logged_without_a_word_of_it() {
+        let run = crate::secret::random_hex(6);
+        let (chat, words) = (format!("fit-{run}"), format!("sweep the {run}-words"));
+        agents::register(&chat, crate::provider::Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({}));
+        for (tool, arguments, wrong) in [
+            ("luna_session_spawn", json!({ "prompt": "x", "provider": words }), "`provider` is none of the values it takes"),
+            ("luna_session_spawn", json!({ "prompt": "x", words.as_str(): 1 }), "an argument it does not have"),
+            ("luna_session_spawn", json!({ "prompt": "x", "tools": words, "model": words }), "`tools` takes true or false"),
+            ("luna_session_get", json!({ "id": words }), "an id no session can have"),
+            (words.as_str(), json!({}), "unknown tool"),
+        ] {
+            let out = call(&chat, &json!({ "name": tool, "arguments": arguments }), &Call::new());
+            assert!(out["isError"] == true, "{tool} {arguments}: {out}");
+            let lines = agents::test_support::logged(&chat);
+            assert!(lines.last().unwrap().ends_with(wrong), "{wrong}: {lines:?}");
+        }
+        assert_eq!(agents::test_support::logged(&format!("{run}-words")), Vec::<String>::new());
+        agents::forget(&chat);
     }
 
     /// A folder that is not an absolute plain path, each of them a spelling a

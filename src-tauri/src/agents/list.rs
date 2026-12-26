@@ -758,7 +758,7 @@ mod tests {
         let ids: Vec<String> = (0..120).map(|n| format!("big-{n:03}")).collect();
         for id in &ids {
             register_one(id, Some("big-me"));
-            crate::agents::registry::set_name(id, &"\u{e9}\"\\".repeat(80));
+            crate::agents::registry::set_name(id, &"\u{e9}\"\\".repeat(80), true);
         }
         let (mut got, mut cursor, mut pages) = (Vec::new(), None, 0);
         loop {

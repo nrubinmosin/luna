@@ -73,6 +73,7 @@ pub use host::{
     Answer, FILE_MAX, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox,
 };
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
+pub use kit::text::unsafe_text;
 #[cfg(feature = "shots")]
 pub use shots::{bench, load, run as shots};
 pub use term::SessionSpec;

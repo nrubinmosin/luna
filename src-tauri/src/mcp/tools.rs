@@ -532,13 +532,13 @@ mod tests {
         }
         // An argument's error names the lead's arguments and values, and a
         // scope it is not offered is to be left out; a chat's names them all.
-        let e = arguments_fit("luna_session_list", &json!({ "bogus": 1 }), false).unwrap_err();
+        let e = arguments_fit("luna_session_list", &json!({ "bogus": 1 }), false).unwrap_err().told;
         assert!(e.contains("it takes: ") && !e.contains("scope"), "{e}");
-        assert!(arguments_fit("luna_session_list", &json!({ "bogus": 1 }), true).unwrap_err().contains("scope"));
-        let e = arguments_fit("luna_session_list", &json!({ "scope": "everyone" }), false).unwrap_err();
+        assert!(arguments_fit("luna_session_list", &json!({ "bogus": 1 }), true).unwrap_err().told.contains("scope"));
+        let e = arguments_fit("luna_session_list", &json!({ "scope": "everyone" }), false).unwrap_err().told;
         assert!(e.contains("leave it out") && !e.contains("all"), "{e}");
-        assert!(arguments_fit("luna_session_list", &json!({ "scope": "everyone" }), true).unwrap_err().contains("mine, all"));
-        let e = arguments_fit("luna_guide_get", &json!({ "topic": "weather" }), false).unwrap_err();
+        assert!(arguments_fit("luna_session_list", &json!({ "scope": "everyone" }), true).unwrap_err().told.contains("mine, all"));
+        let e = arguments_fit("luna_guide_get", &json!({ "topic": "weather" }), false).unwrap_err().told;
         assert!(e.contains("luna_run_list") && !lead_names(&e), "{e}");
         // The check is the same for both: a scope it says is passed on to be
         // refused (or not) by the tool, as is a tool it is not offered.

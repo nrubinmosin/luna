@@ -10,7 +10,7 @@ use crate::account_hooks::{CLAUDE_EVENTS, CODEX_EVENTS, Effects, HookFile, Place
 use crate::accounts::Identity;
 use crate::dialogs::keys::Keys;
 use crate::host::Attachment;
-use crate::kit::text::{SPACES, show, visible};
+use crate::kit::text::{SPACES, show, show_to, visible};
 use crate::kit::{End, Tone, end_seen};
 use crate::line_diff;
 use crate::panels::{Provider, ask, cmd};
@@ -282,18 +282,23 @@ const BLANKS: usize = 3;
 /// What a tab is drawn as.
 const TAB: usize = 4;
 
-/// A line of a script as it is, but for what shows as nothing. A tab is
-/// drawn as the room it takes, and a long gap as what it is made of.
+/// A line of a script as it is, but for what shows as nothing. A tab that
+/// indents the line is drawn as the room it takes; one further on is spelled
+/// out, as spaces there may be another word or pattern. A long gap is said as
+/// what it is made of.
 fn script_line(line: &str) -> String {
     let mut out = String::new();
     let mut rest = line;
     while !rest.is_empty() {
-        let (text, gap) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
-        out.push_str(&show(text));
+        let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+        out.push_str(&show_to(rest, end));
+        let gap = &rest[end..];
         let (gap, after) = gap.split_at(gap.find(|c| !matches!(c, ' ' | '\t')).unwrap_or(gap.len()));
         let tabs = gap.matches('\t').count();
         let spaces = gap.len() - tabs;
+        let indents = rest.len() == line.len() && end == 0;
         match spaces + tabs * TAB {
+            wide if wide <= SPACES && tabs > 0 && !indents => out.push_str(&show(gap)),
             wide if wide <= SPACES => out.extend(std::iter::repeat_n(' ', wide)),
             _ if tabs == 0 => out.push_str(&format!("[{spaces} spaces]")),
             _ if spaces == 0 => out.push_str(&format!("[{tabs} tabs]")),
@@ -2002,7 +2007,7 @@ mod tests {
         let plain = |text: &str| script_lines(None, text);
         assert_eq!(plain("a\n\tb\u{202e}\n"), [block(Side::Both, "1\n2", "a\n    b\\u{202e}")]);
         assert_eq!(plain("a\r\nb\r\n"), [block(Side::Both, "1\n2", "a\nb")], "Windows' line ends");
-        assert_eq!(plain("a\r\nb\n"), [block(Side::Both, "1\n2", "a\\r\nb")], "one that stands out");
+        assert_eq!(plain("a\r\nb\n"), [block(Side::Both, "1\n2", "a\\u{d}\nb")], "one that stands out");
         assert_eq!(
             script_lines(Some("one\ntwo\nthree\nfour\n"), "one\n2\nthree\nand\nfour\n"),
             [
@@ -2027,6 +2032,13 @@ mod tests {
         assert_eq!(plain(&format!("a{}b", "\t".repeat(90)))[0].text, "a[90 tabs]b");
         assert_eq!(plain(&format!("a{}b", " \t".repeat(90)))[0].text, "a[90 tabs and 90 spaces]b");
         assert_eq!(plain(&format!("a{}b", " ".repeat(90)))[0].text, "a[90 spaces]b");
+        // A tab that is no indentation is not drawn as the spaces it is not.
+        assert_eq!(plain("\t\tif grep -q 'a\tb' x;\t# c\t")[0].text, "        if grep -q 'a\\u{9}b' x;\\u{9}# c\\u{9}");
+        assert_eq!(plain("a \t b")[0].text, "a \\u{9} b");
+        assert_ne!(plain("'a\tb'"), plain("'a    b'"));
+        for typed in ["[90 spaces]", "[90 tabs]", "[90 tabs and 90 spaces]"] {
+            assert_eq!(plain(&format!("a{typed}b"))[0].text, format!("a{}b", typed.replace('[', "\\u{5b}")), "a script's own words");
+        }
         // As many lines as a script can have, all of them others.
         let lines = |word: &str| format!("{word}\n").repeat(crate::shared_hooks::MAX_SCRIPT / 2);
         assert_eq!(script_lines(Some(&lines("a")), &lines("b")).len(), 2);

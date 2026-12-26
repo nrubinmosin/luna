@@ -473,11 +473,12 @@ pub fn parents() -> Option<Vec<(u32, u32)>> {
 fn members(job: &Job) -> Option<Vec<u32>> {
     let mut cap: usize = 256;
     loop {
-        // Header (two u32) followed by `cap` usize pids.
+        // Header (two u32) followed by `cap` usize pids: usizes, for the
+        // struct's alignment.
         let bytes = size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + cap * size_of::<usize>();
-        let mut buf = vec![0u8; bytes];
-        // SAFETY: the buffer is at least a header long and outlives the call;
-        // the header is read only after the call filled it.
+        let mut buf = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        // SAFETY: the buffer is at least a header long, aligned for it, and
+        // outlives the call; the header is read only after the call filled it.
         let (ok, assigned, listed) = unsafe {
             let r = QueryInformationJobObject(Some(job.0), JobObjectBasicProcessIdList, buf.as_mut_ptr() as *mut _, bytes as u32, None);
             let head = &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST);

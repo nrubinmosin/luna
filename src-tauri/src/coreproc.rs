@@ -173,37 +173,67 @@ pub fn stop_from_args() -> bool {
 /// `--stop-core`'s exit code where a core still runs (windows/hooks.nsh).
 const STILL_RUNNING: i32 = 3;
 
+/// Why `hold_data_dir` left the data folder alone.
+#[derive(Debug)]
+enum Unheld {
+    /// `core/` or the lock file in it is not to be had.
+    Folder(io::Error),
+    /// Another core has the lock.
+    Taken(std::fs::TryLockError),
+}
+
+/// The core's folder, as `prepare` makes it, and `core.lock` in it, held for
+/// as long as the file is open: a second core started meanwhile finds it taken
+/// and leaves the first one be. The pass over the data folder (`protect`) is
+/// the holder's alone, as it keeps each folder it is in from being renamed,
+/// which the holder does to put a CLI's new version in place (cli.rs).
+/// Only where `core/` or the lock file is not to be had does it come before
+/// the lock: one that belongs to another user is refused until the pass has
+/// taken it over, and nobody could have started a core on it.
+fn hold_data_dir(prepare: impl Fn() -> io::Result<PathBuf>, protect: impl Fn()) -> Result<(PathBuf, std::fs::File), Unheld> {
+    // Owner-only: off Windows the core's socket is in it, and the folder's
+    // mode is what keeps other users from reaching it.
+    let open = || {
+        let dir = prepare()?;
+        let lock = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("core.lock"))?;
+        Ok((dir, lock))
+    };
+    let (_, lock) = open()
+        .or_else(|_: io::Error| {
+            protect();
+            open()
+        })
+        .map_err(Unheld::Folder)?;
+    lock.try_lock().map_err(Unheld::Taken)?;
+    protect();
+    // The pass leaves it the data folder's access, which may be others' too
+    // where the pass failed.
+    let dir = prepare().map_err(Unheld::Folder)?;
+    Ok((dir, lock))
+}
+
 fn run(probe: bool) {
     // Before the first line this process logs.
     crate::log::start_queue();
-    // Before anything is written there. A failure is logged and shown in
-    // Settings' checks; the token folders below are made private regardless.
-    let _ = crate::paths::protect_data_dir();
-    // Owner-only: off Windows the core's socket is in it, and the folder's
-    // mode is what keeps other users from reaching it.
-    let dir = match ipc::prepare_core_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            crate::log::error("core", &format!("cannot create {}: {e}", ipc::core_dir().display()));
+    // A failed pass over the data folder is logged and shown in Settings'
+    // checks; the token folders are made private regardless.
+    let (dir, _lock) = match hold_data_dir(ipc::make_core_dir, || drop(crate::paths::protect_data_dir())) {
+        Ok(held) => held,
+        Err(Unheld::Folder(e)) => {
+            crate::log::error("core", &format!("cannot prepare {}: {e}", ipc::core_dir().display()));
+            return;
+        }
+        Err(Unheld::Taken(_error)) => {
+            #[cfg(target_os = "linux")]
+            if !probe && crate::core_volume::root().is_some() && matches!(_error, std::fs::TryLockError::WouldBlock) {
+                // Let this relay wait for the winner's discovery. Only the
+                // singleton owner applies a seed or starts services.
+                let _ = crate::environments::seed::before_restore(false, &mut None);
+            }
+            crate::log::info("core", "another core already runs for this data dir");
             return;
         }
     };
-    // Held for the life of the process; a second core started meanwhile finds
-    // it taken and leaves the first one be.
-    let Ok(lock) = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("core.lock")) else {
-        crate::log::error("core", "cannot open core.lock");
-        return;
-    };
-    if let Err(_error) = lock.try_lock() {
-        #[cfg(target_os = "linux")]
-        if !probe && crate::core_volume::root().is_some() && matches!(_error, std::fs::TryLockError::WouldBlock) {
-            // Let this relay wait for the winner's discovery. Only the
-            // singleton owner applies a seed or starts services.
-            let _ = crate::environments::seed::before_restore(false, &mut None);
-        }
-        crate::log::info("core", "another core already runs for this data dir");
-        return;
-    }
 
     #[cfg(target_os = "linux")]
     let mut retired = None;
@@ -1226,7 +1256,8 @@ mod tests {
         own.write("{}");
         settings_read_late();
         let until = Instant::now() + Duration::from_secs(20);
-        while resume_waits(id) && Instant::now() < until {
+        // It waits no more once the turn has begun, which counts as it ends.
+        while (resume_waits(id) || turns_for_test(id) < 5) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!resume_waits(id));
@@ -1281,6 +1312,50 @@ mod tests {
             assert!(at >= from, "{step} comes too early");
             from = at;
         }
+    }
+
+    /// The pass over the data folder is the lock holder's: a second core at its
+    /// start would hold a folder the first one renames.
+    #[test]
+    fn only_the_core_with_the_lock_goes_over_the_data_folder() {
+        let dir = std::env::temp_dir().join(format!("luna-core-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let taken = || std::fs::File::options().write(true).open(dir.join("core.lock")).unwrap().try_lock().is_err();
+        let passes = std::cell::RefCell::new(Vec::new());
+        let start = || hold_data_dir(|| Ok(dir.clone()), || passes.borrow_mut().push(taken()));
+
+        let first = start().unwrap();
+        assert_eq!(*passes.borrow(), [true], "one pass, with the lock held");
+        assert!(matches!(start(), Err(Unheld::Taken(std::fs::TryLockError::WouldBlock))));
+        assert_eq!(passes.borrow().len(), 1, "none by a core that leaves");
+        drop(first);
+        assert!(start().is_ok());
+        assert_eq!(*passes.borrow(), [true, true]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `core/` that is refused until the pass took it over: the core starts.
+    #[test]
+    fn a_core_folder_the_pass_sets_right_keeps_no_core_from_starting() {
+        let dir = std::env::temp_dir().join(format!("luna-core-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let passes = std::cell::Cell::new(0);
+        let refused_until = |at: u32| {
+            passes.set(0);
+            let passes = &passes;
+            let dir = &dir;
+            hold_data_dir(
+                move || if passes.get() < at { Err(io::Error::other("it belongs to someone else")) } else { Ok(dir.clone()) },
+                || passes.set(passes.get() + 1),
+            )
+        };
+        assert!(refused_until(1).is_ok());
+        assert_eq!(passes.get(), 2, "once to open it, once with the lock");
+        assert!(matches!(refused_until(9), Err(Unheld::Folder(_))));
+        assert_eq!(passes.get(), 1, "one that stays refused is tried once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A window's queue is full past its bytes as well as past its frames;

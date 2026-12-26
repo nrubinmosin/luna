@@ -237,8 +237,8 @@ pub(crate) fn claude_instructions_dir(chat_id: &str, text: Option<&str>) -> Resu
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(None);
     };
-    // `hooks/` made owner-only first, if this is what makes it: the settings
-    // files beside this folder carry the hub's secret.
+    // `hooks/` made owner-only first, if this is what makes it: the role
+    // texts and the `constraints` in here are for the person alone.
     let hooks = dir.parent().map_or(Ok(()), crate::secret::private_dir);
     let written = hooks
         .and_then(|()| std::fs::create_dir_all(&dir))

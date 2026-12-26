@@ -368,6 +368,8 @@ pub(crate) fn preferences(workspace: &Entity<Workspace>, cx: &App) -> Entity<Wor
 
 struct DeletingChat {
     name: String,
+    /// `Chat::given_name`.
+    given: bool,
     board: usize,
     core: Option<CoreId>,
     epoch: u64,
@@ -864,7 +866,7 @@ impl Workspace {
         let write = match self.state.move_codex_bypass() {
             Some(moved) => {
                 for (id, name) in moved {
-                    log::warn!("{}", WindowState::codex_bypass_moved_line(&id, &name));
+                    log::warn!("{}", WindowState::codex_bypass_moved_line(&id, name.as_deref()));
                 }
                 true
             }
@@ -2556,6 +2558,7 @@ impl Workspace {
         let chat = self.state.find(id).ok_or("This chat is no longer listed.")?;
         let deleting = DeletingChat {
             name: chat.name.clone(),
+            given: chat.given_name().is_some(),
             board: chat.board,
             core: self.running_core(cx),
             epoch: self.core.read(cx).epoch(),
@@ -2973,7 +2976,8 @@ impl Workspace {
     }
 
     /// Tells the core every chat's name and board (`chat_names`), as the
-    /// page's bridge did, for list names and group filters. Only what differs from the last told, and
+    /// page's bridge did, for list names and group filters, and whose name the
+    /// person gave (`Chat::given_name`), as the log takes no other. Only what differs from the last told, and
     /// once the list has come: the names sent replace the core's, and an
     /// empty list sent before it would take every name away. One the core
     /// did not take is told at the next change, or to the next core.
@@ -2987,7 +2991,10 @@ impl Workspace {
             names.insert(id.clone(), json!(chat.name));
             groups.insert(id.clone(), json!(chat.board));
         }
-        let args = json!({ "names": names, "groups": groups });
+        let listed = self.state.chats().filter(|c| c.given_name().is_some()).map(|c| c.id.as_str());
+        let mut given: Vec<&str> = listed.chain(self.deleting.iter().filter(|(_, c)| c.given).map(|(id, _)| id.as_str())).collect();
+        given.sort_unstable();
+        let args = json!({ "names": names, "groups": groups, "given": given });
         let key = args.to_string();
         if self.names_told.as_ref() == Some(&key) {
             return;

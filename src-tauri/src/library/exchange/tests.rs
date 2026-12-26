@@ -1098,7 +1098,24 @@ fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
     }
     assert_eq!(pages, r.text);
     assert!(pages.contains("old") && pages.contains("new"));
-    for c in ['\u{ad}', '\u{200b}', '\u{2060}', '\u{feff}', '\u{e0001}', '\u{e007f}', '\u{fe00}', '\u{e01ef}', '\u{202e}', '\r'] {
+    for c in [
+        '\u{115f}',
+        '\u{1160}',
+        '\u{2800}',
+        '\u{3164}',
+        '\u{ffa0}',
+        '\u{301}',
+        '\u{ad}',
+        '\u{200b}',
+        '\u{2060}',
+        '\u{feff}',
+        '\u{e0001}',
+        '\u{e007f}',
+        '\u{fe00}',
+        '\u{e01ef}',
+        '\u{202e}',
+        '\r',
+    ] {
         assert!(!escaped(&c.to_string()).contains(c));
         assert!(!legible(&format!("C:\\a{c}b")).contains(c));
     }

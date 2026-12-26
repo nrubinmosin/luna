@@ -138,7 +138,7 @@ A structured refusal stays on the version's canary watch as evidence.
 The canary returns the watch if the refusal explains the exit. A later,
 distinct crash can still count against that CLI version.
 A silent crash after a refusal is attributed to the refusal. For helpers,
-stderr received before the structured refusal is kept in the logs and
+stderr received before the structured refusal is kept in the helper's record and
 excluded from that exit decision.
 
 ## Limits

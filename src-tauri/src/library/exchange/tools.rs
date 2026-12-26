@@ -281,7 +281,7 @@ pub(crate) fn propose(caller: &str, args: &Value) -> std::result::Result<Value, 
     if why.chars().count() > 500 {
         return Err("`why` takes at most 500 characters".into());
     }
-    let proposal = Proposal { session: caller.into(), label: crate::agents::label(caller).chars().take(120).collect(), why: why.into() };
+    let proposal = Proposal { session: caller.into(), label: crate::agents::shown(caller).chars().take(120).collect(), why: why.into() };
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
         let result = {

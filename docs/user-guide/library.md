@@ -720,7 +720,8 @@ only the line endings changed, a line says so.
 
 The script's lines are numbered. Where a line has no number, the one above goes
 on. Long gaps are counted instead of drawn, such as `[120 spaces]` or
-`13 blank lines`, so that nothing can hide behind them.
+`13 blank lines`, so that nothing can hide behind them. A tab that is not a
+line's indentation shows as `\u{9}`: spaces there may mean something else.
 
 If something changes in your accounts while you read, Luna refuses the yes and
 asks you to look again.

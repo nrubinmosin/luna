@@ -54,11 +54,28 @@ pub struct Call {
     undo: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The Luna id a CLI id resolved to, for the log after the call ends.
     resolved: OnceLock<String>,
+    /// What is wrong with its arguments, for the log: by their names, where
+    /// what its caller is told quotes a value.
+    misfit: OnceLock<String>,
+    /// What kind of failure the turn it tells of stopped on, for the log: its
+    /// caller is told the CLI's own words.
+    failed: OnceLock<String>,
 }
 
 impl Call {
     pub(crate) fn new() -> Call {
-        Call { state: AtomicU8::new(RUNNING), undo: Mutex::new(None), resolved: Default::default() }
+        Call {
+            state: AtomicU8::new(RUNNING),
+            undo: Mutex::new(None),
+            resolved: Default::default(),
+            misfit: Default::default(),
+            failed: Default::default(),
+        }
+    }
+
+    /// What the log has for the `failed` of this call's answer.
+    pub(crate) fn failed_as(&self, kind: String) {
+        let _ = self.failed.set(kind);
     }
 
     pub fn canceled(&self) -> bool {

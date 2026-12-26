@@ -3715,7 +3715,7 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
         host.answer(
             cmd::BACKGROUND_PROMOTE,
             json!({ "id": "h-done", "provider": "codex", "accountPath": "C:\\accounts\\openai\\personal", "folder": "C:\\work\\parser", "worktreePath": null,
-                    "sessionId": "s-1", "name": "write-tests", "settings": { "model": "gpt-6-mini", "approval": "never" }, "tools": true }),
+                    "sessionId": "s-1", "name": "write-tests", "nameGiven": true, "settings": { "model": "gpt-6-mini", "approval": "never" }, "tools": true }),
         );
         host.answer(cmd::BACKGROUND_PROMOTED, json!(true));
     });
@@ -3731,7 +3731,7 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
     let state = d.state();
     let chat = state.find("h-done").expect("a row with the helper's own id").clone();
     assert_eq!((chat.provider, chat.account.as_str()), (Provider::Codex, "personal"));
-    assert_eq!(chat.name, "write-tests");
+    assert_eq!(chat.given_name(), Some("write-tests"));
     assert_eq!(chat.session_id.as_deref(), Some("s-1"));
     assert!(chat.tools);
     // What it ran with: no sandbox named, so none is passed.
@@ -3761,7 +3761,8 @@ fn an_opening_begun_before_the_freeze_is_rolled_back_and_waited_for(cx: &mut Tes
     d.settle();
     d.drive("helpers", "open h-done");
     d.drive("helpers", "yes");
-    assert!(d.state().find("h-done").is_some(), "listed while the core settles it");
+    let listed = d.state().find("h-done").cloned().expect("listed while the core settles it");
+    assert_eq!((listed.name.as_str(), listed.given_name()), ("write-tests", None), "nobody is said to have named it");
     d.models.workspace.update(d.cx, |w, cx| w.freeze(cx));
     let saved = Rc::new(RefCell::new(None));
     let told = saved.clone();

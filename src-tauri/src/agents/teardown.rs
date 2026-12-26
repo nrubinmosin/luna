@@ -6,7 +6,7 @@
 use crate::agents::ask::live;
 use crate::agents::notifier::system::skills_result;
 use crate::agents::read::{forget_transcript, transcript_path, transcripts};
-use crate::agents::registry::{authorize, descendants, label, named, persons_chat_in, reg, top_of, Known, Registry};
+use crate::agents::registry::{authorize, descendants, label, named, persons_chat_in, reg, shown, top_of, Known, Registry};
 use crate::agents::said::replies_since;
 use crate::throttle::now_ms;
 use serde::Serialize;
@@ -121,7 +121,7 @@ pub fn delete_by_user(id: &str, stop_working: bool, of_chat: Option<&str>) -> Re
     };
     if !stop_working {
         if let Some(what) = at_work(id) {
-            return Err(format!("{} is still working ({what}); not deleted", label(id)));
+            return Err(format!("{} is still working ({what}); not deleted", shown(id)));
         }
     }
     remove(id, known, &claim)?;

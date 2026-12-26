@@ -42,6 +42,11 @@ fn mount(file: &File) -> io::Result<u64> {
     Ok(stat.stx_mnt_id)
 }
 
+/// For the access lists of a tree, each set on a handle of the thing itself
+/// (secret.rs `acl::protect_tree`).
+#[cfg(windows)]
+pub(crate) use sys::{kind, open_itself, open_listed};
+
 fn settings_temp(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .and_then(|s| s.strip_prefix('.'))
@@ -147,6 +152,13 @@ impl Dir {
         let dir = Self::open_followed(path)?;
         sys::viewer_volume(&dir.file)?;
         Ok(dir)
+    }
+
+    /// The handle, for the access lists of what is in the folder
+    /// (secret.rs `acl::Tree`).
+    #[cfg(windows)]
+    pub(crate) fn handle(&self) -> &File {
+        &self.file
     }
 
     #[cfg(windows)]
@@ -688,7 +700,7 @@ mod sys {
         }
     }
 
-    fn attributes(file: &File) -> io::Result<u32> {
+    fn tag_info(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
         let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
         // SAFETY: the File's handle, open through the call; the buffer is of the size passed.
         unsafe {
@@ -700,7 +712,11 @@ mod sys {
             )
         }
         .map_err(win)?;
-        Ok(tag.FileAttributes)
+        Ok(tag)
+    }
+
+    fn attributes(file: &File) -> io::Result<u32> {
+        Ok(tag_info(file)?.FileAttributes)
     }
 
     /// A folder and no reparse point of any kind, by the handle's word.
@@ -744,6 +760,58 @@ mod sys {
 
     pub fn device(file: &File) -> io::Result<u64> {
         Ok(id_info(file)?.VolumeSerialNumber)
+    }
+
+    /// What is at `name` in the folder `parent` is open on, whatever it is, as
+    /// itself; with an empty name that folder once more. For a look at it
+    /// and its access list alone, with just the `access` asked for: not even
+    /// the `SYNCHRONIZE` every Win32 open adds, which an access list may keep
+    /// from its own owner. So nothing is read or written through it, and it
+    /// is in nobody's way: without a right to the content, what others have
+    /// open there and how they share it does not matter.
+    pub fn open_itself(parent: &File, name: &[u16], access: u32) -> io::Result<File> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        create(parent, name, access, share, FILE_OPEN, FILE_OPEN_REPARSE_POINT, None)
+    }
+
+    /// The names in the folder at `name` (as `open_itself` finds it), and the
+    /// folder open to reach them by. Refused where a link is there. While it
+    /// is open so with `pin`, nobody can rename, move or delete it, and one
+    /// somebody is about to is refused (`ERROR_SHARING_VIOLATION`); without,
+    /// what is reached is what it held, wherever it has gone meanwhile.
+    pub fn open_listed(parent: &File, name: &[u16], pin: bool) -> io::Result<(File, Vec<Vec<u16>>)> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let dir = create(
+            parent,
+            name,
+            FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+            if pin { share } else { share | FILE_SHARE_DELETE },
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+        )?;
+        if kind(&dir)? != super::EntryKind::Directory {
+            return Err(io::Error::other("a link or junction where a folder was"));
+        }
+        let names = list(&dir)?.into_iter().map(|(name, _)| name).collect();
+        Ok((dir, names))
+    }
+
+    /// What `file` is open on, by its handle's word: a link where std counts
+    /// it one, a reparse point that stands for another name (a symlink, a
+    /// junction). Any other (a cloud file's placeholder) is the file or folder
+    /// it is.
+    pub fn kind(file: &File) -> io::Result<super::EntryKind> {
+        use super::EntryKind;
+        const NAME_SURROGATE: u32 = 0x2000_0000;
+        let tag = tag_info(file)?;
+        Ok(if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
+            EntryKind::Link
+        } else if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        })
     }
 
     /// `name` in the folder `parent` is open on, opened or made by

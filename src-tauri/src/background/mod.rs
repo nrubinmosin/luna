@@ -131,6 +131,10 @@ struct Entry {
     calls: VecDeque<(String, crate::agents::AskSource)>,
     /// The CLI could not run or quit on an error before saying anything.
     error: Option<String>,
+    /// The `error` that is its CLI's own text, and what kind of failure that
+    /// was, which is all Luna's log says of it (`run::log_failed_end`). Of an
+    /// `error` put in its place since, it says nothing.
+    cli_error: Option<(String, String)>,
     /// Its last turn was stopped by the core going, not ended by the CLI:
     /// what the caller is told of it says so.
     cut_short: bool,
@@ -583,7 +587,12 @@ fn keep_unrecorded_ends(ids: &[String], wait: std::time::Duration) {
         run.subagents.clear();
         crate::log::info(
             "background",
-            &format!("{}: its turn's end went unrecorded as the core left; kept as lost: {}", crate::agents::label(&id), names.join("; ")),
+            // Counted: their descriptions are the model's words.
+            &format!(
+                "{}: its turn's end went unrecorded as the core left; {} background subagent(s) kept as lost",
+                crate::agents::label(&id),
+                names.len()
+            ),
         );
         let turn = e.turns_ended + 1;
         record_loss(&mut e.observed, turn, StopCause::Ceiling, Some(LostBy::Stopped), names, callers);
@@ -1092,11 +1101,12 @@ mod tests {
     #[test]
     fn a_turn_stopped_as_the_core_leaves_keeps_its_unfinished_subagents() {
         let (id, other) = ("unrecorded", "unrecorded-other");
+        let slice = format!("Implement slice {}", crate::secret::random_hex(6));
         for h in [id, other] {
             lock().entries.insert(h.into(), entry(Provider::Claude));
             lock().entries.get_mut(h).unwrap().run = Some(Run::claimed(None, 0));
             let started = serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "t1", "run_id": "r1",
-                "description": "Implement slice A", "is_backgrounded": true, "task_type": "local_agent" });
+                "description": slice, "is_backgrounded": true, "task_type": "local_agent" });
             claude_event_for_test(h, &started);
         }
         let at = std::time::Instant::now();
@@ -1104,10 +1114,8 @@ mod tests {
         assert!(at.elapsed() >= std::time::Duration::from_millis(200), "waited for its reader");
         let losses = |h: &str| lock().entries[h].observed.losses.clone();
         assert_eq!(losses(id).len(), 1);
-        assert_eq!(
-            (losses(id)[0].turn, losses(id)[0].by, losses(id)[0].names.clone()),
-            (1, Some(LostBy::Stopped), vec!["Implement slice A".to_string()])
-        );
+        assert_eq!((losses(id)[0].turn, losses(id)[0].by, losses(id)[0].names.clone()), (1, Some(LostBy::Stopped), vec![slice.clone()]));
+        assert_eq!(crate::agents::test_support::logged(&slice), Vec::<String>::new(), "the log counts them");
         assert!(losses(other).is_empty(), "not one this core stopped");
         // Its reader, late: the same turn, named once.
         turn_over(id, None);

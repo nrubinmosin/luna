@@ -394,7 +394,7 @@ pub fn dispatch_as(
         "background_transcript" => call!(res args, crate::background::background_transcript,
             id: String, since: Option<u64>, file: Option<String>),
         "chat_names" => call!(ok args, agents::chat_names,
-            names: HashMap<String, String>, groups: Option<HashMap<String, u32>>),
+            names: HashMap<String, String>, groups: Option<HashMap<String, u32>>, given: Option<std::collections::HashSet<String>>),
         "account_usage" => {
             let account_usage = |usage, sender, seq| agents::account_usage(usage, sender, seq, || open.load(Ordering::SeqCst));
             call!(ok args, account_usage, usage: HashMap<String, Value>, sender: Option<String>, seq: Option<u64>)

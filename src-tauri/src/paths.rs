@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::secret::acl::{self, Tree};
 use std::path::{Path, PathBuf};
 
 /// The folder Luna's data falls back to, in the user's local data folder or
@@ -304,7 +306,7 @@ fn scope(dir: &Path) -> Scope {
     };
     if local_dir().is_some_and(|l| same_dir(&l, dir)) {
         #[cfg(windows)]
-        if crate::secret::acl::private_directory(dir, true).unwrap_or(false)
+        if acl::private_directory(dir, true).unwrap_or(false)
             && std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| is_repair_backup(&e.file_name().to_string_lossy())))
         {
             return own("Windows permission repair backups are present".into());
@@ -361,10 +363,8 @@ fn is_repair_backup(name: &str) -> bool {
 
 /// Written in the data dir's `core/` once a full pass has verified every
 /// target, with the scope it was for; until then each start makes one.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn verified_marker() -> PathBuf {
-    data_dir().join("core").join("private-verified")
-}
+#[cfg(windows)]
+const VERIFIED_MARKER: &str = "private-verified";
 
 /// What the last `protect_data_dir` of this run came to: what it found odd,
 /// or why it failed.
@@ -379,23 +379,21 @@ static LAST_PROTECT: std::sync::Mutex<Option<Result<Vec<String>, String>>> = std
 /// history and replace the exe. The installer protects a folder before it
 /// puts anything in (windows/hooks.nsh); this is for a copy installed before
 /// that, and for whatever has changed since. Verified at every start, the
-/// pass made only where the walk finds something or `verified_marker` is
-/// missing (`make_private`). Run as the core starts,
-/// and from Settings' row. Elsewhere nothing to do: Unix has
+/// pass made only where the walk finds something or `VERIFIED_MARKER` is
+/// missing (`make_private`). Run as the core starts, by the one that holds
+/// `core.lock` (coreproc.rs `hold_data_dir`). Elsewhere nothing to do: Unix has
 /// `secret::private_dir`'s folders, and the data dir in the user's home.
 pub fn protect_data_dir() -> Result<(), String> {
     #[cfg(windows)]
     {
         let dir = data_dir();
-        let (targets, label) = match scope(&dir) {
-            Scope::Whole => (vec![dir.clone()], "whole".to_string()),
-            Scope::Own(items, why) => (items, format!("own: {why}")),
+        let (done, label) = match hold(&dir) {
+            Ok((held, scope)) => {
+                remove_handoff_drafts(&held, &dir);
+                pass_over(&held, &dir, scope, keeps_acls(&held))
+            }
+            Err(e) => (Err(format!("could not make {} private: {e}", dir.display())), String::new()),
         };
-        remove_handoff_drafts(&dir);
-        let done = make_private(&targets, &label, &verified_marker());
-        if done.is_ok() && label == "whole" {
-            remove_template_marker(&dir);
-        }
         let exposed = provider_storage_problems(&dir);
         let done = if exposed.is_empty() {
             done
@@ -435,12 +433,71 @@ pub fn protect_data_dir() -> Result<(), String> {
     Ok(())
 }
 
+/// The data dir `dir`, open once for all that is done to it as the core
+/// starts, and its scope: whatever `dir` leads to from here on, that is done
+/// in this folder, which nobody can move or delete meanwhile. `scope` looks by
+/// path: refused where that no longer leads here once it has looked, or where
+/// the whole folder is Luna's and a link stands at it.
 #[cfg(windows)]
-fn remove_template_marker(dir: &Path) {
-    if dir.ancestors().any(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| crate::boundary::is_link(&meta))) {
+fn hold(dir: &Path) -> std::io::Result<(crate::held::Dir, Scope)> {
+    use crate::held::Dir;
+    let held = acl::patiently(|| Dir::open_followed(dir))?;
+    let scope = scope(dir);
+    let now = if matches!(scope, Scope::Whole) { Dir::open_itself(dir)? } else { Dir::open_followed(dir)? };
+    if !held.same_directory(&now) {
+        return Err(std::io::Error::other("another folder was put in its place"));
+    }
+    Ok((held, scope))
+}
+
+/// Whether the volume `held` is on keeps access lists; one that does not say
+/// is taken to.
+#[cfg(windows)]
+fn keeps_acls(held: &crate::held::Dir) -> bool {
+    use crate::desktop::volume;
+    volume::final_path(held.handle()).and_then(|path| volume::of(held.handle(), &path)).map_or(true, |on| on.persistent_acls())
+}
+
+/// `scope` of the data dir `dir`, open as `held`, made private, and what that
+/// was. On a volume that `keeps` no access lists nothing can be: nothing is
+/// changed there or gone into, and what is wrong with the first target's own
+/// is said once, not again for every file in it.
+#[cfg(windows)]
+fn pass_over(held: &crate::held::Dir, dir: &Path, scope: Scope, keeps: bool) -> (Result<Pass, String>, String) {
+    let (targets, label) = match scope {
+        Scope::Whole => (vec![Tree::whole(held, dir)], "whole".to_string()),
+        Scope::Own(items, why) => (
+            items.iter().filter_map(|p| p.file_name()).map(|name| Tree::inside(held, dir, name)).collect::<Vec<_>>(),
+            format!("own: {why}"),
+        ),
+    };
+    if !keeps {
+        let wrong = targets.iter().find_map(|t| match t.root_private() {
+            Ok(true) => None,
+            Ok(false) => Some(format!("still not private: {}: open to others", t.path().display())),
+            Err(e) => Some(format!("could not make {} private: {e}", t.path().display())),
+        });
+        return (wrong.map_or(Ok(Pass::Held), Err), label);
+    }
+    let done = make_private(held, &targets, &label);
+    if done.is_ok() && label == "whole" {
+        remove_template_marker(held, dir);
+    }
+    (done, label)
+}
+
+/// The link or junction at `path` or on the way to it.
+#[cfg(windows)]
+fn link_on_the_way(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok_and(|meta| crate::boundary::is_link(&meta)))
+}
+
+#[cfg(windows)]
+fn remove_template_marker(held: &crate::held::Dir, dir: &Path) {
+    if link_on_the_way(dir).is_some() {
         return;
     }
-    if let Err(e) = crate::held::Dir::open_itself(dir).and_then(|held| held.remove_single_file(TEMPLATE_MARKER)) {
+    if let Err(e) = held.remove_single_file(TEMPLATE_MARKER) {
         crate::log::warn("app", &format!("could not remove the obsolete account template key: {e}"));
     }
 }
@@ -450,10 +507,10 @@ fn remove_template_marker(dir: &Path) {
 #[cfg(windows)]
 fn provider_storage_problems(dir: &Path) -> Vec<String> {
     let mut problems = Vec::new();
-    if dir.ancestors().any(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| crate::boundary::is_link(&meta))) {
+    if link_on_the_way(dir).is_some() {
         return problems;
     }
-    let mut check = |path: &Path| match crate::secret::acl::private_directory(path, false) {
+    let mut check = |path: &Path| match acl::private_directory(path, false) {
         Ok(true) => true,
         Ok(false) => {
             problems.push(path.display().to_string());
@@ -495,50 +552,52 @@ enum Pass {
 /// 0.19's handoff drafts folders, `handoffs/<chat>/drafts` (ADR-0030 removed
 /// the handoff), gone before the privacy check: Codex's sandbox gave each an
 /// access entry of its own, which that check would find at the first start.
-/// Nothing writes or reads them since 0.20. Only where no link or junction is
-/// at the data dir, above it or on the way down to the folder (each looked at
-/// as itself, `boundary::is_link`): otherwise it is left, said in the log, for
-/// the privacy check to name. `remove_dir_all` goes into no link inside it.
-/// A same-user process swapping a folder on the way for a junction between
-/// the look and the removal is the threat model's R6. Luna's copies of the
+/// Nothing writes or reads them since 0.20. Each folder on the way is opened as
+/// itself in the one before it and held where it is, and what is removed is
+/// what is in that one (`Dir::remove_tree`), so nothing outside `held`, the
+/// data dir, goes, whatever is moved or linked there meanwhile. Where a link
+/// or junction is at the data dir, above it or on the way down, they are left,
+/// said in the log, for the privacy check to name. Luna's copies of the
 /// handoffs beside them stay.
 #[cfg(windows)]
-fn remove_handoff_drafts(dir: &Path) {
-    let meta = |p: &Path| std::fs::symlink_metadata(p).ok();
-    let linked = |p: &Path| meta(p).is_some_and(|m| crate::boundary::is_link(&m));
-    let left = |p: &Path, link: &Path| {
-        crate::log::warn(
-            "app",
-            &format!("left 0.19's handoff drafts at {} as they are: {} is a link or junction", p.display(), link.display()),
-        )
+fn remove_handoff_drafts(held: &crate::held::Dir, dir: &Path) {
+    use crate::held::EntryKind;
+    let left = |p: &Path, why: &str| {
+        crate::log::warn("app", &format!("left 0.19's handoff drafts at {} as they are: {why}", p.display()));
     };
-    let handoffs = dir.join("handoffs");
-    if meta(&handoffs).is_none() {
-        return;
+    let at = dir.join("handoffs");
+    let handoffs = match held.read_child("handoffs") {
+        Ok(Some(handoffs)) => handoffs,
+        Ok(None) => return,
+        Err(e) => return left(&at, &e.to_string()),
+    };
+    if let Some(link) = link_on_the_way(dir) {
+        return left(&at, &format!("{} is a link or junction", link.display()));
     }
-    if let Some(link) = handoffs.ancestors().find(|a| linked(a)) {
-        return left(&handoffs, link);
-    }
-    if !meta(&handoffs).is_some_and(|m| m.is_dir()) {
-        return;
-    }
-    let Ok(chats) = std::fs::read_dir(&handoffs) else { return };
-    for chat in chats.flatten() {
-        let (chat, drafts) = (chat.path(), chat.path().join("drafts"));
-        if linked(&chat) {
-            left(&drafts, &chat);
+    let chats = match handoffs.entries() {
+        Ok(chats) => chats,
+        Err(e) => return left(&at, &e.to_string()),
+    };
+    for (chat, kind) in chats {
+        let drafts = at.join(&chat).join("drafts");
+        if kind == EntryKind::File {
             continue;
         }
-        let Some(m) = meta(&drafts) else { continue };
-        if crate::boundary::is_link(&m) {
-            left(&drafts, &drafts);
-            continue;
-        }
-        if !m.is_dir() {
-            continue;
-        }
-        match std::fs::remove_dir_all(&drafts) {
-            Ok(()) => crate::log::info("app", &format!("removed 0.19's handoff drafts folder {}", drafts.display())),
+        let gone = match handoffs.read_child(&chat) {
+            Ok(Some(chat)) => {
+                #[cfg(test)]
+                acl::swapped::between(&drafts);
+                chat.remove_tree("drafts", None)
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                left(&drafts, &e.to_string());
+                continue;
+            }
+        };
+        match gone {
+            Ok(true) => crate::log::info("app", &format!("removed 0.19's handoff drafts folder {}", drafts.display())),
+            Ok(false) => {}
             Err(e) => crate::log::warn("app", &format!("could not remove 0.19's handoff drafts folder {}: {e}", drafts.display())),
         }
     }
@@ -550,36 +609,63 @@ fn remove_handoff_drafts(dir: &Path) {
 /// takeover, and a junction beside it is never gone into by that takeover;
 /// only the walk sees it. Where the marker says a pass for `label` held and
 /// the walk finds nothing, that is all; otherwise the marker goes, a pass is
-/// made (`protect_and_verify`), and the marker is written only after it.
+/// made (`protect_and_verify`), and the marker is written only after it. The
+/// marker is reached from `held`, the data dir, as the targets are.
 #[cfg(windows)]
-fn make_private(targets: &[PathBuf], label: &str, marker: &Path) -> Result<Pass, String> {
-    let marked =
-        std::fs::read_to_string(marker).is_ok_and(|said| said == label) && crate::secret::acl::owner_trusted(marker).unwrap_or(false);
-    if marked {
+fn make_private(held: &crate::held::Dir, targets: &[Tree], label: &str) -> Result<Pass, String> {
+    if marked(held, label) {
         match verify_all(targets) {
             Ok(open) if open.is_empty() => return Ok(Pass::Held),
             Ok(open) => {
-                crate::log::warn("app", &format!("data folder was marked private, but: {}; making it private again", open.join("; ")))
+                crate::log::warn("app", &format!("data folder was marked private, but: {}; making it private again", the_first(&open)))
             }
             Err(e) => crate::log::warn("app", &format!("{e}; making the data folder private again")),
         }
     }
-    let _ = std::fs::remove_file(marker);
-    let odd = protect_and_verify(targets)?;
-    if let Some(parent) = marker.parent() {
-        crate::secret::private_dir(parent)
-            .and_then(|()| crate::secret::write_private(marker, label.as_bytes()))
-            .map_err(|e| format!("could not note the data folder as private: {e}"))?;
+    if let Ok(Some(core)) = held.read_child("core") {
+        let _ = core.remove_single_file(VERIFIED_MARKER);
     }
+    let odd = protect_and_verify(targets)?;
+    mark(held, label).map_err(|e| format!("could not note the data folder as private: {e}"))?;
     Ok(Pass::Done(odd))
+}
+
+/// Whether the marker in `held` says that a pass for `label` held, and is not
+/// somebody else's.
+#[cfg(windows)]
+fn marked(held: &crate::held::Dir, label: &str) -> bool {
+    use std::io::Read;
+    let Ok(Some(core)) = held.read_child("core") else { return false };
+    let Ok(Some(marker)) = core.open_file(VERIFIED_MARKER) else { return false };
+    let mut said = Vec::new();
+    acl::owner_trusted_by_handle(&marker).unwrap_or(false)
+        && marker.take(label.len() as u64 + 1).read_to_end(&mut said).is_ok()
+        && said == label.as_bytes()
+}
+
+/// Writes the marker for `label`, whole or not at all, in `core/`, which gets
+/// a DACL of its own (`secret::private_dir`) that the pass took from it.
+#[cfg(windows)]
+fn mark(held: &crate::held::Dir, label: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // Held where it is, so the name leads to it.
+    let core = held.own_child_dir("core")?;
+    Tree::inside(held, Path::new(""), "core".as_ref()).protect_root()?;
+    let tmp = format!("{VERIFIED_MARKER}.{}.tmp", crate::secret::random_hex(8));
+    let mut file = core.create_new(&tmp, true)?;
+    let written = file.write_all(label.as_bytes()).and_then(|()| core.rename(&core, &file, &tmp, VERIFIED_MARKER, true));
+    if written.is_err() {
+        core.remove_file(&file, &tmp);
+    }
+    written
 }
 
 /// What keeps any target from being private, `acl::verify` over each.
 #[cfg(windows)]
-fn verify_all(targets: &[PathBuf]) -> Result<Vec<String>, String> {
+fn verify_all(targets: &[Tree]) -> Result<Vec<String>, String> {
     let mut open = Vec::new();
     for t in targets {
-        open.extend(crate::secret::acl::verify(t).map_err(|e| format!("could not check {}: {e}", t.display()))?);
+        open.extend(acl::verify(t).map_err(|e| format!("could not check {}: {e}", t.path().display()))?);
     }
     Ok(open)
 }
@@ -587,16 +673,29 @@ fn verify_all(targets: &[PathBuf]) -> Result<Vec<String>, String> {
 /// Every target protected, then every one verified: what was odd, or what
 /// went wrong or is still open.
 #[cfg(windows)]
-fn protect_and_verify(targets: &[PathBuf]) -> Result<Vec<String>, String> {
+fn protect_and_verify(targets: &[Tree]) -> Result<Vec<String>, String> {
     let mut odd = Vec::new();
     for t in targets {
-        odd.extend(crate::secret::acl::protect_tree(t).map_err(|e| format!("could not make {} private: {e}", t.display()))?);
+        odd.extend(acl::protect_tree(t).map_err(|e| format!("could not make {} private: {e}", t.path().display()))?);
     }
     let open = verify_all(targets)?;
     if open.is_empty() {
         Ok(odd)
     } else {
-        Err(format!("still not private: {}", open.join("; ")))
+        Err(format!("still not private: {}", the_first(&open)))
+    }
+}
+
+/// As many of `open` as a line of the log can bear: a folder an older version
+/// left open is so to the last file.
+#[cfg(windows)]
+fn the_first(open: &[String]) -> String {
+    const SAID: usize = 20;
+    let said = open[..open.len().min(SAID)].join("; ");
+    if open.len() > SAID {
+        format!("{said}; and {} more", open.len() - SAID)
+    } else {
+        said
     }
 }
 
@@ -623,11 +722,16 @@ fn takes_files(dir: &Path) -> bool {
     unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
+/// Whether `dir` takes a file: by making one, under a name nobody knows
+/// beforehand and only as a new one (`create_new`, which a file or a link
+/// there already refuses), so that nothing of anyone's is opened or emptied.
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".luna-write-probe-{}", std::process::id()));
-    let ok = std::fs::write(&probe, b"").is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
+    let probe = dir.join(format!(".luna-write-probe-{}", crate::secret::random_hex(8)));
+    let made = std::fs::File::create_new(&probe).is_ok();
+    if made {
+        let _ = std::fs::remove_file(&probe);
+    }
+    made
 }
 
 /// Whether two paths name one directory, whatever their spelling: on Windows
@@ -750,6 +854,23 @@ pub fn webview_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe is a file of its own, whatever has a name like it there: a
+    /// second name of someone's file keeps what it holds.
+    #[test]
+    fn the_write_probe_empties_nothing_and_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("luna-writable-{}", crate::secret::random_hex(6)));
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let theirs = dir.join("theirs");
+        std::fs::write(&theirs, "words").unwrap();
+        std::fs::hard_link(&theirs, inside.join(format!(".luna-write-probe-{}", std::process::id()))).unwrap();
+        assert!(writable(&inside));
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "words");
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1, "its own is gone, theirs is left");
+        assert!(!writable(&dir.join("not-there")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_folder_is_asked_whether_it_takes_files_without_one() {
@@ -961,7 +1082,7 @@ mod tests {
             std::fs::write(install.join(f), "").unwrap();
         }
         assert!(matches!(scope(&install), Scope::Whole));
-        remove_template_marker(&install);
+        remove_template_marker(&crate::held::Dir::open_followed(&install).unwrap(), &install);
         assert!(!install.join(TEMPLATE_MARKER).exists());
         std::fs::write(install.join(TEMPLATE_MARKER), [0; 32]).unwrap();
         std::fs::create_dir(install.join(crate::environments::artifact::CACHE)).unwrap();
@@ -985,7 +1106,7 @@ mod tests {
         let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&base).output().unwrap();
         assert!(made.status.success());
         assert!(matches!(scope(&link.join("Luna")), Scope::Own(_, why) if why.contains("link")));
-        remove_template_marker(&link.join("Luna"));
+        remove_template_marker(&crate::held::Dir::open_followed(&link.join("Luna")).unwrap(), &link.join("Luna"));
         assert!(install.join(TEMPLATE_MARKER).is_file());
         std::fs::remove_dir(&link).unwrap();
         assert!(matches!(scope(Path::new("C:\\")), Scope::Own(_, why) if why.contains("root of a drive")));
@@ -1010,6 +1131,7 @@ mod tests {
             std::fs::write(root.join("handoffs").join(chat).join("drafts").join("handoff.md"), "draft").unwrap();
             std::fs::write(root.join("handoffs").join(chat).join("1.md"), "copy").unwrap();
         };
+        let open = |root: &Path| crate::held::Dir::open_followed(root).unwrap();
         let drafts_of = |root: &Path, chat: &str| root.join("handoffs").join(chat).join("drafts").join("handoff.md");
 
         // Plain: its drafts go, the copy stays; a junction at another chat's
@@ -1025,7 +1147,7 @@ mod tests {
         std::fs::create_dir_all(out_chat.join("drafts")).unwrap();
         std::fs::write(out_chat.join("drafts").join("keep.md"), "elsewhere").unwrap();
         junction(&root.join("handoffs").join("c3"), &out_chat);
-        remove_handoff_drafts(&root);
+        remove_handoff_drafts(&open(&root), &root);
         assert!(!drafts_of(&root, "c1").exists(), "its drafts gone");
         assert_eq!(std::fs::read_to_string(root.join("handoffs").join("c1").join("1.md")).unwrap(), "copy", "Luna's copy stays");
         assert!(out_drafts.join("keep.md").exists(), "not through a junction at drafts");
@@ -1037,7 +1159,7 @@ mod tests {
         let out_handoffs = base.join("out-handoffs");
         tree(&out_handoffs, "c1");
         junction(&root2.join("handoffs"), &out_handoffs.join("handoffs"));
-        remove_handoff_drafts(&root2);
+        remove_handoff_drafts(&open(&root2), &root2);
         assert!(drafts_of(&out_handoffs, "c1").exists(), "not through a junction at handoffs");
 
         // A junction at the data dir itself.
@@ -1045,8 +1167,26 @@ mod tests {
         tree(&real, "c1");
         let via = base.join("via");
         junction(&via, &real);
-        remove_handoff_drafts(&via);
+        remove_handoff_drafts(&open(&via), &via);
         assert!(drafts_of(&real, "c1").exists(), "not through a junction at the data dir");
+
+        // A junction put in a chat's place once it has been looked at: the
+        // chat's folder is held, so it cannot be.
+        let (chat, aside, to) = (real.join("handoffs").join("c1"), real.join("aside"), out_chat.clone());
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(None));
+        let said = swapped.clone();
+        acl::swapped::MEANWHILE.set(Some(Box::new(move |_| {
+            let moved = std::fs::rename(&chat, &aside).is_ok();
+            if moved {
+                junction(&chat, &to);
+            }
+            said.set(Some(moved));
+        })));
+        remove_handoff_drafts(&open(&real), &real);
+        acl::swapped::MEANWHILE.set(None);
+        assert_eq!(swapped.get(), Some(false), "tried, and refused");
+        assert!(out_chat.join("drafts").join("keep.md").exists(), "nothing elsewhere went");
+        assert!(!drafts_of(&real, "c1").exists(), "its own went");
 
         for link in [root.join("handoffs").join("c2").join("drafts"), root.join("handoffs").join("c3"), root2.join("handoffs"), via] {
             std::fs::remove_dir(&link).unwrap();
@@ -1082,12 +1222,13 @@ mod tests {
             .unwrap()
             .status
             .success());
-        let targets = [root.clone()];
+        let held = crate::held::Dir::open_itself(&root).unwrap();
+        let targets = [Tree::whole(&held, &root)];
 
-        let failed = make_private(&targets, "whole", &marker).err().expect("the junction keeps it from being private");
+        let failed = make_private(&held, &targets, "whole").err().expect("the junction keeps it from being private");
         assert!(failed.contains("webview") && failed.contains("link"), "{failed}");
         assert!(!marker.exists(), "no marker without a pass that held");
-        assert!(make_private(&targets, "whole", &marker).is_err(), "and the next start tries again");
+        assert!(make_private(&held, &targets, "whole").is_err(), "and the next start tries again");
 
         std::fs::remove_dir(&link).unwrap();
         for d in 0..300 {
@@ -1097,12 +1238,97 @@ mod tests {
                 std::fs::write(sub.join(format!("f{f}")), "x").unwrap();
             }
         }
-        assert!(matches!(make_private(&targets, "whole", &marker), Ok(Pass::Done(_))));
+        assert!(matches!(make_private(&held, &targets, "whole"), Ok(Pass::Done(_))));
         assert!(marker.is_file());
         let started = std::time::Instant::now();
-        assert!(matches!(make_private(&targets, "whole", &marker), Ok(Pass::Held)), "verified, nothing to do");
+        assert!(matches!(make_private(&held, &targets, "whole"), Ok(Pass::Held)), "verified, nothing to do");
         println!("verify of {} entries: {:?}", 300 * 10 + 12, started.elapsed());
+
+        // A file that only inherits, from a folder others may read: what an
+        // older version's check let pass under its marker is set right.
+        let left = root.join("left.json");
+        std::fs::write(outside.join("left.json"), "{}").unwrap();
+        acl::set_for_test(&outside.join("left.json"), "D:AI(A;ID;0x1301bf;;;AU)(A;ID;FA;;;SY)").unwrap();
+        std::fs::rename(outside.join("left.json"), &left).unwrap();
+        assert!(matches!(make_private(&held, &targets, "whole"), Ok(Pass::Done(_))));
+        assert!(!acl::dacl_sddl(&left).unwrap().contains(";AU)"));
+        assert!(matches!(make_private(&held, &targets, "whole"), Ok(Pass::Held)));
+        drop(held);
         for d in [&root, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A volume without access lists: nothing is set, gone into or marked, and
+    /// one line says so. Shown on a folder that does keep them, so that a
+    /// change would show.
+    #[cfg(windows)]
+    #[test]
+    fn a_volume_without_access_lists_is_left_as_it_is_and_said_once() {
+        let root = data_dir().join(format!("no-acls-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("agents")).unwrap();
+        for n in 0..30 {
+            std::fs::write(root.join("agents").join(format!("said-{n}.json")), "{}").unwrap();
+        }
+        let open = "D:P(A;OICI;FA;;;WD)";
+        acl::set_for_test(&root, open).unwrap();
+        acl::set_for_test(&root.join("agents"), open).unwrap();
+        let held = crate::held::Dir::open_itself(&root).unwrap();
+        assert!(keeps_acls(&held), "the folder the tests run in is on a volume that keeps them");
+        let dacls = || [root.clone(), root.join("agents"), root.join("agents").join("said-7.json")].map(|p| acl::dacl_sddl(&p).unwrap());
+        let before = dacls();
+
+        for scope in [Scope::Whole, Scope::Own(vec![root.join("agents")], "a test".into())] {
+            let said = pass_over(&held, &root, scope, false).0.err().expect("it is open to others");
+            assert!(said.contains("open to others") && !said.contains("said-") && said.lines().count() == 1, "{said}");
+        }
+        assert_eq!(dacls(), before);
+        assert!(!root.join("core").exists(), "and nothing says it held");
+        // Where they are kept, the same folder is made private.
+        assert!(matches!(pass_over(&held, &root, Scope::Whole, true).0, Ok(Pass::Done(_))));
+        assert_ne!(dacls(), before);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The marker is the held folder's, whatever the path to it leads to by
+    /// then.
+    #[cfg(windows)]
+    #[test]
+    fn the_marker_stays_in_the_folder_the_pass_was_given() {
+        let at = |name: &str| data_dir().join(format!("marker-{name}-{}", std::process::id()));
+        let (way, ours, other) = (at("way"), at("ours"), at("other"));
+        let _ = std::fs::remove_dir(&way);
+        for d in [&ours, &other] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d.join("core")).unwrap();
+        }
+        let lead_to = |to: &Path| {
+            let _ = std::fs::remove_dir(&way);
+            let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&way).arg(to).output().unwrap();
+            assert!(made.status.success());
+        };
+        lead_to(&ours);
+        let held = crate::held::Dir::open_followed(&way).unwrap();
+        lead_to(&other);
+        std::fs::write(other.join("core").join(VERIFIED_MARKER), "whole").unwrap();
+        let before = acl::dacl_sddl(&other.join("core")).unwrap();
+
+        let targets = [Tree::whole(&held, &way)];
+        assert!(matches!(make_private(&held, &targets, "whole"), Ok(Pass::Done(_))), "the other folder's marker is not this one's");
+        assert_eq!(std::fs::read_to_string(ours.join("core").join(VERIFIED_MARKER)).unwrap(), "whole");
+        assert!(acl::is_private(&ours.join("core")).unwrap());
+        assert!(matches!(make_private(&held, &targets, "whole"), Ok(Pass::Held)));
+        assert!(matches!(make_private(&held, &targets, "own: another scope"), Ok(Pass::Done(_))));
+        let left: Vec<_> = std::fs::read_dir(ours.join("core")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [VERIFIED_MARKER], "no temp file stays");
+
+        assert_eq!(std::fs::read_to_string(other.join("core").join(VERIFIED_MARKER)).unwrap(), "whole");
+        assert_eq!(acl::dacl_sddl(&other.join("core")).unwrap(), before);
+        drop(held);
+        let _ = std::fs::remove_dir(&way);
+        for d in [&ours, &other] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

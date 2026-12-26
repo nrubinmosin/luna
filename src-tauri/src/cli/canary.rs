@@ -208,6 +208,8 @@ fn account_refusal_explains(words: &LastWords, reason: crate::account_blocks::Re
         let line = line.trim();
         line.chars().all(|c| c.is_whitespace() || "─━❯›>".contains(c))
             || line.starts_with("https://portal.anthropic.com/verify")
+            // A helper's stderr comes without a URL's path (background/run.rs `redact_lines`).
+            || line == "https://portal.anthropic.com/<redacted>"
             || line.starts_with("you can find the next step in the")
             || line.starts_with("anthropic verification portal")
             || line.starts_with("esc to ")
@@ -1115,6 +1117,16 @@ mod tests {
             "API Error: {}\nYou can find the next step in the Anthropic Verification Portal:\nhttps://portal.anthropic.com/verify\n❯\n? for shortcuts",
             crate::account_blocks::CLAUDE_VERIFICATION
         )
+    }
+
+    #[test]
+    fn a_refusal_is_known_in_a_helpers_redacted_stderr_too() {
+        let refused = crate::account_blocks::Reason::VerificationRequired;
+        let redacted = crate::background::redacted(&verification_screen());
+        assert!(!redacted.contains("/verify"));
+        let words = |said: String| LastWords { said, failure: None, account_diagnostics: None, namespace_bootstrap: false };
+        assert!(account_refusal_explains(&words(redacted.clone()), refused));
+        assert!(!account_refusal_explains(&words(format!("{redacted}\nFatal: corrupted runtime state")), refused));
     }
 
     #[test]

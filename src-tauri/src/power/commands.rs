@@ -57,7 +57,7 @@ pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Resul
     st.blocked_why.clear();
     st.blocked_logged_ms = 0;
     let summary = combined(crate::activity::summary());
-    let (active, waiting) = active_names(&summary, None);
+    let (_, waiting) = active_names(&summary, None);
     let mut line = format!("armed: {} after {quiet_s}s with no session active", action.as_str());
     if drain {
         line.push_str(", draining");
@@ -65,8 +65,9 @@ pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Resul
     if dry() {
         line.push_str(" (dry run: this build only logs what it would do)");
     }
+    let active = blockers(&summary);
     if !active.is_empty() {
-        line.push_str(&format!("; active now: {}", active.join(", ")));
+        line.push_str(&format!("; active now: {active}"));
     }
     crate::log::warn("power", &line);
     // Held from this moment, not from the next read: Windows' idle timer may

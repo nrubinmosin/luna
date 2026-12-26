@@ -556,11 +556,7 @@ thread_local! {
 /// window's open pages, which would else send the old values back at the next
 /// click. Library takes none until it has read again.
 fn saved(caller: &str, made: &[Made], how: &str) {
-    let who = match crate::agents::chat_name(caller) {
-        Some(name) => format!("{name:?} ({caller})"),
-        None => caller.to_owned(),
-    };
-    log_lines(&who, made, how).iter().for_each(|line| crate::log::info("settings", line));
+    log_lines(&crate::agents::label(caller), made, how).iter().for_each(|line| crate::log::info("settings", line));
     if made.iter().any(Made::moved) {
         crate::emit::to_ui("settings://changed", ());
     }

@@ -850,12 +850,11 @@ fn update_stop<S>(
     stop: impl FnOnce(S) -> usize,
 ) -> Result<usize, String> {
     if let Some(why) = pending_refusal(pending()) {
-        crate::log::warn("update", &format!("the sessions' stop is refused: {why}"));
-        return Err(why);
+        return Err(why("the sessions' stop is refused"));
     }
     let stopped = stopped_for_update(asker, call_offs, launch_wait, confirmed, look, stop)?;
     if let Some(why) = pending_refusal(pending()) {
-        crate::log::warn("update", &format!("called off after the sessions' stop: {why}"));
+        let why = why("called off after the sessions' stop");
         update_called_off();
         return Err(why);
     }
@@ -865,30 +864,36 @@ fn update_stop<S>(
 /// What an update's stop is refused with while anything is out of the map
 /// and not through (`pending`, `PtyManager::pending`), naming the chats:
 /// Claude Code removing a worktree, or a session still being asked to quit.
-/// The window shows it, beside the notice of a removal.
-fn pending_refusal(pending: Vec<super::Pending>) -> Option<String> {
+/// The window shows it, beside the notice of a removal; given what came of it,
+/// it goes to the log too, there by the names the log may have (`agents::label`).
+fn pending_refusal(pending: Vec<super::Pending>) -> Option<impl FnOnce(&str) -> String> {
     if pending.is_empty() {
         return None;
     }
-    let names = |removing: bool| {
-        let mut out: Vec<String> = pending
-            .iter()
-            .filter(|p| p.removing == removing)
-            .map(|p| p.name.clone().or_else(|| crate::agents::chat_name(&p.id)).map_or_else(|| p.id.clone(), |n| format!("\"{n}\"")))
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+    let refusal = |name: &dyn Fn(&super::Pending) -> String| {
+        let names = |removing: bool| {
+            let mut out: Vec<String> = pending.iter().filter(|p| p.removing == removing).map(name).collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        let (removing, asked) = (names(true), names(false));
+        let mut why = Vec::new();
+        if !removing.is_empty() {
+            why.push(format!("Claude Code to finish removing the worktree of {}", removing.join(", ")));
+        }
+        if !asked.is_empty() {
+            why.push(format!("{} to finish quitting, which may remove a worktree", asked.join(", ")));
+        }
+        format!("the update waits for {}: install it once that is done", why.join(", and for "))
     };
-    let (removing, asked) = (names(true), names(false));
-    let mut why = Vec::new();
-    if !removing.is_empty() {
-        why.push(format!("Claude Code to finish removing the worktree of {}", removing.join(", ")));
-    }
-    if !asked.is_empty() {
-        why.push(format!("{} to finish quitting, which may remove a worktree", asked.join(", ")));
-    }
-    Some(format!("the update waits for {}: install it once that is done", why.join(", and for ")))
+    let logged = refusal(&|p| crate::agents::label(&p.id));
+    let told =
+        refusal(&|p| p.name.clone().or_else(|| crate::agents::chat_name(&p.id)).map_or_else(|| p.id.clone(), |n| format!("\"{n}\"")));
+    Some(move |outcome: &str| {
+        crate::log::warn("update", &format!("{outcome}: {logged}"));
+        told
+    })
 }
 
 /// What an update's stop is refused with where it would stop a session the

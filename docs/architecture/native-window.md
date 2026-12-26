@@ -1006,9 +1006,10 @@ rests. While the core is not up, every row and pane title shows `no core`
 Ctrl+Shift+W finds nothing. Nothing redraws when a round brings nothing new.
 
 **Names for the core.** The core knows sessions by id only; the workspace
-tells it every chat's name and board (`chat_names` `{ names, groups }`,
+tells it every chat's name and board (`chat_names` `{ names, groups, given }`,
 boards from 0, as the page's bridge sent them) for names and group filters
-in `luna_session_list`: once the list is read, at every
+in `luna_session_list`, and which names a person chose (`given`,
+`Chat::given_name`), the only ones that go into the log (`agents::label`): once the list is read, at every
 change that alters a name or a board (a change that alters neither sends
 nothing), and again to each new core. One the core did not take is sent at
 the next change, or to the next core.
@@ -2498,8 +2499,11 @@ so Esc closes the menu first.
   first: how far a yes goes (`Reach`, on the button too), the tool or the mode,
   the folder, and each detail in a sunken box. Who asks, for which helper and
   from where stand below. Every line has its label in a column of its own.
-  Line breaks, control characters, characters that show as nothing and long
-  runs of spaces are spelled out, and a detail's further lines open with `| `.
+  Line breaks, characters that show as nothing (`kit::text::unsafe_text`, the
+  rule Review goes by too), right-to-left letters and long runs of spaces are
+  spelled out (`kit::text::show`), each by its number or count, and a text that
+  spells one itself has its first character spelled out, so no two requests show
+  alike. A detail's further lines open with `| `.
   Names a session can choose (`name`) lose their runs of blanks and are cut at
   60 characters, one line on a ground of their own, the id beside them. Allow
   opens only once the dialog has been up for `ARM` (500 ms) and the end of the

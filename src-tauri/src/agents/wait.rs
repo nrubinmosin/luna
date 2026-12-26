@@ -9,7 +9,7 @@ use crate::agents::lost::undelivered_note;
 use crate::agents::notifier::job_end_stood;
 use crate::agents::notifier::lines::{news_for_parent, real_turn_past, verdict, Verdict};
 use crate::agents::owed::{background_stopped_note, hand_over_scope, last_shown, looked, AnswerScope, Owed, QUEUED_GRACE_MS};
-use crate::agents::read::{failure_of, transcript_found, transcript_path};
+use crate::agents::read::{failure, transcript_found, transcript_path};
 use crate::agents::registry::{authorize_view, in_scope, is_dev, reg, waits_on_helpers};
 use crate::agents::said::{answer_file_of, answer_text, replies_since, said_since, Said};
 use crate::provider::Provider;
@@ -414,13 +414,14 @@ fn wait_for(
             // A core's going stopped the turn (the helper's word or the debt's, a
             // chat brought back): as the notice says it, and with what it said.
             let cut = says && (crate::background::cut_short(id) || debt_cut);
-            let failure = || {
+            let why = || {
+                let cut_off = "it did NOT finish its turn: Luna's core restarted while it worked and stopped it";
                 (answers || outcome == "exit")
-                    .then(|| failure_of(pty, id, known.provider))
+                    .then(|| failure(pty, id, known.provider))
                     .flatten()
-                    .or_else(|| cut.then(|| "it did NOT finish its turn: Luna's core restarted while it worked and stopped it".to_string()))
+                    .or_else(|| cut.then(|| (cut_off.to_string(), cut_off.to_string())))
             };
-            let mut failed = failure();
+            let mut failed = why();
             // Stopped by Luna, a stop and no error: what it said before goes
             // with it, as for a failure.
             let halted = (answers || outcome == "exit").then(|| crate::background::stop_of(id)).flatten().filter(|_| !cut);
@@ -441,7 +442,7 @@ fn wait_for(
             let late = std::time::Instant::now() + std::time::Duration::from_millis(REPLY_GRACE_MS);
             while says && words.is_empty() && std::time::Instant::now() < late && !gone() {
                 std::thread::sleep(POLL);
-                failed = failed.or_else(failure);
+                failed = failed.or_else(why);
                 words = reply_now(failed.is_some() || halted.is_some());
             }
             // In doubt again after the grace, it is the notice's to bring.
@@ -450,7 +451,7 @@ fn wait_for(
             }
             // Taken over while its words were read: none of them go out.
             reach()?;
-            let failed = failed.or_else(failure);
+            let failed = failed.or_else(why);
             let reply = reply_with_report(Reader(caller), id, &words);
             let transcript_missing = says && reply.is_none() && !transcript_found(pty, id);
             let bare = outcome == "turn_done" && (reply.is_none() || failed.is_some() || halted.is_some());
@@ -483,7 +484,10 @@ fn wait_for(
                     turns_ended,
                     report: reply.as_ref().map(|r| r.1.clone()),
                     reply: reply.map(|r| r.0),
-                    failed,
+                    failed: failed.map(|(told, kind)| {
+                        call.failed_as(kind);
+                        told
+                    }),
                     stopped: halted,
                     transcript_missing,
                     screen,

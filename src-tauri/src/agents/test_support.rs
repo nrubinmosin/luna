@@ -13,6 +13,13 @@ use crate::throttle::now_ms;
 use std::cell::RefCell;
 use std::sync::Mutex;
 
+/// The lines of luna.log that hold `words`, as the tests of this run and those
+/// before it left it: a test looks for words of its own making.
+pub(crate) fn logged(words: &str) -> Vec<String> {
+    let log = std::fs::read(crate::log::path()).unwrap_or_default();
+    String::from_utf8_lossy(&log).lines().filter(|line| line.contains(words)).map(str::to_owned).collect()
+}
+
 /// A helper announced as not done, its job over, with a transcript on disk
 /// holding what `said` past `cursor`, the debt `caller` is owed.
 pub(super) fn job_over_helper(id: &str, caller: &str, said: &str) -> (Known, Owed, std::path::PathBuf) {

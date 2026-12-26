@@ -651,7 +651,8 @@ person's. `send` into a session on a blocking dialog refuses.
   then for the turn it starts, not the `afterTurn` given (`Owed::late`); a session
   that exits first is announced as such (`Owed::lost`).
 - The window sends chat names and boards as `chat_names` when they change and
-  when it joins a new core. `luna_session_list` uses them.
+  when it joins a new core. `luna_session_list` uses them; the log has only those
+  a person chose (`given`).
 - Session get returns `task` and on request `Signs` (turn start, last activity, model, `context` via
   `Context::of`), `leftRunning`, `deletesInMin` and `settings`. Codex's model is
   the rollout's `turn_context` of a turn its model actually answered.

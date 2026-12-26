@@ -933,6 +933,7 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         held: VecDeque::new(),
         calls: VecDeque::new(),
         error: None,
+        cli_error: None,
         cut_short: stopped,
         interruption_warned: s.interruption_warned && !s.running,
         resume_waits: false,

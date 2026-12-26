@@ -769,15 +769,25 @@ Luna does not mirror a CLI's transcript, but it does keep text of its own:
 What is never kept: the CLIs' own transcripts and rollouts (Luna reads them in
 place), and chat text in `luna.log`, which names sessions. A helper's turn that
 failed (its process gone with anything but success, or its stream saying it
-failed) is logged with its cause, on one line (run.rs `log_failed_end`), with
-what may be a secret taken out (`redacted`: the word after `Bearer`, values under a credential's label, a
-URL's user info and everything after its host, any run of 24 or more letters,
-digits, `-` and `_` with a digit in it): how
-the process went, the error its stream gave (Claude Code's `result` text or
-subtype, Codex's `turn.failed`, or Luna's own stop's reason), at most 200
-characters, and the last 1,000 bytes of its stderr; the CLI's own words, so a
-caller's "failed" has a cause on record. Luna's own stop is logged as info,
-any other as a warning.
+failed) is logged on one line (run.rs `log_failed_end`): how the process went,
+why the turn failed, and how many lines came on stderr. Why, in Luna's own words
+where they are its own (a stop, a server that hung). Where they are the CLI's,
+which can repeat the conversation, only the kind (`Entry::cli_error`, set by
+events.rs `cli_failed`): Claude Code's `result` subtype and the status the API
+answered with, Codex's `codexErrorInfo` with its HTTP status or the code of a
+refused request, and the cause outside the CLI those words name if Luna knows it
+(`cli::cause_outside`: a sign-in, a usage limit, the network). The words are in
+the helper's own record, the lines `luna_message_list` gives with `screen`
+(`ask.rs` `screen`), and in its last error: `turn failed:` or `error:`, and each `stderr:` line, 300
+characters of each and the newest 200 lines. That record is in the core's memory
+and goes with the core or the helper, so a failure read back later has its kind
+alone. Luna's own stop is logged as info, any other as a warning.
+
+The end of a turn's stderr that the canary reads is held without what may be a
+secret (`redact_lines`: the word after `Bearer` or `Basic`, values under a
+credential's label, a URL's user info and everything after its host, any run of
+24 or more letters, digits, `-` and `_` with a digit in it), taken out before a
+line is cut or let go.
 
 ## Failure modes
 

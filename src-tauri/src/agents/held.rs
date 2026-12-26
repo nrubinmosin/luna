@@ -9,7 +9,7 @@ use crate::agents::notifier::NOTIFY_EVERY;
 use crate::agents::owed::{owe_asked, seen, Asked};
 use crate::agents::persist::{core_up_ms, returning};
 use crate::agents::read::{transcript_end, transcript_path, Message};
-use crate::agents::registry::{is_dev, label, reg, Registry};
+use crate::agents::registry::{is_dev, label, reg, shown, Registry};
 use crate::agents::said::stretch;
 use crate::agents::stretch::Most;
 use crate::throttle::now_ms;
@@ -164,7 +164,7 @@ pub(super) fn deliver_held(pty: &crate::pty::PtyManager) {
             if reg().lock().unwrap_or_else(|e| e.into_inner()).known.get(&id).is_some_and(|k| returning(k, core_up_ms())) {
                 continue;
             }
-            let who = label(&id);
+            let who = shown(&id);
             let saved = !is_dev(&caller);
             let line = saved.then(|| {
                 let file = crate::agents::said::note_file(Reader(&caller), &id, &text);

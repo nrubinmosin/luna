@@ -59,6 +59,7 @@ mod wait;
 pub(crate) use admission::{command_prefix, command_reach_now};
 #[cfg(test)]
 pub use answer::answer;
+pub(crate) use answer::QUOTING;
 pub use answer::{answer_asking, Given};
 #[cfg(test)]
 pub(crate) use ask::DETAIL_MAX;
@@ -102,8 +103,8 @@ pub(crate) use registry::{
     authenticated_mcp, mint, provider_of, record_chat_launch, still_persons_chat, turn_exited, turn_starts, Standing,
 };
 pub use registry::{
-    caller_of, chat_name, chat_names, has_tools, in_scope, is_known, is_persons_chat, label, own_or_self, parent_of, presented, presenting,
-    register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,
+    caller_of, chat_name, chat_names, for_log, has_tools, in_scope, is_known, is_persons_chat, label, name_given, own_or_self, parent_of,
+    presented, presenting, register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, shown, task_of,
 };
 pub(crate) use registry::{
     carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,

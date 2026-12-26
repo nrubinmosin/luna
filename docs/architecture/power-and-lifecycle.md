@@ -551,7 +551,9 @@ first. Only on consent does Luna ask guests to wind down in parallel
 ## Core and window lifecycle
 
 - The core: `--core`, one per data dir (`core.lock`), from a copy of the exe on
-  Windows. It exits after 10 minutes with no window and no session; a helper in
+  Windows. The one that has the lock goes over the data folder's permissions
+  (`hold_data_dir`): that pass keeps folders from being renamed, which a CLI
+  update in the running core does, so a second core leaves without one. It exits after 10 minutes with no window and no session; a helper in
   a turn counts, and so does one with what its turns left still in its job
   (`background::running`, `Life::active`). Leaving, it stops every helper's turn with its
   process tree (`background::stop_all`) and takes `core.json` (and off Windows
@@ -899,8 +901,13 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
 `luna.log` beside the exe (or in the data dir fallback) takes warnings, errors
 and INFO events only: session start / exit / delete, helper turns, one line per
 MCP call (caller, tool, target, outcome, duration, steering arguments, never
-text), notices, and the awake hold at INFO. The automatic restart countdown
-is INFO, and countdown cancellation or action failure still warns.
+text: a search by its length; a call whose arguments do not fit by the argument's
+name and what is wrong with it, without a value; a `luna_session_answer` that
+failed because the answer does not fit what is asked in fixed words, since its
+error quotes the question; of a result, numbers, ids and single words, any other
+text by its length, and a failed turn a wait tells of by its kind), notices, and
+the awake hold at INFO.
+The automatic restart countdown is INFO, and countdown cancellation or action failure still warns.
 Successful launch handovers, announced exits, ordinary build-to-build
 core replacements, and event-loop recovery are INFO. A stalled event loop, a
 held heartbeat, a lost core connection, and an unannounced exit are WARN.
@@ -908,7 +915,15 @@ held heartbeat, a lost core connection, and an unannounced exit are WARN.
 A helper turn's line gives the CLI's arguments with the chat's hook
 URL, which carries its secret, as `<hook-url>`, and the
 helper's identity line as its length (`background/run.rs` `args_for_log`).
-Sessions are named by id and chat name (`agents::label`). Every line names the version; each launch opens with a
+What was written for a session (a prompt, `constraints`, what a subagent was
+for) is logged as a count, or as the path of the private file that holds it.
+A failed helper turn is logged by its kind, its exit code and Luna's own words;
+the CLI's are in the helper's record alone (`run.rs` `log_failed_end`).
+Sessions are named by id, and by name where a person or a caller gave it
+(`agents::label`; `Registry::given`): one that Luna or a CLI made from what was
+asked stays out. `agents::shown` is the name for a person or a session that may
+see it, and `agents::for_log` takes made names out of a text that has them. An
+earlier version's log lines stay as they were written. Every line names the version; each launch opens with a
 `START` line. gpui's and the window crate's own warnings and errors come in
 through the `log` facade (native.rs `ToLunaLog`).
 

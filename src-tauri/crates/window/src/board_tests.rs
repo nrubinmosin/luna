@@ -1814,6 +1814,9 @@ fn the_core_is_told_the_chats_names_and_boards(cx: &mut TestAppContext) {
     w.ws(|w, cx| w.rename("c-parser", "Parser, renamed", cx));
     assert_eq!(told(&w).len(), n + 1);
     assert_eq!(told(&w).last().unwrap()["names"]["c-parser"], json!("Parser, renamed"));
+    // Whose name the person gave, for the log: the CLIs' titles are not.
+    assert_eq!(last["given"], json!(["c-old"]));
+    assert_eq!(told(&w).last().unwrap()["given"], json!(["c-old", "c-parser"]));
     // A new core knows nothing the old one was told.
     w.core(replaced(5));
     assert_eq!(told(&w).len(), n + 2);

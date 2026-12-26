@@ -37,6 +37,10 @@ pub(super) const SESSION_RETURN_MS: u64 = 60_000;
 pub struct Ties {
     pub parent: Option<String>,
     pub name: Option<String>,
+    /// See `Registry::given`; a core from before it said nothing of it, and its
+    /// names stay out of the log.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_given: bool,
     pub settings: serde_json::Value,
     pub tools: bool,
     /// False for one an agent stopped (`stopped_at`): a core from before those
@@ -133,6 +137,7 @@ pub(super) fn ties_in(r: &Registry, id: &str) -> Option<Ties> {
     Some(Ties {
         parent: k.parent.clone(),
         name: r.names.get(id).cloned(),
+        name_given: r.given.contains(id),
         settings: k.settings.clone(),
         tools: k.tools,
         auto_delete: auto.is_some() && stopped.is_none(),
@@ -189,7 +194,7 @@ pub fn tie_back(id: &str, provider: Provider, folder: &str, account_path: &str, 
     let token = register(id, provider, folder, account_path, ties.parent.as_deref(), ties.tools, std::mem::take(&mut ties.settings));
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(name) = ties.name.take() {
-        r.names.insert(id.to_string(), name);
+        r.name(id, name, ties.name_given);
     }
     if let Some(k) = r.known.get_mut(id) {
         k.orphan = ties.orphan;
@@ -928,7 +933,7 @@ pub(super) fn take_up_chats(saved: SavedChats) {
             orphan: false,
         });
         if let Some(name) = ties.name {
-            r.names.insert(c.id.clone(), name);
+            r.name(&c.id, name, ties.name_given);
         }
         // An answer not in by the time the core went will not come: the CLI
         // it was being written by went with it, and the one the window starts

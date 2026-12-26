@@ -18,13 +18,20 @@ fn spawn_called(s: &SpawnTaken) -> String {
     }
 }
 
-/// The notice of a spawn nothing came of. It says why the call itself failed: the
-/// caller's CLI went with the same core, and all it has of that call is an error.
-fn never_completed(s: &SpawnTaken, why: Option<&str>) -> String {
-    let prompt = match note_file(Reader(&s.caller), &format!("spawn-{}", s.request), &s.params.prompt) {
+/// Where a spawn's prompt is kept for its caller, as a sentence: the notice and
+/// the log both say it.
+fn prompt_kept(s: &SpawnTaken) -> String {
+    match note_file(Reader(&s.caller), &format!("spawn-{}", s.request), &s.params.prompt) {
         Some(path) => format!("Its prompt is in {}", path.display()),
         None => "Its prompt was not kept".to_string(),
-    };
+    }
+}
+
+/// The notice of a spawn nothing came of, `prompt` being `prompt_kept`. It says
+/// why the call itself failed: the caller's CLI went with the same core, and all
+/// it has of that call is an error. For its caller alone, never the log: it may
+/// name the spawn by its prompt (`spawn_called`).
+fn never_completed(s: &SpawnTaken, why: Option<&str>, prompt: &str) -> String {
     let why = why.map_or(String::new(), |w| format!(" (started afresh, it failed too: {w})"));
     format!(
         "Your luna_session_spawn {} never completed: Luna's core restarted while it was being made, which is also why that call ended in an error or with no answer. No helper came of it{why}. {prompt}; spawn it again if it still matters.",
@@ -74,11 +81,12 @@ fn spawn_afresh(s: SpawnTaken) {
             )
         }
         Err(why) => {
+            let prompt = prompt_kept(&s);
             crate::log::warn(
                 "agents",
-                &format!("{}'s spawn {} could not start afresh after a core cut it off: {why}", label(&s.caller), s.request),
+                &format!("{}'s spawn {} could not start afresh after a core cut it off: {why}. {prompt}", label(&s.caller), s.request),
             );
-            never_completed(&s, Some(why))
+            never_completed(&s, Some(why), &prompt)
         }
     };
     let helper = made.ok().map(|made| made.id);
@@ -125,8 +133,12 @@ pub(in crate::agents) fn settle_spawns() {
         } else if s.resume_on_restart {
             let _ = std::thread::Builder::new().name("luna-spawn-again".into()).spawn(move || spawn_afresh(s));
         } else {
-            let news = never_completed(&s, None);
-            crate::log::warn("agents", &format!("{}'s spawn {} went with a core: {}", label(&s.caller), s.request, news));
+            let prompt = prompt_kept(&s);
+            let news = never_completed(&s, None, &prompt);
+            crate::log::warn(
+                "agents",
+                &format!("{}'s spawn {} went with a core, and no helper came of it. {prompt}", label(&s.caller), s.request),
+            );
             if let Some(left) = reg().lock().unwrap_or_else(|e| e.into_inner()).spawns.get_mut(&s.request) {
                 left.news = Some(news);
             }
@@ -137,7 +149,9 @@ pub(in crate::agents) fn settle_spawns() {
 /// What each caller is to hear of its spawns (`settle_spawns`), by caller: the
 /// request and the line, once it is there to hear it. One that has not come back
 /// in the time a caller gets (CALLER_RETURN_MS), or the dev caller with no terminal
-/// to be told in, goes to the log, which names the file.
+/// to be told in, goes to the log: the spawn's number and what came of it, not the
+/// line, which may name it by its prompt (`spawn_called`). The file its prompt is in
+/// was logged as it was settled.
 pub(in crate::agents) fn spawn_news(up_ms: u64) -> HashMap<String, Vec<(u64, String)>> {
     let mut news: HashMap<String, Vec<(u64, String)>> = HashMap::new();
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
@@ -154,12 +168,13 @@ pub(in crate::agents) fn spawn_news(up_ms: u64) -> HashMap<String, Vec<(u64, Str
         match known.get(&s.caller) {
             Some(k) if !k.waiting && !is_dev(&s.caller) => news.entry(s.caller.clone()).or_default().push((s.request, line)),
             Some(k) if k.waiting && up_ms < CALLER_RETURN_MS => {}
-            _ => gave_up.push((s.request, s.caller.clone(), line)),
+            _ => gave_up.push((s.request, s.caller.clone(), s.helper.clone())),
         }
     }
-    for (request, caller, line) in gave_up {
+    for (request, caller, helper) in gave_up {
         spawns.remove(&request);
-        crate::log::warn("agents", &format!("{caller} is not there to be told: {line}"));
+        let came = helper.map_or_else(|| "no helper came of it".to_string(), |id| format!("it was started afresh as {id}"));
+        crate::log::warn("agents", &format!("{caller} is not there to be told of its spawn {request}: {came}"));
     }
     news
 }
@@ -216,6 +231,45 @@ mod tests {
         assert!(!reg().lock().unwrap().spawns.contains_key(&9_000_001), "not back in time: to the log");
         crate::background::remove("ws-made");
         forget("ws-made");
+        forget(caller);
+    }
+
+    /// A caller names its spawns by their prompts where it gave no name; the log
+    /// goes by their numbers, whether nothing came of one, starting it afresh
+    /// failed or nobody is there to hear of it.
+    #[test]
+    fn a_spawns_prompt_stays_out_of_the_log() {
+        use crate::agents::test_support::logged;
+        let run = crate::secret::random_hex(6);
+        let caller: &'static str = Box::leak(format!("spawn-quiet-{run}").into_boxed_str());
+        let _sweep = sweep_only(&[caller]);
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        let unnamed = |request: u64, resume: bool| {
+            let mut s = spawn_taken(request, caller, None, resume);
+            s.params.name = None;
+            s.params.prompt = format!("{run}-words of the job");
+            s.params.folder = Some("not-absolute".into());
+            s
+        };
+        take_up(Vec::new(), Vec::new(), vec![unnamed(9_000_600, false)]);
+        settle_spawns();
+        spawn_afresh(SpawnTaken { left_by_core: true, ..unnamed(9_000_601, true) });
+        for request in [9_000_600, 9_000_601] {
+            let news = reg().lock().unwrap().spawns[&request].news.clone().unwrap();
+            assert!(news.contains(&format!("luna_session_spawn \"{run}-words of the job\"")), "its caller has several: {news}");
+            let _ = std::fs::remove_file(news.split("Its prompt is in ").nth(1).and_then(|l| l.split("; spawn it again").next()).unwrap());
+        }
+        reg().lock().unwrap().known.get_mut(caller).unwrap().waiting = true;
+        assert!(!spawn_news(CALLER_RETURN_MS).contains_key(caller));
+        for said in [
+            "spawn 9000600 went with a core",
+            "spawn 9000601 could not start afresh",
+            "of its spawn 9000600: no helper",
+            "of its spawn 9000601: no helper",
+        ] {
+            assert!(logged(caller).iter().any(|line| line.contains(said)), "{said}: {:?}", logged(caller));
+        }
+        assert_eq!(logged(&format!("{run}-words")), Vec::<String>::new());
         forget(caller);
     }
 

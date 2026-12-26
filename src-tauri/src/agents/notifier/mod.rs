@@ -16,7 +16,7 @@ use crate::agents::notifier::system::SystemNews;
 use crate::agents::notifier::usage::{quota_news, your_helper};
 use crate::agents::owed::Owed;
 use crate::agents::persist::{core_up_ms, SESSION_RETURN_MS};
-use crate::agents::registry::{chat_name, is_dev, is_persons_chat, label, reg, waits_on_helpers, Known, Registry};
+use crate::agents::registry::{chat_name, is_dev, is_persons_chat, label, reg, shown, waits_on_helpers, Known, Registry};
 use crate::agents::said::{Request, Status};
 use crate::agents::spawn::settle::{settle_spawns, spawn_news};
 use crate::agents::spawn::PlacesRefused;
@@ -1029,7 +1029,7 @@ const HAND_OFF_WAIT: Duration = Duration::from_secs(120);
 /// HAND_OFF_WAIT; nothing has changed hands then, and the window says it again.
 pub(in crate::agents) fn hand_off(id: &str) -> Result<HandingOff, String> {
     // Before the gate: the registry is taken under it only after it.
-    let who = label(id);
+    let who = shown(id);
     let (lock, done) = gate();
     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
     if !g.handing.insert(id.to_string()) {
@@ -2663,7 +2663,7 @@ mod tests {
         register("bt-lead", Provider::Claude, "C:/p", account, Some("bt-top"), true, bg.clone());
         register(lead, Provider::Claude, "C:/p", account, Some("bt-lead"), true, bg.clone());
         register(id, Provider::Claude, "C:/p", account, Some(lead), false, bg);
-        crate::agents::registry::set_name(id, "Check the gate");
+        crate::agents::registry::set_name(id, "Check the gate", true);
         crate::background::test_helper(lead, account, None, true);
         // Other notifier tests can sample the registry before this test
         // delivers. Put the debt in before leaving the lead listening.

@@ -37,6 +37,12 @@ pub(super) enum Key {
     Seq(&'static str),
 }
 
+const PICK_ONE: &str = "pick one of the options of";
+
+/// What each error of `luna_session_answer` says that quotes what the session
+/// asks: for its caller alone, not for the log (mcp/dispatch.rs `why_failed`).
+pub(crate) const QUOTING: [&str; 3] = [crate::background::SEVERAL_ASKS, crate::background::ONE_OF_ITS_OPTIONS, PICK_ONE];
+
 /// The presses that answer a question in a CLI's terminal: an option is reached
 /// with the arrows from the first one and taken with Enter; words of its own go
 /// in the free-text row that follows the options. A permission in a terminal is
@@ -52,10 +58,11 @@ fn presses_for(provider: Provider, ask: &Ask, answers: &[String]) -> Result<Vec<
     for (q, a) in ask.questions.iter().zip(answers) {
         let picked = resolve_option(q, a);
         if let Some(at) = q.list_at {
-            let i =
-                q.options.iter().position(|o| *o == picked).ok_or_else(|| {
-                    format!("pick one of the options of \"{}\", by number or label; it takes no words of one's own", q.text)
-                })?;
+            let i = q
+                .options
+                .iter()
+                .position(|o| *o == picked)
+                .ok_or_else(|| format!("{PICK_ONE} \"{}\", by number or label; it takes no words of one's own", q.text))?;
             let (key, n) = if i >= at { ("\x1b[B", i - at) } else { ("\x1b[A", at - i) };
             keys.extend(std::iter::repeat_with(|| Key::Seq(key)).take(n));
             keys.push(Key::Seq("\r"));

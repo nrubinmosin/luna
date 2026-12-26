@@ -265,6 +265,13 @@ pub(super) fn transcript_found(pty: &crate::pty::PtyManager, id: &str) -> bool {
 /// a Claude Code chat from its transcript's last word and its `StopFailure`
 /// hook; a Codex chat from its rollout; and either from its exit code.
 pub(super) fn failure_of(pty: &crate::pty::PtyManager, id: &str, provider: Provider) -> Option<String> {
+    failure(pty, id, provider).map(|(told, _)| told)
+}
+
+/// `failure_of`, and what kind of failure it was: that is for the log, where the
+/// CLI's words, which can be the conversation's, do not go. Luna's own words
+/// are both.
+pub(super) fn failure(pty: &crate::pty::PtyManager, id: &str, provider: Provider) -> Option<(String, String)> {
     let exit = || {
         let code = reg().lock().unwrap_or_else(|e| e.into_inner()).exits.get(id).copied()?;
         match code {
@@ -273,15 +280,27 @@ pub(super) fn failure_of(pty: &crate::pty::PtyManager, id: &str, provider: Provi
             None => Some("its CLI was killed".to_string()),
         }
     };
+    let own = |why: String| (why.clone(), why);
     let why = match provider {
-        _ if crate::background::has(id) => crate::background::last_error(id),
+        _ if crate::background::has(id) => crate::background::last_error(id)
+            .map(|told| (told, crate::background::error_for_log(id).unwrap_or_else(|| "its turn failed".into()))),
+        // The CLI's kind of error comes first in it (`api_error_text`).
         Provider::Claude => transcript_path(pty, id)
             .and_then(|p| crate::claude::session::api_error_of(&p))
-            .or_else(|| crate::activity::failed_of(id).map(str::to_owned))
-            .or_else(exit),
-        Provider::Codex => crate::codex::session::last_failure(id).or_else(exit),
+            .map(|told| {
+                let kind = told.split(':').next().unwrap_or_default().to_string();
+                (told, kind)
+            })
+            .or_else(|| crate::activity::failed_of(id).map(str::to_owned).map(own))
+            .or_else(|| exit().map(own)),
+        Provider::Codex => crate::codex::session::last_failure(id)
+            .map(|told| {
+                let kind = if told.starts_with("its turn was aborted") { "its turn was aborted" } else { "its turn ended on an error" };
+                (told, kind.to_string())
+            })
+            .or_else(|| exit().map(own)),
     };
-    why.map(|w| crate::background::one_line(&w))
+    why.map(|(told, kind)| (crate::background::one_line(&told), kind))
 }
 
 fn is_zero(n: &usize) -> bool {
