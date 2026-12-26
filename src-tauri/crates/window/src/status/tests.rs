@@ -522,6 +522,21 @@ fn the_usage_goes_to_the_core_for_the_agents_once_it_changes(cx: &mut TestAppCon
     assert_eq!(s.host.calls_of(cmd::ACCOUNT_USAGE).len(), n);
 }
 
+/// Refused, an account's row is marked old for the agents, figures or none.
+#[gpui::test]
+fn the_core_is_told_which_usage_is_old(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.tick(usage::GAP);
+    let told = |s: &S<'_>| s.host.calls_of(cmd::ACCOUNT_USAGE).last().cloned().expect("told the core")["usage"]["claude/work"].clone();
+    assert_eq!(told(&s).get("old"), None);
+    let mut refused = claude_limits();
+    refused["usageRefused"] = true.into();
+    s.host.answer(cmd::ACCOUNT_LIMITS, refused);
+    s.tick(Duration::from_secs(65));
+    s.tick(usage::GAP);
+    assert_eq!((told(&s)["old"].clone(), told(&s)["limits"][0]["usedPct"].clone()), (true.into(), 42.into()));
+}
+
 /// An answer asked before an account was made again at its path (deleted,
 /// made anew, its usage forgotten) is not the new one's: its meters stay
 /// empty; one asked since is taken.
@@ -2265,6 +2280,7 @@ fn a_session_started_during_the_download_is_not_stopped_without_asking(cx: &mut 
     s.cx.run_until_parked();
     let Update::Failed { offer: Some(_), why } = s.phase() else { panic!("{:?}", s.phase()) };
     assert!(why.contains("did not count among those it stops"), "{why}");
+    assert!(crate::panels::refusal(&why), "{why}");
     assert!(s.host.calls_of(cmd::STOP_ALL_SESSIONS).is_empty());
     assert!(s.host.calls_of(cmd::UPDATE_CALLED_OFF).is_empty(), "nothing was stopped");
     assert!(!frozen(&mut s));

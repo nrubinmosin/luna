@@ -126,8 +126,11 @@ pub fn refresh_soon() {
                 .find_map(|a| read_token(&a.path));
 
             if let Some(map) = token.as_deref().and_then(fetch) {
-                crate::log::info("models", &format!("context windows refreshed for {} models", map.len()));
                 if let Ok(mut c) = cache().lock() {
+                    // The same list again, as most looks find it, is no news.
+                    if c.1.len() != map.len() {
+                        crate::log::info("models", &format!("context windows refreshed for {} models", map.len()));
+                    }
                     *c = (now_ms(), map);
                 }
             }

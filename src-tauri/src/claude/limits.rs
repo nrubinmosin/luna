@@ -9,6 +9,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const BETA_HEADER: &str = "oauth-2025-04-20";
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// The server's 403, followed by `:` and the error it names, where known.
+const REFUSED: &str = "usage refused (403)";
 const RATE_401: &str = "token rejected (401)";
 pub const RATE_429: &str = "rate-limited";
 /// The request never reached the server: no network, DNS down, the machine
@@ -93,6 +96,9 @@ pub struct AccountLimits {
     pub refresh_error: Option<String>,
     /// The usage endpoint throttled us. Any numbers above came from the cache.
     pub rate_limited: Option<u64>,
+    /// The usage endpoint refused (403) and has not answered since: any
+    /// numbers above are old (`throttle::refusal_stands`).
+    pub usage_refused: bool,
 }
 
 #[derive(Serialize, Default, Clone, Debug, PartialEq)]
@@ -231,6 +237,7 @@ fn get_json(url: &str, token: &str) -> Result<Value, String> {
     let req = Agent::new(t)?.get(url).header("Authorization", &format!("Bearer {token}")).header("anthropic-beta", BETA_HEADER);
     let resp = req.call().map_err(|e| match e {
         Error::Status(401, ..) => RATE_401.to_string(),
+        Error::Status(403, _, r) => format!("{REFUSED}:{}", r.error_code().unwrap_or_default()),
         // Polling usage too eagerly gets the endpoint throttled; the caller
         // turns this into a backoff rather than another immediate retry.
         Error::Status(429, _, r) => {
@@ -267,7 +274,20 @@ fn newest_known(cfg: Option<&Value>, account_path: &str) -> Option<(u64, Value, 
 /// An account's limits; a reply that says signed out has no numbers, however
 /// it got there (a refresh the server turned down after the cache was read).
 pub(crate) fn fetch_limits(account_path: &str, force: bool) -> Result<AccountLimits, String> {
-    fetch_limits_read(account_path, force).map(no_numbers_signed_out)
+    fetch_limits_from(USAGE_URL, account_path, force)
+}
+
+/// `fetch_limits`, of the endpoint at `url`.
+fn fetch_limits_from(url: &str, account_path: &str, force: bool) -> Result<AccountLimits, String> {
+    let mut out = fetch_limits_read(url, account_path, force)?;
+    out.usage_refused =
+        login_now(account_path).is_some_and(|login| throttle::refusal_stands(account_path, login, out.fetched_at_ms, CACHE_FRESH_MS));
+    Ok(no_numbers_signed_out(out))
+}
+
+/// The credentials the folder holds now, as the holds tell them apart.
+fn login_now(account_path: &str) -> Option<throttle::Login> {
+    read_token(account_path).ok().map(|token| throttle::Login::of(&token.access))
 }
 
 /// `out` as it is where signed in; where not, its identity and why alone.
@@ -278,7 +298,7 @@ fn no_numbers_signed_out(out: AccountLimits) -> AccountLimits {
     AccountLimits { email: out.email, plan: out.plan, refresh_error: out.refresh_error, ..Default::default() }
 }
 
-fn fetch_limits_read(account_path: &str, force: bool) -> Result<AccountLimits, String> {
+fn fetch_limits_read(url: &str, account_path: &str, force: bool) -> Result<AccountLimits, String> {
     let mut out = AccountLimits { signed_in: signed_in(account_path), ..Default::default() };
 
     // Identity and plan come from the config the CLI wrote at login: no
@@ -313,9 +333,14 @@ fn fetch_limits_read(account_path: &str, force: bool) -> Result<AccountLimits, S
 
     // Inside a 429 cool-off: report the remaining hold instead of poking the
     // endpoint again. The frontend folds this into its own retry cadence.
+    // A refusal holds it too (`usage_refused` says so).
+    let who = signed_in_as(cfg.as_ref());
     if !force {
         if let Some(secs) = throttle::remaining(account_path) {
             out.rate_limited = Some(secs);
+            return Ok(out);
+        }
+        if login_now(account_path).is_some_and(|login| throttle::refusal_holds(account_path, login)) {
             return Ok(out);
         }
     }
@@ -350,15 +375,17 @@ fn fetch_limits_read(account_path: &str, force: bool) -> Result<AccountLimits, S
         }
     }
 
-    match get_json("https://api.anthropic.com/api/oauth/usage", &token.access) {
+    let login = throttle::Login::of(&token.access);
+    let in_use = || login_now(account_path);
+    match get_json(url, &token.access) {
         Ok(usage) => {
             let at = now_ms();
             apply_limits(&mut out, &usage["limits"]);
             out.source = Some("network".into());
             out.fetched_at_ms = Some(at as f64);
-            throttle::clear(account_path);
+            throttle::answered(account_path, login, in_use);
             if let Ok(mut m) = last_answer().lock() {
-                m.insert(account_path.to_string(), (at, usage["limits"].clone(), signed_in_as(cfg.as_ref())));
+                m.insert(account_path.to_string(), (at, usage["limits"].clone(), who));
             }
         }
         Err(e) if e.starts_with(RATE_429) => {
@@ -368,6 +395,10 @@ fn fetch_limits_read(account_path: &str, force: bool) -> Result<AccountLimits, S
         // Every account fails at once, on every poll, until the network is
         // back; the row already says it has no fresh numbers.
         Err(e) if e.starts_with(OFFLINE) => {}
+        Err(e) if e.starts_with(REFUSED) => {
+            let code = e.rsplit(':').next().filter(|code| !code.is_empty());
+            throttle::refused("limits", account_path, login, code, in_use);
+        }
         Err(e) => {
             crate::log::warn("limits", &format!("usage failed for {account_path}: {e}"));
             if !out.have_usage {
@@ -564,6 +595,38 @@ mod scoped_tests {
         last_answer().lock().unwrap().insert(path.clone(), (now_ms() - 60_000, without, Some("u1".into())));
         let out = fetch_limits(&path, false).unwrap();
         assert_eq!((out.h5, out.week, out.source.as_deref()), (Some(0.12), Some(0.4), Some("cache")));
+        last_answer().lock().unwrap().remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 403 holds the account: asked once, its old figures shown as such,
+    /// and asked at once by a Refresh, whose answer lifts the hold.
+    #[test]
+    fn a_refused_account_is_not_asked_again_and_its_figures_are_old() {
+        let rows = serde_json::json!([{ "kind": "weekly_all", "percent": 41, "resets_at": null }]);
+        let (dir, path) = account_with_cache("refused", NETWORK_EVERY_MS, rows);
+        let body = r#"{"type":"error","error":{"type":"permission_error","message":"no"}}"#;
+        let fresh = r#"{"limits":[{"kind":"weekly_all","percent":42,"resets_at":null}]}"#;
+        let no = ("403 Forbidden", body);
+        let (url, asked) = crate::http::answering(vec![no, no, no, ("200 OK", fresh)]);
+        let ask = |force| fetch_limits_from(&url, &path, force).unwrap();
+        for _ in 0..3 {
+            let out = ask(false);
+            assert_eq!((out.usage_refused, out.week), (true, Some(0.41)));
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "held after the first");
+        assert!(ask(true).usage_refused);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "a Refresh asks at once");
+        // The same user signed in anew.
+        let oauth = serde_json::json!({ "accessToken": "at-2", "refreshToken": "rt-2", "expiresAt": now_ms() + 3_600_000 });
+        std::fs::write(dir.join(".credentials.json"), serde_json::json!({ "claudeAiOauth": oauth }).to_string()).unwrap();
+        for _ in 0..2 {
+            assert!(ask(false).usage_refused);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked once more, and held in turn");
+        let out = ask(true);
+        assert_eq!((out.usage_refused, out.week), (false, Some(0.42)));
+        assert!(!ask(false).usage_refused);
         last_answer().lock().unwrap().remove(&path);
         let _ = std::fs::remove_dir_all(&dir);
     }

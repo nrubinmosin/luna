@@ -63,6 +63,9 @@ pub struct Usage {
     pub have_usage: bool,
     pub windows: Vec<Window>,
     pub sync: Standing,
+    /// The service refused to report usage (403) and has not answered since:
+    /// the numbers, if any, are old, whatever came of the polls after (`sync`).
+    pub refused: bool,
     /// When the numbers were taken, epoch ms, as the endpoint's answer says.
     pub fetched_at_ms: Option<f64>,
     /// Made while the window runs (or made again at its path): told to the
@@ -78,6 +81,7 @@ pub struct Round {
     pub have_usage: bool,
     pub stale: bool,
     pub rate_limited: Option<u64>,
+    pub refused: bool,
     pub fetched_at_ms: Option<f64>,
     /// None when the answer had no usable numbers.
     pub windows: Option<Vec<Window>>,
@@ -133,6 +137,7 @@ impl Round {
             have_usage: l.have_usage,
             stale: l.stale,
             rate_limited: l.rate_limited,
+            refused: l.usage_refused,
             fetched_at_ms: l.fetched_at_ms,
             windows: l.have_usage.then_some(windows),
         }
@@ -159,6 +164,7 @@ impl Round {
             have_usage: l.have_usage,
             stale: l.stale,
             rate_limited: l.rate_limited,
+            refused: l.usage_refused,
             fetched_at_ms: l.fetched_at_ms,
             windows: l.have_usage.then_some(windows),
         }
@@ -177,6 +183,7 @@ impl Usage {
             have_usage: false,
             windows: Vec::new(),
             sync: Standing::Loading,
+            refused: false,
             fetched_at_ms: None,
             made: false,
         }
@@ -217,11 +224,14 @@ impl Usage {
             {
                 self.plan = r.plan;
                 self.signed_in = r.signed_in;
+                // Refused: the numbers held are old too.
+                self.refused |= r.refused;
             }
             Some(r) => {
                 self.plan = r.plan;
                 self.signed_in = r.signed_in;
                 self.answered = true;
+                self.refused = r.refused;
                 let sync = if r.rate_limited.is_some() {
                     Some(Standing::Throttled)
                 } else if r.stale {
@@ -244,9 +254,30 @@ impl Usage {
     }
 
     /// No numbers to show and none on the way: what drives the retry cadence
-    /// (an account on cached numbers is serviceable).
+    /// (an account on cached numbers is serviceable, and a refused one is
+    /// held by the core: asking sooner or later is the same to it).
     pub fn unhappy(&self) -> bool {
-        self.sync != Standing::Ready && !self.have_usage
+        self.sync != Standing::Ready && !self.have_usage && !self.refused
+    }
+
+    /// What to say of an account whose usage was refused: in full, and as it
+    /// fits a narrow place.
+    pub fn refusal(&self) -> Option<(String, String)> {
+        if !self.refused {
+            return None;
+        }
+        let who = match self.provider {
+            Provider::Claude => "Anthropic",
+            Provider::Codex => "OpenAI",
+        };
+        let said = format!("{who} refused to report its usage (403).");
+        let short = format!("{who} refused usage (403).");
+        if !self.have_usage {
+            return Some((said, short));
+        }
+        let read = self.fetched_at_ms.and_then(crate::panels::millis).and_then(crate::panels::local_time);
+        let read = read.map(|at| format!(", read {at}")).unwrap_or_default();
+        Some((format!("{said} The figures are old{read}."), short))
     }
 }
 
@@ -484,6 +515,37 @@ mod tests {
         later.fetched_at_ms = Some(3_000.0);
         assert!(a.apply(Some(Round::claude(later))));
         assert_eq!((a.windows[0].used, a.fetched_at_ms), (0.7, Some(3_000.0)));
+    }
+
+    /// Refused, the kept numbers stay and are said to be old, until an answer
+    /// that is not.
+    #[test]
+    fn a_refused_account_says_its_numbers_are_old() {
+        let mut a = Usage::new(Provider::Claude, "work".into(), "p".into());
+        let mut held = claude(Some(0.5), true);
+        held.fetched_at_ms = Some(2_000.0);
+        a.apply(Some(Round::claude(held.clone())));
+        assert_eq!(a.refusal(), None);
+        let refused = ClaudeLimits { usage_refused: true, ..held.clone() };
+        assert!(a.apply(Some(Round::claude(refused.clone()))));
+        assert_eq!((a.refused, a.windows.len(), a.unhappy()), (true, 3, false));
+        assert!(a.refusal().unwrap().0.starts_with("Anthropic refused to report its usage (403). The figures are old, read "));
+        // Neither a 429 nor a failed poll after it takes the mark away.
+        a.apply(Some(Round { signed_in: true, rate_limited: Some(60), refused: true, ..Default::default() }));
+        assert_eq!((a.sync, a.refused), (Standing::Throttled, true));
+        a.apply(None);
+        assert_eq!((a.sync, a.refused), (Standing::Error, true));
+        assert!(a.refusal().is_some());
+        // Numbers older than those held are not taken; the refusal is.
+        a.apply(Some(Round::claude(held.clone())));
+        assert_eq!((a.sync, a.refused), (Standing::Ready, false));
+        a.apply(Some(Round::claude(ClaudeLimits { fetched_at_ms: Some(1_000.0), ..refused })));
+        assert_eq!((a.refused, a.fetched_at_ms), (true, Some(2_000.0)));
+        // Nothing to show: said so, and no reason to hurry back.
+        let mut none = Usage::new(Provider::Codex, "home".into(), "q".into());
+        none.apply(Some(Round { signed_in: true, refused: true, ..Default::default() }));
+        assert_eq!((none.refused, none.unhappy()), (true, false));
+        assert_eq!(none.refusal().unwrap().0, "OpenAI refused to report its usage (403).");
     }
 
     #[test]

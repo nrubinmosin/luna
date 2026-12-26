@@ -67,6 +67,15 @@ fn outage_line(cause: &str) -> String {
     format!("guest relay ended ({cause}); Docker Desktop's Linux engine endpoint was also absent")
 }
 
+/// Whether `core` is this environment's in all but its build, which is what an
+/// update of Luna leaves until the environment is updated too.
+fn of_another_build_only(core: &ipc::Welcome, environment: &str) -> bool {
+    !same_release(core)
+        && core.refused.is_none()
+        && core.has_incarnation()
+        && core.guest.as_ref() == Some(&GuestIdentity::expected(environment.into()))
+}
+
 /// The link to a guest core this window may not use. `mismatch` is one of
 /// another version or build alone, which an update puts right. One of this very
 /// build refused the window or is not the one expected: there is no contact
@@ -121,6 +130,23 @@ fn retried_attach_reason(error: &AttachError) -> Option<&str> {
         AttachError::Hello { reason, .. } => Some(reason),
         _ => None,
     }
+}
+
+#[test]
+fn only_another_build_is_expected_of_a_guest_core() {
+    let id = "0".repeat(32);
+    let core = |version: &str, refused: Option<&str>, environment: &str| -> ipc::Welcome {
+        serde_json::from_value(serde_json::json!({
+            "incarnation": "a".repeat(32), "pid": 1, "version": version, "build": "", "fingerprint": env!("LUNA_CORE_FP"),
+            "started": 0, "refused": refused, "guest": GuestIdentity::expected(environment.into()),
+        }))
+        .unwrap()
+    };
+    assert!(of_another_build_only(&core("0.0.1", None, &id), &id));
+    // The same build, or anything else wrong with it, is worth a warning.
+    assert!(!of_another_build_only(&core(env!("CARGO_PKG_VERSION"), None, &id), &id));
+    assert!(!of_another_build_only(&core("0.0.1", Some("it runs as administrator"), &id), &id));
+    assert!(!of_another_build_only(&core("0.0.1", None, &"1".repeat(32)), &id));
 }
 
 #[test]
@@ -295,6 +321,7 @@ impl GuestLink {
                         };
                         let reason =
                             reason.map(|why| why.chars().take(240).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>());
+                        let expected = matches!(&error, AttachError::Mismatch(core) if of_another_build_only(core, self.id.as_str()));
                         let state = match error {
                             AttachError::Changed => LinkState {
                                 state: "down",
@@ -315,7 +342,11 @@ impl GuestLink {
                             let mut warnings = ATTACH_WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
                             warnings.entry(self.id.clone()).or_default().warn(why, grace, Instant::now())
                         }) {
-                            crate::log::warn("core", &format!("guest attachment for {}: {reason}", self.id.as_str()));
+                            let line = format!("guest attachment for {}: {reason}", self.id.as_str());
+                            match expected {
+                                true => crate::log::info("core", &line),
+                                false => crate::log::warn("core", &line),
+                            }
                         }
                         if !retry {
                             return;

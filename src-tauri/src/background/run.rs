@@ -1215,9 +1215,10 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
     if let (Provider::Codex, Some(pid)) = (provider, pid) {
         watch(id, pid);
     }
+    let of = pid.map_or_else(|| "unknown".into(), |pid| pid.to_string());
     crate::log::info(
         "background",
-        &format!("{} turn started, pid {pid:?}: {} {}", crate::agents::label(id), provider.as_str(), args_for_log(id, &args)),
+        &format!("{} turn started, pid {of}: {} {}", crate::agents::label(id), provider.as_str(), args_for_log(id, &args)),
     );
     // The reader waits on the other end; should it be gone, the turn still
     // ends here rather than with nobody to say so.
@@ -1273,12 +1274,36 @@ fn put_in_job(e: &mut Entry, id: &str, pid: u32) -> bool {
     e.job.is_some()
 }
 
-/// A turn's arguments as the log keeps them. The chat's hook URL carries its
-/// secret (an argument that held it would be a `-c` override) and goes in as
-/// what it is.
+/// A turn's arguments as the log keeps them: what differs between helpers and
+/// turns. What every turn of its CLI carries, and where Luna's own files for it
+/// are, is left out. The chat's hook URL carries its secret (an argument that
+/// held it would be a `-c` override) and goes in as what it is.
 fn args_for_log(id: &str, args: &[String]) -> String {
-    let urls: Vec<(String, &str)> = crate::hub::hook_url(id).map(|url| (url, "<hook-url>")).into_iter().collect();
-    args.iter().map(|a| urls.iter().fold(a.clone(), |s, (url, to)| s.replace(url.as_str(), to))).collect::<Vec<_>>().join(" ")
+    let url = crate::hub::hook_url(id);
+    let mut shown = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-p" | "--verbose" | "--replay-user-messages" | "app-server" => {}
+            "--input-format"
+            | "--output-format"
+            | "--permission-prompt-tool"
+            | "--allowedTools"
+            | "--mcp-config"
+            | "--settings"
+            | "--add-dir"
+            | "--listen" => {
+                args.next();
+            }
+            "-c" => {
+                if let Some(value) = args.next().filter(|value| *value != crate::codex::snapshot::NO_STARTUP_PLUGINS) {
+                    shown.extend([arg, value]);
+                }
+            }
+            _ => shown.push(arg),
+        }
+    }
+    shown.iter().map(|a| url.iter().fold((*a).clone(), |s, url| s.replace(url.as_str(), "<hook-url>"))).collect::<Vec<_>>().join(" ")
 }
 
 /// The turn has taken in its opening batch. Returns whether it held any text.
@@ -1516,6 +1541,17 @@ mod tests {
         let args: Vec<String> = ["-c".into(), format!("hooks.Stop=[{{command='curl {hook}'}}]"), "--model".into(), "opus".into()].into();
         let shown = args_for_log("log-1", &args);
         assert!(shown == "-c hooks.Stop=[{command='curl <hook-url>'}] --model opus", "only the hook URL is redacted");
+    }
+
+    #[test]
+    fn a_turns_line_keeps_the_arguments_that_vary() {
+        let shown = |line: &str| args_for_log("log-2", &line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let claude = "-p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --model opus \
+                      --resume a1 --permission-prompt-tool stdio --mcp-config m.json --allowedTools a,b --settings s.json --add-dir d";
+        let claude: Vec<&str> = claude.split_whitespace().collect();
+        assert_eq!(shown(&claude.join(" ")), "--model opus --resume a1");
+        let codex = format!("app-server --listen stdio:// -c {} -c approval_policy=\"never\"", crate::codex::snapshot::NO_STARTUP_PLUGINS);
+        assert_eq!(shown(&codex), "-c approval_policy=\"never\"");
     }
 
     #[test]

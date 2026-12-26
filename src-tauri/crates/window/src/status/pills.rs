@@ -49,16 +49,22 @@ pub(super) struct Reading<'a> {
     blocked: bool,
     percent: Option<i64>,
     reset: Option<String>,
+    /// A word beside the meter: its usage was refused, so the figure is old
+    /// or there is none.
+    note: Option<&'static str>,
 }
 
 impl<'a> Reading<'a> {
     pub(super) fn new(account: &'a Usage, blocked: bool, now: u64) -> Self {
         let window = account.meter_window();
+        let refused = account.refused;
         Self {
             account,
             blocked,
             percent: window.map(usage::percent),
-            reset: window.and_then(|w| w.reset_at.as_deref()).map(|at| usage::fmt_reset(Some(at), now)),
+            // Not beside "old", where the two would read as one: "5d old".
+            reset: window.filter(|_| !refused).and_then(|w| w.reset_at.as_deref()).map(|at| usage::fmt_reset(Some(at), now)),
+            note: refused.then_some(if window.is_some() { "old" } else { "refused" }),
         }
     }
 
@@ -73,6 +79,9 @@ impl<'a> Reading<'a> {
         }
         if let Some(reset) = &self.reset {
             width += GAP + text_width(reset);
+        }
+        if let Some(note) = self.note {
+            width += GAP + text_width(note);
         }
         width
     }
@@ -97,6 +106,10 @@ impl<'a> Reading<'a> {
         if self.blocked {
             lines.push("Agents may not use this account.".into());
         }
+        if let Some((said, _)) = a.refusal() {
+            lines.push(said.into());
+            lines.push("Refresh on its Accounts page asks again.".into());
+        }
         if a.signed_in {
             lines.extend(a.windows.iter().map(|w| {
                 let pct = usage::percent(w);
@@ -120,6 +133,8 @@ impl<'a> Reading<'a> {
         } else {
             let fill = if self.blocked {
                 p.error
+            } else if self.note.is_some() {
+                p.attention
             } else if a.signed_in {
                 p.ok
             } else {
@@ -144,7 +159,8 @@ impl<'a> Reading<'a> {
                 self.reset
                     .iter()
                     .map(|reset| div().w(u(text_width(reset))).flex_none().font_weight(FontWeight::NORMAL).child(reset.clone())),
-            );
+            )
+            .children(self.note.map(|note| div().w(u(text_width(note))).flex_none().font_weight(FontWeight::NORMAL).child(note)));
         kit::capsule_gel(gel, true, row)
             .w(u(self.width()))
             .id(("status-account", index))

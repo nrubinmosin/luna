@@ -682,7 +682,7 @@ impl Parser {
         }
         Budget::release(&self.budget.output, dropped);
         Budget::release(&self.budget.pieces, pieces - kept.len());
-        log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
+        log::debug!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
         if let Some(replay) = before {
             s.copy.replay(&replay.backlog);

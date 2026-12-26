@@ -24,6 +24,32 @@ use std::time::Duration;
 /// download streams instead (`each_piece`).
 const BODY_MAX: usize = 10 << 20;
 
+/// The most of an error answer read for its code (`error_code`).
+const ERROR_MAX: usize = 64 << 10;
+
+/// The error codes of the two providers that a log may carry. A code is the
+/// server's text, so only one of these words goes on; another is left out.
+const KNOWN_CODES: [&str; 18] = [
+    "account_deactivated",
+    "api_error",
+    "authentication_error",
+    "billing_error",
+    "deactivated_workspace",
+    "insufficient_permissions",
+    "insufficient_quota",
+    "invalid_api_key",
+    "invalid_request_error",
+    "not_found_error",
+    "overloaded_error",
+    "permission_error",
+    "rate_limit_error",
+    "request_too_large",
+    "timeout_error",
+    "token_expired",
+    "token_revoked",
+    "unsupported_country_region_territory",
+];
+
 /// How long a request may take: to connect, between two reads of the answer,
 /// and, where set, from the name lookup to the last byte.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,7 +173,7 @@ impl Request {
     /// Sends it and waits for the head of the answer. A status outside
     /// 200-299 is an `Error::Status`, with the answer to read.
     pub fn call(self) -> Result<Response, Error> {
-        let client = client(self.timeouts, !self.credentialed()).map_err(Error::Transport)?;
+        let client = client(self.timeouts, !self.credentialed()).map_err(|why| Error::Transport(Failure { why, offline: false }))?;
         let mut req = client.request(self.method, &self.url);
         for (name, value) in &self.headers {
             req = req.header(name.as_str(), value.as_str());
@@ -160,7 +186,8 @@ impl Request {
         };
         // The future made on the runtime too: reqwest starts the total
         // timeout's timer as it makes it.
-        let resp = block_on(async move { req.send().await }).map_err(|e| Error::Transport(describe(&e)))?;
+        let resp =
+            block_on(async move { req.send().await }).map_err(|e| Error::Transport(Failure { offline: offline(&e), why: describe(&e) }))?;
         let resp = Response { inner: resp };
         let status = resp.status();
         if (200..300).contains(&status) {
@@ -213,20 +240,67 @@ impl Response {
     pub fn json<T: DeserializeOwned>(self) -> Result<T, String> {
         serde_json::from_slice(&self.bytes(BODY_MAX)?).map_err(|e| e.to_string())
     }
+
+    /// The error a JSON error answer names, for the log, where it is one of
+    /// `KNOWN_CODES`: `error.code`, `error.type` or `detail.code`. Nothing
+    /// else of the body (a message, an address, a token) goes with it.
+    pub fn error_code(self) -> Option<&'static str> {
+        let body = self.bytes(ERROR_MAX).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).unwrap_or_default();
+        ["/error/code", "/error/type", "/detail/code"]
+            .iter()
+            .filter_map(|at| body.pointer(at)?.as_str())
+            .find_map(|named| KNOWN_CODES.into_iter().find(|known| *known == named))
+    }
+}
+
+/// Why a request got no answer.
+#[derive(Debug)]
+pub struct Failure {
+    why: String,
+    /// The network is not there: no route, the name not found, the connection
+    /// refused or timed out. Anything else (TLS, a connection cut, a request
+    /// that could not be made) is a fault to look into.
+    pub offline: bool,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// Whether `e` is the network not being there (`Failure::offline`): only a
+/// failure to connect can be.
+fn offline(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable, TimedOut};
+    if !e.is_connect() {
+        return false;
+    }
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let kind = c.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+        if matches!(kind, Some(AddrNotAvailable | ConnectionRefused | HostUnreachable | NetworkDown | NetworkUnreachable | TimedOut))
+            || c.to_string().starts_with("dns error")
+        {
+            return true;
+        }
+        cause = c.source();
+    }
+    e.is_timeout()
 }
 
 pub enum Error {
     /// An answer, of this status, for this URL.
     Status(u16, String, Box<Response>),
     /// No answer: the name, the connection, TLS or a timeout failed.
-    Transport(String),
+    Transport(Failure),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Status(code, url, _) => write!(f, "{url}: status code {code}"),
-            Error::Transport(why) => f.write_str(why),
+            Error::Transport(failure) => failure.fmt(f),
         }
     }
 }
@@ -246,6 +320,27 @@ fn describe(e: &reqwest::Error) -> String {
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     crate::runtime::block_on(f)
+}
+
+/// A local server for a test that takes one request per answer, each a status
+/// line's end and a JSON body, in turn; how many came.
+#[cfg(test)]
+pub(crate) fn answering(answers: Vec<(&'static str, &'static str)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for (status, body) in answers {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0u8; 4096]);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = conn.write_all(format!("{head}{body}").as_bytes());
+        }
+    });
+    (url, asked)
 }
 
 #[cfg(test)]
@@ -328,6 +423,25 @@ mod tests {
     }
 
     #[test]
+    fn an_error_answers_code_is_one_luna_knows_or_nothing() {
+        let code_of = |body: &str| {
+            let answer = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            match agent().get(&serve_bytes(answer.into_bytes()).0).call() {
+                Err(Error::Status(403, _, resp)) => resp.error_code(),
+                _ => panic!("no 403"),
+            }
+        };
+        let named = r#"{"type":"error","error":{"type":"permission_error","message":"me@example.com"}}"#;
+        assert_eq!(code_of(named), Some("permission_error"));
+        assert_eq!(code_of(r#"{"error":{"type":"invalid_request_error","code":"account_deactivated"}}"#), Some("account_deactivated"));
+        assert_eq!(code_of(r#"{"detail":{"code":"deactivated_workspace"}}"#), Some("deactivated_workspace"));
+        // A word that only looks like a code is the server's text all the same.
+        for none in [r#"{"error":{"type":"example.com"}}"#, r#"{"error":{"code":"acme_team"}}"#, "<html>blocked</html>", ""] {
+            assert_eq!(code_of(none), None, "{none}");
+        }
+    }
+
+    #[test]
     fn a_body_past_its_limit_is_refused() {
         let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789");
         let refused = agent().get(&url).call().ok().unwrap().bytes(9).unwrap_err();
@@ -371,11 +485,32 @@ mod tests {
     }
 
     #[test]
+    fn only_a_network_that_is_not_there_is_offline() {
+        let offline = |url: &str| match agent().get(url).call() {
+            Err(Error::Transport(failure)) => (failure.offline, failure.to_string()),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("{url} answered"),
+        };
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        for url in [format!("http://{addr}/"), "http://luna.invalid/".into()] {
+            let (gone, why) = offline(&url);
+            assert!(gone, "{why}");
+        }
+        // Cut before an answer, TLS that fails, a request that cannot be made.
+        let cut = serve("");
+        let plain = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").replace("http://", "https://");
+        for url in [cut, plain, "http://[".into()] {
+            let (gone, why) = offline(&url);
+            assert!(!gone, "{why}");
+        }
+    }
+
+    #[test]
     fn no_answer_says_why() {
         // A port nothing listens on: bound, then let go.
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         match agent().get(&format!("http://{addr}/")).call() {
-            Err(Error::Transport(why)) => assert!(why.contains(&addr.to_string()) && why.contains(": "), "{why}"),
+            Err(Error::Transport(Failure { why, .. })) => assert!(why.contains(&addr.to_string()) && why.contains(": "), "{why}"),
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("nothing listens there"),
         }

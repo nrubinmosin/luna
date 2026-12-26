@@ -933,6 +933,7 @@ mod tests {
         // The window knows a refusal by these words.
         for why in [BUSY.to_owned(), UNNAMED.to_owned(), MOMENTARY.to_owned(), format!("{OUTSIDE_WORK}sleep. Close it and retry.")] {
             assert!(luna_window::held_by_work(&why), "{why}");
+            assert!(luna_window::panels::refusal(&why), "{why}");
         }
         assert!(!luna_window::held_by_work(INVALID));
     }

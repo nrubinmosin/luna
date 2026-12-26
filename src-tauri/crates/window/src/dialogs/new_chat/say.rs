@@ -243,24 +243,36 @@ pub(super) fn used(u: Option<&Usage>, now_ms: u64, short: bool) -> (Level, Strin
     if u.signed_out() {
         return (Level::Out, "not signed in".into());
     }
+    let refused = u.refused;
     let Some(w) = fullest(u, now_ms) else {
         let words = match u.sync {
             usage::Standing::Loading => "",
+            _ if refused && short => "refused",
+            _ if refused => "usage refused",
             _ if short => "not known",
             _ => "limits not known",
         };
-        return (Level::Quiet, words.into());
+        return (if refused { Level::Near } else { Level::Quiet }, words.into());
+    };
+    // Refused since it was read: said to be old, and marked.
+    let old = match (refused, short) {
+        (false, _) => "",
+        (true, true) => ", old",
+        (true, false) => ", old figure",
     };
     let percent = usage::percent(w);
     if percent >= 100 {
-        return (Level::Out, if short { "used up".into() } else { format!("{} used up", limit_name(&w.label)) });
+        let words = if short { "used up".into() } else { format!("{} used up", limit_name(&w.label)) };
+        return (Level::Out, words + old);
     }
     let level = match percent {
         90.. => Level::Out,
         70.. => Level::Near,
+        _ if refused => Level::Near,
         _ => Level::Quiet,
     };
-    (level, if short { format!("{percent}% used") } else { format!("{percent}% of its {} used", w.label.replace(" · ", " ")) })
+    let words = if short { format!("{percent}% used") } else { format!("{percent}% of its {} used", w.label.replace(" · ", " ")) };
+    (level, words + old)
 }
 
 /// The fullest limit, past none that has started over since it was read.
@@ -455,6 +467,14 @@ mod tests {
         let short = |w: &[(&str, f64, &str)]| used(Some(&account(w)), now, true);
         assert_eq!(short(&[("Fable · week", 0.88, later)]), (Level::Near, "88% used".into()));
         assert_eq!(short(&[("5 hours", 1., later)]), (Level::Out, "used up".into()));
+        // Refused since: the figure is said to be old, and marked.
+        let mut old = account(&[("week", 0.52, later)]);
+        old.refused = true;
+        assert_eq!(used(Some(&old), now, false), (Level::Near, "52% of its week used, old figure".into()));
+        old.sync = usage::Standing::Throttled;
+        assert_eq!(used(Some(&old), now, true), (Level::Near, "52% used, old".into()));
+        old.windows.clear();
+        assert_eq!(used(Some(&old), now, false), (Level::Near, "usage refused".into()));
         // One that has started over since says nothing of now.
         assert_eq!(row(&[("5 hours", 1., "2026-12-24T08:00:00Z")]), (Level::Quiet, "limits not known".into()));
         assert_eq!(used(None, now, false), (Level::Quiet, String::new()));

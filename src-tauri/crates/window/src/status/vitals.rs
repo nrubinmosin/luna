@@ -117,7 +117,7 @@ const CONFIRMED_FOR_ANOTHER_CORE: &str =
 /// (`Vitals::proceed`): one started since (a chat opened, a helper an agent
 /// spawned), or any, where it said none stops. The core refuses the stop as
 /// well, for one the window has not heard of yet (pty `stop_all_sessions`).
-const SESSIONS_CHANGED: &str = "a session runs that this install's confirmation did not count among those it stops, so nothing is stopped or installed on that word: look again before installing";
+pub(crate) const SESSIONS_CHANGED: &str = "a session runs that this install's confirmation did not count among those it stops, so nothing is stopped or installed on that word: look again before installing";
 
 /// The panel open over the bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,10 +962,13 @@ impl Vitals {
                 };
                 let taken = a.fetched_at_ms.filter(|_| a.have_usage).and_then(crate::panels::millis);
                 let taken = taken.and_then(crate::panels::instant).map(|at| usage::iso(at.as_millisecond()));
-                (
-                    format!("{}/{}", provider_key(a.provider), a.name),
-                    json!({ "signedIn": a.signed_in, "plan": a.plan.clone().unwrap_or_else(|| "—".into()), "limits": limits, "takenAt": taken, "made": a.made }),
-                )
+                let mut row = json!({ "signedIn": a.signed_in, "plan": a.plan.clone().unwrap_or_else(|| "—".into()), "limits": limits, "takenAt": taken, "made": a.made });
+                // Refused since: the figures, these or the ones the core
+                // holds, are old.
+                if a.refused {
+                    row["old"] = true.into();
+                }
+                (format!("{}/{}", provider_key(a.provider), a.name), row)
             })
             .collect();
         let told = Value::Object(usage);
@@ -1652,7 +1655,7 @@ impl Vitals {
     /// under it, it is let go, so the next click checks again rather than
     /// ask for it once more.
     fn fail(&mut self, offer: desktop::Offer, why: String, cx: &mut Context<Self>) {
-        log::warn!("update: {why}");
+        crate::panels::log_failure("update", &why);
         self.resume(cx);
         let offer = (why != desktop::OFFER_CHANGED && why != CORE_CHANGED).then_some(offer);
         self.update = Update::Failed { offer, why };

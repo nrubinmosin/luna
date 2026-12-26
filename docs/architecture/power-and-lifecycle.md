@@ -546,7 +546,11 @@ first. Only on consent does Luna ask guests to wind down in parallel
 - An armed rule that does not fire logs `armed, not firing: <chat> <why>` on
   change (at most once a minute) and every 10 minutes; the hold logs
   `awake hold set: <who>` / `let go: … last held by <who>` and every hour what
-  keeps it (`HOLD_LOG_EVERY_MS`).
+  keeps it (`HOLD_LOG_EVERY_MS`). Arming, disarming and these lines are INFO.
+  `<why>` says what a chat does without the names of the commands and tasks it
+  runs, names a helper by its id alone, and of an environment's sessions says
+  only that they work or wait, as their words are the guest's
+  (`power/rule.rs` `blockers`).
 
 ## Core and window lifecycle
 
@@ -912,9 +916,13 @@ Successful launch handovers, announced exits, ordinary build-to-build
 core replacements, and event-loop recovery are INFO. A stalled event loop, a
 held heartbeat, a lost core connection, and an unannounced exit are WARN.
 
-A helper turn's line gives the CLI's arguments with the chat's hook
-URL, which carries its secret, as `<hook-url>`, and the
-helper's identity line as its length (`background/run.rs` `args_for_log`).
+An MCP call refused for what its caller asked (an unknown session, a scope it
+may not use, arguments that do not fit) is INFO; one that was allowed and
+failed warns (`mcp/dispatch.rs`).
+
+A helper turn's line gives the CLI's arguments that vary between helpers and
+turns, with the chat's hook URL, which carries its secret, as `<hook-url>`
+(`background/run.rs` `args_for_log`).
 What was written for a session (a prompt, `constraints`, what a subagent was
 for) is logged as a count, or as the path of the private file that holds it.
 A failed helper turn is logged by its kind, its exit code and Luna's own words;
@@ -923,9 +931,10 @@ Sessions are named by id, and by name where a person or a caller gave it
 (`agents::label`; `Registry::given`): one that Luna or a CLI made from what was
 asked stays out. `agents::shown` is the name for a person or a session that may
 see it, and `agents::for_log` takes made names out of a text that has them. An
-earlier version's log lines stay as they were written. Every line names the version; each launch opens with a
-`START` line. gpui's and the window crate's own warnings and errors come in
-through the `log` facade (native.rs `ToLunaLog`).
+earlier version's log lines stay as they were written. Every line names the
+version; each launch opens with a `START` line. gpui's and the window crate's
+own warnings and errors, and the window crate's information, come in through the
+`log` facade (native.rs `ToLunaLog`).
 
 **The queue** (`log/queue.rs`). In the window and the core one thread writes the
 file, under the lock the processes share and across its rotation; the exit

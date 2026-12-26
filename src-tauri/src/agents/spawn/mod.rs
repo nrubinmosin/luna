@@ -738,7 +738,6 @@ pub fn set_agent_settings(on: bool) -> Result<HelperSettings, String> {
 pub fn set_max_helpers(n: u32) -> Result<HelperSettings, String> {
     let n = n.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end());
     crate::settings::update(|s| s.max_helpers = n)?;
-    crate::log::info("agents", &format!("places on a line: {n}"));
     max_helpers_changed();
     Ok(helper_settings())
 }

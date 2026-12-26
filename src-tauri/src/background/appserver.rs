@@ -48,6 +48,7 @@ const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const HANDSHAKE_MS: u64 = 3 * 60 * 1000;
 /// How often a turn is looked at for that (`watch`).
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const SLOW_CONFIG_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
 enum ConfigExchange {
     // Only protocol fixtures initialize an already prepared thread.
@@ -489,8 +490,12 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
             if let Some(launch) = &e.compaction {
                 heard.compaction = Some((launch.account_path.clone(), launch.start, compaction));
             }
-            let keys = applied.iter().map(|item| item.key).collect::<Vec<_>>().join(", ");
-            crate::log::info("codex-config", &format!("helper config/read replied in {} ms, applied [{keys}]", elapsed.as_millis()));
+            // A helper's turn waits on this answer: worth a line only when it
+            // took long.
+            if elapsed >= SLOW_CONFIG_READ {
+                let keys = applied.iter().map(|item| item.key).collect::<Vec<_>>().join(", ");
+                crate::log::info("codex-config", &format!("helper config/read replied in {} ms, applied [{keys}]", elapsed.as_millis()));
+            }
             let line = request(OPEN, open["method"].as_str().expect("prepared open has a method"), open["params"].clone());
             if let Some(rpc) = rpc_mut(e) {
                 rpc.exchange = ConfigExchange::Ready;

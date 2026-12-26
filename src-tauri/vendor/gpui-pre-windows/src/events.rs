@@ -971,8 +971,15 @@ impl WindowsWindowInner {
 
     fn handle_display_change_msg(&self, handle: HWND) -> Option<isize> {
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-        if new_monitor.is_invalid() {
-            log::error!("No monitor detected!");
+        // luna patch (7): a window with no monitor (they sleep, a remote
+        // session ends, or it is stranded off the layout) is said once, until a
+        // change finds it one again: every change while it lasts comes here.
+        let lost = new_monitor.is_invalid();
+        let told = self.state.no_monitor.replace(lost);
+        if lost {
+            if !told {
+                log::warn!("No monitor detected!");
+            }
             return None;
         }
         let new_display = WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(new_monitor))?;

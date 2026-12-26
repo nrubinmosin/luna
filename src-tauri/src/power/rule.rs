@@ -24,15 +24,29 @@ fn last_of(summary: &Summary, now: Instant) -> Instant {
     summary.last_activity.unwrap_or(now)
 }
 
-/// One line naming every session that is active, or "" when none is, for the
-/// log.
+/// One line for the log naming every session that is active, or "" when none
+/// is: what each does, without the commands and tasks it runs by name, and a
+/// helper by its id alone, as its name may say its task. Of an environment's
+/// sessions only that they work or wait: their words are the guest's, with
+/// all of those names in them.
 pub(super) fn blockers(summary: &Summary) -> String {
+    let named = |id: &str| if crate::agents::parent_of(id).is_some() { id.to_owned() } else { crate::agents::label(id) };
+    let unnamed = |life: &crate::activity::Life| {
+        let mut life = life.clone();
+        life.background.names.clear();
+        life.why()
+    };
+    let remote = |h: &Holder| match (h.ours, h.waiting) {
+        (true, _) => format!("{} · {} — {}", h.target, h.name, h.reason),
+        (false, true) => format!("{} · a session waiting for an answer", h.target),
+        (false, false) => format!("{} · a session at work", h.target),
+    };
     summary
         .sessions
         .iter()
         .filter(|s| s.busy)
-        .map(|s| format!("{} {}", crate::agents::label(&s.id), s.why()))
-        .chain(summary.remote.iter().map(Holder::line))
+        .map(|s| format!("{} {}", named(&s.id), unnamed(&s.life)))
+        .chain(summary.remote.iter().map(remote))
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -377,10 +391,10 @@ pub fn tick(summary: &Summary, fresh: impl FnOnce() -> Summary) {
             let who =
                 summary.sessions.iter().filter(|s| s.busy).map(|s| format!("{} {:?}", s.id, s.life.phase)).collect::<Vec<_>>().join(" | ");
             if blocked_log_due(&mut st, &who, now_wall) {
-                crate::log::warn("power", &format!("armed, not firing: {}", why_held(&st, summary)));
+                crate::log::info("power", &format!("armed, not firing: {}", why_held(&st, summary)));
             }
         } else if !st.blocked_why.is_empty() {
-            crate::log::warn("power", "armed, nothing active; countdown when the quiet window is full");
+            crate::log::info("power", "armed, nothing active; countdown when the quiet window is full");
             st.blocked_why.clear();
             st.blocked_logged_ms = 0;
         }
@@ -491,6 +505,43 @@ mod tests {
     use super::*;
 
     const END: u64 = 60_000 + COUNTDOWN_MS;
+
+    #[test]
+    fn the_blockers_line_names_no_command_task_or_helper() {
+        use crate::activity::{Background, Life, Phase, SessionLife};
+        use crate::agents::{forget, register, set_name};
+        use crate::provider::Provider;
+
+        let (chat, helper) = ("blockers-chat", "blockers-helper");
+        register(chat, Provider::Claude, "C:/p", "C:/acc/one", None, true, serde_json::json!({}));
+        register(helper, Provider::Claude, "C:/p", "C:/acc/one", Some(chat), true, serde_json::json!({}));
+        set_name(chat, "Shop", true);
+        set_name(helper, "Rotate the signing key", true);
+        let background = Background { shells: 1, names: vec!["curl example.test".into()], ..Default::default() };
+        let running = Life { phase: Phase::Running, background, ..Default::default() };
+        let mut summary = Summary::of(vec![SessionLife::of(chat, running.clone()), SessionLife::of(helper, running)], Instant::now());
+        Pulse {
+            active: 1,
+            holders: vec![Holder {
+                name: "Deploy the site".into(),
+                reason: "mid-turn, running 1 shell, scp site.tar".into(),
+                processes: vec!["scp".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .add("build", &mut summary);
+        hold(&mut summary, "other", "state not known yet");
+
+        let line = blockers(&summary);
+        forget(helper);
+        forget(chat);
+        assert_eq!(
+            line,
+            "blockers-chat \"Shop\" mid-turn, running 1 shell | blockers-helper mid-turn, running 1 shell \
+             | build · a session at work | other · Environment — state not known yet"
+        );
+    }
 
     #[test]
     fn an_unread_answer_allows_countdown_but_a_place_refusal_holds_it() {

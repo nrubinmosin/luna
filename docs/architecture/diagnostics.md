@@ -155,7 +155,8 @@ until it connects again, across successive Attach attempts. Terminal
 failures warn immediately. Retried failures warn on the
 first failed retry at least 15 seconds after that reason first appeared.
 A failed hello can take the first warning to about 46 seconds from the
-first attempt.
+first attempt. A guest core that differs from the recorded environment in
+its build alone, as after an update of Luna, is an INFO record instead.
 Guest control also checks its 15-second grace on retry. With exponential
 backoff the warning can first appear around 30 seconds. Maintenance and
 the 60-second settling period quiet control admission contention. Malformed
@@ -164,8 +165,19 @@ warn. Engine outages clear the first-contact timer. A disconnected guest's accou
 resumes when its link comes up.
 
 The Windows log bridge omits GPUI's access-denied cursor lookup on an
-inaccessible input desktop. Failed drawing and device loss retain their
-original detail.
+inaccessible input desktop. "No monitor detected!", when a window's display
+changes while it is on no monitor, is one warning until a change finds it one
+again (vendor/PATCHES.md, patch 7). Failed drawing and device loss retain
+their original detail.
+
+A warning is for something a person or a developer should look into. A
+refusal the person was shown (work holds an environment, a folder Luna
+protects, a confirmation that no longer covers what runs;
+`panels::refusal`) and a caller's own mistake in an MCP call are not
+failures: they are written at INFO. The window knows a refusal by the whole
+message its producer sends, so a failure that quotes one still warns. Its
+bridge passes the INFO of Luna's own window code, and that of GPUI and the
+crates under it stays out (`native.rs` `bridged`).
 
 The watchdog and the core's existing activity tick take cumulative CPU
 readings. On an incident, the writer compares a fresh reading with a baseline

@@ -421,12 +421,47 @@ impl From<Provider> for crate::term::paste::Provider {
     }
 }
 
+/// Whether `why` is one of Luna's refusals, a thing asked for that was not done
+/// and that the person read where they asked: something holds it, it is not as
+/// they confirmed it, or Luna will not give it. Errors cross as words, so a
+/// refusal is the whole message its producer sends (each producer's tests hold
+/// that it is known here): a failure that only quotes one is still a failure.
+/// Anything else is for someone to look into.
+pub fn refusal(why: &str) -> bool {
+    // The core's: `environments/update.rs` (`BUSY`), `environments/host_read.rs`
+    // (the folders it will not give a guest), `pty/control.rs` (`UNCONFIRMED`).
+    const REFUSALS: [&str; 7] = [
+        "This environment is in use. An open chat counts, even an idle one: end it with /exit. Let sign-ins, helpers, and removals \
+         finish. If Luna cannot open its chats, stop its container in Docker Desktop instead.",
+        "Luna protects the Windows user profile because it can contain personal files and credentials.",
+        "Luna protects its data folder because it holds private settings and session data.",
+        "Luna protects CLI account folders because they can contain sign-in credentials.",
+        "Luna protects the test build's account folders because they can contain sign-in credentials.",
+        "Luna refuses a whole Windows drive because it can contain private files and credentials.",
+        "a session runs that the update's confirmation did not count among those it stops, so none is stopped: look again before installing",
+    ];
+    // `OUTSIDE_WORK` of `environments/update.rs`, which names the process.
+    why.starts_with("A process outside Luna's sessions is still running: ")
+        || why == crate::environments::ENVIRONMENT_CHANGED
+        || why == crate::status::vitals::SESSIONS_CHANGED
+        || REFUSALS.contains(&why)
+}
+
+/// A command that failed: a refusal is information, the rest a warning.
+pub(crate) fn log_failure(cmd: &str, why: &str) {
+    if refusal(why) {
+        log::info!("{cmd}: {why}");
+    } else {
+        log::warn!("{cmd}: {why}");
+    }
+}
+
 /// A command's answer, read as `T`, off the window's thread.
 pub(crate) fn ask<T: DeserializeOwned + 'static>(host: &impl crate::host::CommandSource, cmd: &str, args: Value) -> crate::host::Answer<T> {
     let answer = host.command(cmd, args);
     let cmd = cmd.to_owned();
     Box::pin(async move {
-        let value = answer.await.inspect_err(|e| log::warn!("{cmd}: {e}"))?;
+        let value = answer.await.inspect_err(|e| log_failure(&cmd, e))?;
         serde_json::from_value(value).map_err(|e| {
             log::warn!("{cmd}: {e}");
             format!("{cmd} answered what the window cannot read: {e}")

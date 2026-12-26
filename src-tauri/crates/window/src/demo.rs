@@ -1331,6 +1331,12 @@ pub fn scenes() -> Vec<Scene> {
                     let out = json!({ "signedIn": false, "refreshError": "sign-in expired — log in again" });
                     scene.answers.push((crate::panels::cmd::ACCOUNT_LIMITS, out));
                 }
+                "accounts-usage-refused" => scene.answers.push((
+                    crate::panels::cmd::ACCOUNT_LIMITS,
+                    json!({ "signedIn": true, "email": "work@example.com", "plan": "Team", "haveUsage": true, "h5": 0.42, "week": 0.71,
+                            "resetH5": "2026-11-19T15:00:00Z", "resetWeek": "2026-11-24T09:00:00Z", "scoped": [],
+                            "fetchedAtMs": 1_763_540_000_000u64, "usageRefused": true }),
+                )),
                 "accounts-late" => {
                     scene.failures.push((crate::panels::cmd::SET_ACCOUNTS_ROOT, "Chats are running on these accounts — stop them first"))
                 }

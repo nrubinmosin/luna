@@ -1196,7 +1196,9 @@ pub fn ensure(data: &Path, write: bool) -> Outcome {
         };
         let test = crate::paths::is_test();
         let outcome = ensure_in(&session, &store, &app, write, test, &new_profile(test));
-        if !matches!(outcome, Outcome::Kept(_)) {
+        // What NVAPI answered matters where Luna changed a profile or failed
+        // to; a start that found the same as the last has no news.
+        if matches!(outcome, Outcome::Made(_) | Outcome::Added(_) | Outcome::NotOff(_)) {
             crate::log::info("window", &format!("NVIDIA profiles for {app}: {}", session.trail.text()));
         }
         outcome

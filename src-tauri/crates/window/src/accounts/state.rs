@@ -136,6 +136,13 @@ pub(super) fn standing(a: &Account, limits: Option<&LimitsState>, now_ms: u64) -
             main: Some(("Sign in", own)),
             ..says(" is not signed in, so no chat or helper can work on it.", "not signed in")
         },
+        // Refused: whatever was read before is old. Signing in again is
+        // offered, as it is one thing that lifts a refusal.
+        Some(LimitsState::Got(l)) if l.usage_refused => Standing {
+            used: room(l, now_ms).and_then(|(_, _, used)| used),
+            main: Some(("Sign in again", format!("Only if a Refresh is refused too. {own}"))),
+            ..says(&format!(" is signed in, but {who} refuses to report how much of it is used."), "usage refused")
+        },
         Some(LimitsState::Got(l)) => match room(l, now_ms) {
             Some((say, line, used)) => Standing { used, ..says(&say, &line) },
             None => {

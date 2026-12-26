@@ -898,7 +898,8 @@ pub(super) async fn spawn(
                 });
             let sandbox_unavailable = guest_words.as_ref().is_some_and(|words| words.namespace_bootstrap);
             crate::cli::session_ended(&id, code != Some(0), || guest_words.unwrap_or_else(last_words));
-            crate::log::info("pty", &format!("session {} exited, code {code:?}", crate::agents::label(&id)));
+            let of = code.map_or_else(|| "unknown".into(), |code| code.to_string());
+            crate::log::info("pty", &format!("session {} exited, code {of}", crate::agents::label(&id)));
             let pm = manager();
             if sandbox_unavailable {
                 reader_end.finish(|| exit_word_with_sandbox(&id, generation, code, true));
@@ -923,7 +924,8 @@ pub(super) async fn spawn(
         });
     }
 
-    crate::log::info("pty", &format!("spawned {} ({}) pid {pid:?} {describe} in {cwd}", crate::agents::label(&id), provider.as_str()));
+    let of = pid.map_or_else(|| "unknown".into(), |pid| pid.to_string());
+    crate::log::info("pty", &format!("spawned {} ({}) pid {of} {describe} in {cwd}", crate::agents::label(&id), provider.as_str()));
 
     // A CLI that quits on its own (`/exit`, a crash) ends its process, but
     // on Windows the pty's output stays open for as long as the pseudoconsole

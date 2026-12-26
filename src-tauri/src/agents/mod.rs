@@ -96,6 +96,8 @@ pub use question::{clear_question, question_of};
 pub(crate) use read::{observe_claude_switch, observe_transcript};
 pub use read::{read, report_get, Message};
 #[cfg(test)]
+pub(crate) use registry::set_name;
+#[cfg(test)]
 pub use registry::set_task_for_test;
 #[cfg(test)]
 pub use registry::DEV_CALLER;
@@ -118,7 +120,7 @@ pub use spawn::{spawn_asking, Constraint, SpawnParams};
 pub(crate) use stretch::{Most, Stretch, Taken};
 #[cfg(test)]
 pub use teardown::news_for;
-pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_began, turn_folder_skills, AtStake};
+pub use teardown::{at_stake, delete, delete_by_user, forget, kill, may_end, queued_refused, turn_began, turn_folder_skills, AtStake};
 pub use wait::{report_reply, wait, wait_many, ReportPart};
 
 use held::held_sender;

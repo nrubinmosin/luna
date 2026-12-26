@@ -138,6 +138,11 @@ pub struct Killed {
     pub ended: Vec<String>,
 }
 
+/// Whether `caller` may stop or delete `id`, as `kill` and `delete` check it.
+pub fn may_end(caller: &str, id: &str) -> Result<(), String> {
+    authorize(caller, id).map(drop)
+}
+
 /// Stops a helper's turn; it stays, and `luna_session_send` carries it on. Between turns it
 /// has only what its turns left running to stop (`background::kill`).
 pub fn kill(caller: &str, id: &str) -> Result<Killed, String> {

@@ -686,6 +686,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_knows_each_refusal_of_a_folder_by_its_words() {
+        for folder in [ProtectedFolder::Profile, ProtectedFolder::LunaData, ProtectedFolder::Accounts, ProtectedFolder::TestAccounts] {
+            assert!(luna_window::panels::refusal(folder.reason()), "{}", folder.reason());
+        }
+        assert!(luna_window::panels::refusal(DRIVE_ROOT));
+        assert!(!luna_window::panels::refusal(UNVERIFIED), "a check that failed is for someone to look into");
+    }
+
+    #[test]
     fn host_read_refusals_name_only_the_protected_folder_category() {
         let mut policy = Policy::new(vec![
             (PathBuf::from(r"E:\fixture\profile"), ProtectedFolder::Profile),

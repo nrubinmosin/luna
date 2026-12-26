@@ -3060,6 +3060,9 @@ impl Workspace {
                     this.polling = false;
                     let titles = match looks {
                         Ok(looks) => this.apply(&asked, &fence, looks, cx),
+                        // The core went as it was asked: the next round asks
+                        // the one there is.
+                        Err(e) if e == crate::host::Attachment::CHANGED => Vec::new(),
                         Err(e) => {
                             log::warn!("sessions_meta: {e}");
                             Vec::new()

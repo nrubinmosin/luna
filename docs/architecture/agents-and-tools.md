@@ -668,7 +668,10 @@ person's. `send` into a session on a blocking dialog refuses.
   unless the window says it was just made (`made`: made again at its name,
   it keeps nothing of the last one's) or it is no longer an account (the
   accounts listed as the send is taken; where they cannot be read, none left
-  out is kept).
+  out is kept). An account whose usage was refused is sent with `old: true`,
+  which a reading held over it takes too: `luna_account_list` passes it on, a
+  choice from a list says `(old)` after such a figure, and a quota notice
+  `old figure`.
 
 ## Debts: what a caller is owed
 

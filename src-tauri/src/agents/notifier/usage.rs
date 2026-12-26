@@ -119,6 +119,8 @@ struct QuotaChanges {
 fn quota_changes(r: &Registry, now: u64) -> QuotaChanges {
     let mut changes = QuotaChanges::default();
     for (account, usage) in &r.usage {
+        // Figures usage was refused after (the row's `old`).
+        let mark = if usage["old"] == true { ", old figure" } else { "" };
         for window in usage["limits"].as_array().into_iter().flatten() {
             let (Some(label), Some(pct)) = (window["label"].as_str(), window["usedPct"].as_f64()) else { continue };
             let resets_at = window["resetsAt"].as_str();
@@ -130,7 +132,7 @@ fn quota_changes(r: &Registry, now: u64) -> QuotaChanges {
                 changes.save = true;
                 let resets = resets_at.map(|t| format!(", resets {t}")).unwrap_or_default();
                 let line = format!(
-                    "Account {account} crossed {level}% of its \"{label}\" window ({pct:.0}% used{resets}); your helpers run on it."
+                    "Account {account} crossed {level}% of its \"{label}\" window ({pct:.0}% used{mark}{resets}); your helpers run on it."
                 );
                 changes.crossings.entry(account.clone()).or_default().push(line);
             } else if let Some(old) = old {
@@ -302,6 +304,20 @@ mod tests {
                 ("other".into(), codex.into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_crossing_read_off_old_figures_says_so() {
+        let now = now_ms();
+        let mut r = Registry::default();
+        let mut usage = limits(93, None);
+        usage["old"] = true.into();
+        r.usage.insert("claude/held".into(), usage);
+        r.known.insert("top".into(), session(Provider::Claude, "own", None));
+        r.known.insert("helper".into(), session(Provider::Claude, "held", Some("top")));
+        assert!(observe(&mut r, now, |_| true));
+        let line = "Account claude/held crossed 90% of its \"week\" window (93% used, old figure); your helpers run on it.";
+        assert_eq!(r.news, [("top".to_owned(), line.to_owned())]);
     }
 
     #[test]

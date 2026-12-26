@@ -281,6 +281,7 @@ pub struct ClaudeLimits {
     pub stale: bool,
     pub refresh_error: Option<String>,
     pub rate_limited: Option<u64>,
+    pub usage_refused: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
@@ -304,6 +305,7 @@ pub struct CodexLimits {
     pub fetched_at_ms: Option<f64>,
     pub stale: bool,
     pub rate_limited: Option<u64>,
+    pub usage_refused: bool,
 }
 
 /// A session running that no chat reaches (`OrphanSessionDto`).

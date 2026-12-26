@@ -3015,6 +3015,7 @@ pub(super) mod tests {
         let launching = crate::starts::launching(id).expect("open");
         let (session, asked) = a_pane(id);
         assert_eq!(update_stop_confirmed(id, Duration::from_millis(10), &[id.to_owned()]), Err(UNCONFIRMED.to_owned()));
+        assert!(luna_window::panels::refusal(UNCONFIRMED), "the window knows it by its words");
         assert!(crate::starts::open(id), "the gate is open again");
         assert!(!crate::agents::chats_frozen() && !crate::agents::stopped_for_update(), "the update is off");
         assert_eq!(manager().register(id, &launching, session), Ok(()));

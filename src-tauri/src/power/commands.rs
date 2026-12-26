@@ -69,7 +69,7 @@ pub fn arm_power_off(action: String, quiet_s: u64, drain: Option<bool>) -> Resul
     if !active.is_empty() {
         line.push_str(&format!("; active now: {active}"));
     }
-    crate::log::warn("power", &line);
+    crate::log::info("power", &line);
     // Held from this moment, not from the next read: Windows' idle timer may
     // be about to run out.
     if arm_holds(&st) {
@@ -104,7 +104,7 @@ pub fn disarm_power_off() -> PowerState {
     if was || st.firing {
         changed(false);
         crate::environments::monitor::wake_links();
-        crate::log::warn("power", "disarmed");
+        crate::log::info("power", "disarmed");
     }
     if release.is_some() {
         set_hold(&mut st, false, now_ms());
@@ -238,6 +238,7 @@ mod tests {
             reason: "Working".into(),
             processes: vec!["cargo".into()],
             waiting: false,
+            ours: false,
         });
         let all = answer(&summary);
         assert_eq!(all["blockers"][0]["target"], "This PC");

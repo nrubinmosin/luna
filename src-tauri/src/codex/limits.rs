@@ -16,6 +16,11 @@ use std::time::Duration;
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const RATE_429: &str = "rate-limited";
+/// The server's 403, followed by `:` and the error it names, where known.
+const REFUSED: &str = "usage refused (403)";
+/// The network is not there (`http::Failure::offline`): not logged. Any other
+/// failure without an answer is.
+const OFFLINE: &str = "offline";
 
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +56,9 @@ pub struct CodexLimits {
     pub stale: bool,
     /// The usage endpoint throttled us; numbers above are the last known.
     pub rate_limited: Option<u64>,
+    /// The usage endpoint refused (403) and has not answered since: any
+    /// numbers above are old (`throttle::refusal_stands`).
+    pub usage_refused: bool,
 }
 
 struct Auth {
@@ -236,12 +244,12 @@ pub fn windows_from_rollout(snapshot: &Value) -> (Vec<LimitWindow>, Option<Strin
     (out, snapshot["plan_type"].as_str().and_then(plan_label))
 }
 
-fn get_usage(auth: &Auth) -> Result<Value, String> {
+fn get_usage(url: &str, auth: &Auth) -> Result<Value, String> {
     // The read timeout is per read and the connect one per address, so only
     // the overall one bounds the request as a whole.
     let t = Timeouts { connect: Duration::from_secs(5), read: Duration::from_secs(10), total: Some(Duration::from_secs(15)) };
     let mut req = Agent::new(t)?
-        .get(USAGE_URL)
+        .get(url)
         .header("Authorization", &format!("Bearer {}", auth.access))
         .header("User-Agent", "codex_cli_rs")
         .header("originator", "codex_cli_rs")
@@ -251,9 +259,11 @@ fn get_usage(auth: &Auth) -> Result<Value, String> {
     }
     let resp = req.call().map_err(|e| match e {
         Error::Status(401, ..) => "token expired — run a session to refresh".to_string(),
+        Error::Status(403, _, r) => format!("{REFUSED}:{}", r.error_code().unwrap_or_default()),
         Error::Status(429, _, r) => {
             format!("{RATE_429}:{}", r.header("retry-after").and_then(|h| h.trim().parse::<u64>().ok()).unwrap_or(0))
         }
+        Error::Transport(t) if t.offline => format!("{OFFLINE}: {t}"),
         other => other.to_string(),
     })?;
     resp.json()
@@ -333,6 +343,23 @@ fn from_answer(out: &mut CodexLimits, body: &Value, at: u64) {
 }
 
 pub(crate) fn fetch_limits(account_path: &str, force: bool) -> Result<CodexLimits, String> {
+    fetch_limits_from(USAGE_URL, account_path, force)
+}
+
+/// `fetch_limits`, of the endpoint at `url`.
+fn fetch_limits_from(url: &str, account_path: &str, force: bool) -> Result<CodexLimits, String> {
+    let mut out = fetch_limits_read(url, account_path, force)?;
+    out.usage_refused =
+        login_now(account_path).is_some_and(|login| throttle::refusal_stands(account_path, login, out.fetched_at_ms, NETWORK_EVERY_MS));
+    Ok(out)
+}
+
+/// The credentials the folder holds now, as the holds tell them apart.
+fn login_now(account_path: &str) -> Option<throttle::Login> {
+    read_auth(account_path).map(|auth| throttle::Login::of(&auth.access))
+}
+
+fn fetch_limits_read(url: &str, account_path: &str, force: bool) -> Result<CodexLimits, String> {
     let mut out = CodexLimits::default();
     let Some(auth) = read_auth(account_path) else {
         return Ok(out);
@@ -360,16 +387,22 @@ pub(crate) fn fetch_limits(account_path: &str, force: bool) -> Result<CodexLimit
         return Ok(out);
     }
 
+    let login = throttle::Login::of(&auth.access);
+    if !force && throttle::refusal_holds(account_path, login) {
+        from_newest_known(&mut out, account_path, who.as_deref());
+        return Ok(out);
+    }
+
     if !crate::token_use::allowed("Codex usage limits", account_path) {
         from_newest_known(&mut out, account_path, who.as_deref());
         return Ok(out);
     }
 
-    match get_usage(&auth) {
+    match get_usage(url, &auth) {
         Ok(body) => {
             let at = now_ms();
             from_answer(&mut out, &body, at);
-            throttle::clear(account_path);
+            throttle::answered(account_path, login, || login_now(account_path));
             // One without its rate limits says nothing to fall back on.
             if out.have_usage {
                 if let Ok(mut m) = last_answer().lock() {
@@ -382,6 +415,13 @@ pub(crate) fn fetch_limits(account_path: &str, force: bool) -> Result<CodexLimit
             out.rate_limited = Some(throttle::hit("codex-limits", account_path, secs));
             from_newest_known(&mut out, account_path, who.as_deref());
         }
+        Err(e) if e.starts_with(REFUSED) => {
+            let code = e.rsplit(':').next().filter(|code| !code.is_empty());
+            throttle::refused("codex-limits", account_path, login, code, || login_now(account_path));
+            from_newest_known(&mut out, account_path, who.as_deref());
+        }
+        // Every account fails at once until the network is back.
+        Err(e) if e.starts_with(OFFLINE) => from_newest_known(&mut out, account_path, who.as_deref()),
         Err(e) => {
             crate::log::warn("codex-limits", &format!("usage failed for {account_path}: {e}"));
             from_newest_known(&mut out, account_path, who.as_deref());
@@ -612,6 +652,56 @@ mod tests {
         assert!(out.signed_in && !out.stale && out.rate_limited.is_none());
         assert_eq!((out.source.as_deref(), out.fetched_at_ms), (Some("network"), Some(at as f64)));
         assert_eq!(out.windows.iter().map(|w| (w.label.as_str(), (w.used * 100.0).round())).collect::<Vec<_>>(), vec![("5 hours", 12.0)]);
+        last_answer().lock().unwrap().remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 403 holds the account as for Claude; a request that reaches no
+    /// server is no error of the account's.
+    #[test]
+    fn a_refused_account_is_held_until_a_new_sign_in_and_no_network_is_no_failure() {
+        let dir = std::env::temp_dir().join(format!("luna-codex-limits-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, now_ms() / 1000 + 3600));
+        // A sign-in of the same account each time, with a token of its own.
+        let sign_in = |token: &str| {
+            let access = format!("hdr.{claims}.{token}");
+            let auth = serde_json::json!({ "tokens": { "access_token": access, "refresh_token": "rt", "account_id": "acc" } });
+            std::fs::write(dir.join("auth.json"), auth.to_string()).unwrap();
+        };
+        sign_in("first");
+        let path = dir.to_string_lossy().into_owned();
+
+        // A port nothing listens on: bound, then let go.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let out = fetch_limits_from(&format!("http://{gone}/"), &path, false).unwrap();
+        assert!(!out.have_usage && !out.usage_refused);
+        // A connection cut before an answer is no missing network: with no
+        // figures to show, it is an error.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cut = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = std::io::Read::read(&mut conn, &mut [0u8; 4096]);
+        });
+        assert!(fetch_limits_from(&cut, &path, false).is_err());
+
+        let week = r#"{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":604800,"reset_at":1789000000}}}"#;
+        let no = ("403 Forbidden", "<html>no</html>");
+        let (url, asked) = crate::http::answering(vec![no, no, ("200 OK", week)]);
+        for _ in 0..3 {
+            let out = fetch_limits_from(&url, &path, false).unwrap();
+            assert!(out.signed_in && out.usage_refused && !out.have_usage);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "held after the first");
+        sign_in("second");
+        for _ in 0..2 {
+            assert!(fetch_limits_from(&url, &path, false).unwrap().usage_refused);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "a new sign-in is asked, and held in turn");
+        let out = fetch_limits_from(&url, &path, true).unwrap();
+        assert_eq!((out.usage_refused, out.windows.len()), (false, 1), "a Refresh asks at once");
         last_answer().lock().unwrap().remove(&path);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,7 +8,7 @@ as its `.crate` file on crates.io holds it. Source changes are marked
 files are kept byte for byte (`-text` in
 `.gitattributes`).
 
-26 markers cover seven Rust source files.
+28 markers cover seven Rust source files.
 
 The first three patches were made and measured in a spike before they came
 here (frames, latency and idle CPU on this crate with and without them); they
@@ -157,3 +157,11 @@ alpha never reaches the compositor.
 DirectX Draw and Present calls. The window watchdog can name the active
 call when the event loop stalls. The upstream device-loss and draw errors
 still go through the existing logger.
+
+## 7. A missing monitor, said once
+
+`src/events.rs` 1 marker, `src/window.rs` 1. Upstream logs `No monitor
+detected!` as an error at every `WM_DISPLAYCHANGE` that finds the window on no
+monitor, so monitors asleep or a remote session ended repeat it. The patch
+logs it once, as a warning, and again only after a change has found the window
+a monitor in between.

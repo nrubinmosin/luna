@@ -909,7 +909,7 @@ fn finish(
         && let Some(Err(why)) = &recorded.result
     {
         // The command itself was answered, so `ask` logged no failure.
-        log::warn!("{command}: {why}");
+        crate::panels::log_failure(command, why);
         reply = Err(why.clone());
     }
     // What the environment tests wait for, whatever words Luna has for it.

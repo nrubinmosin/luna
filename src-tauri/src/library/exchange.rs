@@ -23,7 +23,7 @@ pub(crate) use host::{
     Cursor,
 };
 use recovery::*;
-pub(crate) use tools::{get, list, propose};
+pub(crate) use tools::{get, list, proposal_fits, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Removes the versions kept in `library-conflicts` whose edits were settled 30

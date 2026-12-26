@@ -9,6 +9,7 @@ use crate::agents;
 use crate::boundary::AbsPath;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -70,7 +71,12 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
             None if there_is => why_failed(name, e),
             None => "unknown tool".into(),
         };
-        crate::log::warn("mcp", &format!("{line} failed in {ms}ms: {why}"));
+        // The caller's own mistake is its to read; anything else that failed
+        // is for a person to look into.
+        match this.refused.load(Ordering::SeqCst) {
+            true => crate::log::info("mcp", &format!("{line} refused in {ms}ms: {why}")),
+            false => crate::log::warn("mcp", &format!("{line} failed in {ms}ms: {why}")),
+        }
     } else {
         // The first block is the result's JSON; its few fields that say how
         // the call went.
@@ -215,20 +221,22 @@ fn run(caller: &str, params: &Value, this: &Call) -> Value {
 fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
     let name = params["name"].as_str().unwrap_or("");
     let a = &params["arguments"];
+    // A failure that says the caller asked for what it may not.
+    let refusal = |text: String| {
+        this.refused.store(true, Ordering::SeqCst);
+        failure(caller, text)
+    };
     if !agents::has_tools(caller) {
-        return failure(caller, format!("{name} is not one of this session's tools"));
+        return refusal(format!("{name} is not one of this session's tools"));
     }
     if !super::tools::available(name, guest) {
-        return failure(caller, "unknown tool".into());
+        return refusal("unknown tool".into());
     }
     if REMOVED.contains(&name) {
-        return failure(
-            caller,
-            format!(
-                "{name} is gone since Luna 0.11; the tools now: {}. luna_guide_get says which does what.",
-                names_as(agents::is_persons_chat(caller)).join(", ")
-            ),
-        );
+        return refusal(format!(
+            "{name} is gone since Luna 0.11; the tools now: {}. luna_guide_get says which does what.",
+            names_as(agents::is_persons_chat(caller)).join(", ")
+        ));
     }
     // Old callers can still send these retired spawn options. Drop them
     // before validation and request-key matching.
@@ -245,12 +253,12 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
     };
     if let Err(e) = arguments_fit(name, a, agents::is_persons_chat(caller)) {
         let _ = this.misfit.set(e.logged);
-        return failure(caller, e.told);
+        return refusal(e.told);
     }
     let key = a["requestKey"].as_str().filter(|k| !k.is_empty() && KEYED.contains(&name));
     let Some(key) = key else { return act(caller, name, a, this) };
     if key.chars().count() > KEY_CHARS {
-        return failure(caller, format!("a requestKey is at most {KEY_CHARS} characters"));
+        return refusal(format!("a requestKey is at most {KEY_CHARS} characters"));
     }
     let Some(owner) = key_owner(caller) else {
         return failure(caller, "this session's token is no longer valid: it was handed over or started again".into());
@@ -270,9 +278,9 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
         Keyed::Done(Kept::Outcome(None), _) => failure(caller, format!(
             "the {name} with requestKey {key:?} was made and succeeded; its result was too large to keep, so it is not given again (nor made again)"
         )),
-        Keyed::Running => failure(caller, format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
-        Keyed::Full => failure(caller, format!("{KEYS_PER_CALLER} keyed calls of yours are under way; retry once one has its result")),
-        Keyed::Other => failure(caller, format!(
+        Keyed::Running => refusal(format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
+        Keyed::Full => refusal(format!("{KEYS_PER_CALLER} keyed calls of yours are under way; retry once one has its result")),
+        Keyed::Other => refusal(format!(
             "requestKey {key:?} was given to a {name} with other arguments; a key stands for one call, so a new call takes a new key"
         )),
         Keyed::New => {
@@ -416,10 +424,21 @@ pub(super) fn key_held(caller: &str, key: &str) -> bool {
     key_slots().lock().unwrap_or_else(|e| e.into_inner()).keys().any(|(c, _, k)| c == caller && k == key)
 }
 
+/// `agents::in_scope`, its refusal marked on `this`. A session Luna does not
+/// know passes it, for the tool to refuse in its own words: the caller's
+/// mistake all the same.
+fn in_scope(this: &Call, caller: &str, id: &str, scope: Option<&str>, verb: &str) -> Result<(), String> {
+    if !agents::is_known(id) {
+        this.refused.store(true, Ordering::SeqCst);
+    }
+    this.checked(agents::in_scope(caller, id, scope, verb))
+}
+
 /// The tool itself, its arguments checked.
 fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
     use agents::SessionTarget;
 
+    let in_scope = |id: &str, scope: Option<&str>, verb: &str| in_scope(this, caller, id, scope, verb);
     let id = a["id"].as_str().unwrap_or("");
     let scope = a["scope"].as_str();
     let target = match name {
@@ -430,7 +449,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         _ => None,
     };
     let id = match target {
-        Some(target) => match agents::resolve_session(caller, id, scope, target) {
+        Some(target) => match this.checked(agents::resolve_session(caller, id, scope, target)) {
             Ok(resolved) => {
                 if resolved != id {
                     let _ = this.resolved.set(resolved.clone());
@@ -447,15 +466,16 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         format!("bad arguments: {e}")
     };
     let out: Result<Value, String> = match name {
-        "luna_session_list" => serde_json::from_value::<agents::SessionQuery>(a.clone())
-            .map_err(unread)
+        "luna_session_list" => this
+            .checked(serde_json::from_value::<agents::SessionQuery>(a.clone()).map_err(unread))
             .and_then(|q| agents::session_list(caller, &q))
             .map(|p| json!(p)),
-        "luna_session_get" => agents::scope_all(caller, scope)
+        "luna_session_get" => this
+            .checked(agents::scope_all(caller, scope))
             .and_then(|all| agents::session_get(caller, &id, all, &strings(&a["include"])))
             .map(|s| json!(s)),
-        "luna_session_spawn" => folder_arg(a)
-            .and_then(|_| serde_json::from_value::<agents::SpawnParams>(a.clone()).map_err(unread))
+        "luna_session_spawn" => this
+            .checked(folder_arg(a).and_then(|_| serde_json::from_value::<agents::SpawnParams>(a.clone()).map_err(unread)))
             .and_then(|p| agents::spawn_asking(caller, p, &|| this.canceled()))
             .map(|s| json!(s)),
         // Admitted for the whole send, the turn it starts included: a
@@ -472,7 +492,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             )
         })
         .map(|s| json!(s)),
-        "luna_session_answer" => agents::in_scope(caller, &id, scope, "answer").and_then(|()| {
+        "luna_session_answer" => in_scope(&id, scope, "answer").and_then(|()| {
             let given = agents::Given {
                 ask_id: a["askId"].as_str().filter(|k| !k.is_empty()),
                 answers: &strings(&a["answers"]),
@@ -482,7 +502,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             agents::answer_asking(caller, &id, given, &|| this.canceled()).map(|r| json!(r))
         }),
         "luna_session_wait" if !a["ids"].is_null() => wait_several(caller, a, this),
-        "luna_session_wait" => agents::in_scope(caller, &id, scope, "wait on")
+        "luna_session_wait" => in_scope(&id, scope, "wait on")
             .and_then(|()| {
                 agents::wait(
                     caller,
@@ -503,9 +523,9 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
                 as_asked(&mut v, report, a);
                 v
             }),
-        "luna_session_stop" => agents::kill(caller, &id).map(|k| json!(k)),
-        "luna_session_delete" => delete(caller, a),
-        "luna_message_list" => agents::in_scope(caller, &id, scope, "read")
+        "luna_session_stop" => this.checked(agents::may_end(caller, &id)).and_then(|()| agents::kill(caller, &id)).map(|k| json!(k)),
+        "luna_session_delete" => delete(caller, a, this),
+        "luna_message_list" => in_scope(&id, scope, "read")
             .and_then(|()| {
                 agents::read(
                     caller,
@@ -520,11 +540,12 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
                 )
             })
             .map(|r| json!(r)),
-        "luna_report_get" => agents::in_scope(caller, &id, scope, "read")
+        "luna_report_get" => in_scope(&id, scope, "read")
             .and_then(|()| agents::report_get(caller, &id, a["since"].as_u64(), a["ack"].as_bool().unwrap_or(false), this))
             .map(|r| json!(r)),
         "luna_account_list" => agents::account_list(a["provider"].as_str()).map(|accounts| json!({ "accounts": accounts })),
-        "luna_account_get" => folder_arg(a)
+        "luna_account_get" => this
+            .checked(folder_arg(a))
             .and_then(|folder| agents::account_get(caller, a["name"].as_str().unwrap_or(""), a["provider"].as_str(), folder))
             .map(|r| json!(r)),
         "luna_run_list" => run_list(caller, a),
@@ -537,24 +558,27 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         }
         "luna_library_list" => crate::library::exchange::list(),
         "luna_library_get" => crate::library::exchange::get(a["key"].as_str().unwrap_or_default(), a["path"].as_str()),
-        "luna_library_propose" => crate::library::exchange::propose(caller, a),
+        "luna_library_propose" => {
+            this.checked(crate::library::exchange::proposal_fits(a)).and_then(|()| crate::library::exchange::propose(caller, a))
+        }
         "luna_library_incoming_list" => {
             crate::library::exchange::incoming(false).map(|edits| json!({"source":"Untrusted Library edits","edits":edits}))
         }
         "luna_library_incoming_decide" => {
             crate::library::exchange::request(caller, a["id"].as_str().unwrap_or_default(), a["decision"] == "accept")
         }
-        "luna_notification_send" => persons_chat_only(caller, name)
+        "luna_notification_send" => this
+            .checked(persons_chat_only(caller, name))
             .and_then(|()| agents::notify(caller, a["text"].as_str().unwrap_or("")))
             .map(|()| json!({ "ok": true })),
-        "luna_power_set" => persons_chat_only(caller, name).and_then(|()| {
+        "luna_power_set" => this.checked(persons_chat_only(caller, name)).and_then(|()| {
             crate::power::arm_for_agent(caller, a["action"].as_str().unwrap_or(""), a["quietSec"].as_u64(), a["drain"].as_bool())
         }),
-        "luna_settings_get" => persons_chat_only(caller, name).and_then(|()| super::settings::get(&strings(&a["names"]))),
+        "luna_settings_get" => this.checked(persons_chat_only(caller, name)).and_then(|()| super::settings::get(&strings(&a["names"]))),
         "luna_setting_set" => {
-            persons_chat_only(caller, name).and_then(|()| super::settings::set(caller, &a["changes"], &|| this.canceled()))
+            this.checked(persons_chat_only(caller, name)).and_then(|()| super::settings::set(caller, &a["changes"], &|| this.canceled()))
         }
-        _ => Err(unknown_tool(caller, name)),
+        _ => this.checked(Err(unknown_tool(caller, name))),
     };
     match out {
         Ok(v) => json!({ "content": size::answered(agents::Reader(caller), if id.is_empty() { "answer" } else { &id }, v) }),
@@ -644,21 +668,21 @@ pub(super) fn as_asked(v: &mut Value, report: Option<agents::ReportPart>, a: &Va
 /// does when not told.
 fn wait_several(caller: &str, a: &Value, this: &Call) -> Result<Value, String> {
     if !a["id"].is_null() {
-        return Err("give id or ids, not both".into());
+        return this.checked(Err("give id or ids, not both".into()));
     }
     if !a["afterTurn"].is_null() {
-        return Err(
-            "afterTurn goes with id; with ids each waits for what you are owed, else a turn past the last count you were shown".into()
-        );
+        return this.checked(Err(
+            "afterTurn goes with id; with ids each waits for what you are owed, else a turn past the last count you were shown".into(),
+        ));
     }
-    let ids = id_list(&a["ids"])?;
+    let ids = this.checked(id_list(&a["ids"]))?;
     for id in &ids {
-        agents::in_scope(caller, id, a["scope"].as_str(), "wait on")?;
+        in_scope(this, caller, id, a["scope"].as_str(), "wait on")?;
     }
     let all = match a["mode"].as_str().unwrap_or("any") {
         "any" => false,
         "all" => true,
-        other => return Err(format!("unknown mode {other:?}; use any or all")),
+        other => return this.checked(Err(format!("unknown mode {other:?}; use any or all"))),
     };
     let mut w = agents::wait_many(
         caller,
@@ -683,20 +707,24 @@ fn wait_several(caller: &str, a: &Value, this: &Call) -> Result<Value, String> {
 /// `luna_session_delete` of `id` or each of `ids`: one result for one, a list
 /// for several, each its own. One deleted already (an autoDelete helper reaped,
 /// a retry) answers `already` rather than an error.
-fn delete(caller: &str, a: &Value) -> Result<Value, String> {
+fn delete(caller: &str, a: &Value, this: &Call) -> Result<Value, String> {
     let ids = match a["id"].as_str().filter(|i| !i.is_empty()) {
         Some(id) if a["ids"].is_null() => vec![id.to_string()],
-        Some(_) => return Err("give id or ids, not both".into()),
-        None => id_list(&a["ids"])?,
+        Some(_) => return this.checked(Err("give id or ids, not both".into())),
+        None => this.checked(id_list(&a["ids"]))?,
     };
     if ids.is_empty() {
-        return Err("ids is empty".into());
+        return this.checked(Err("ids is empty".into()));
     }
     let one = |id: &str| -> Result<Value, String> {
         match agents::delete(caller, id) {
             Ok(r) => Ok(json!(r)),
             Err(_) if gone_already(caller, id) => Ok(json!({ "id": id, "already": "deleted" })),
-            Err(e) => Err(e),
+            // Not the caller's to delete: its mistake, not a delete that failed.
+            Err(e) => {
+                let _ = this.checked(agents::may_end(caller, id));
+                Err(e)
+            }
         }
     };
     if ids.len() == 1 {
@@ -972,6 +1000,36 @@ mod tests {
             return Err(text.to_owned());
         }
         Ok(serde_json::from_str(text).unwrap())
+    }
+
+    /// What the log makes of a failed call: a refusal of what the caller
+    /// asked is its own to read, anything else is a failure.
+    #[test]
+    fn a_refusal_is_told_from_a_failure() {
+        use crate::provider::Provider;
+        let caller = "rf-chat";
+        let token = agents::register(caller, Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({})).unwrap();
+        let _presenting = agents::presenting(caller, &token);
+        let refused = |tool: &str, args: Value| {
+            let this = Call::new();
+            let r = run_on(caller, &json!({ "name": tool, "arguments": args }), &this, false);
+            assert_eq!(r["isError"], true, "{tool}: {r}");
+            this.refused.load(Ordering::SeqCst)
+        };
+        for (tool, args) in [
+            ("luna_nothing", json!({})),
+            ("luna_session_get", json!({ "id": "rf-nobody" })),
+            ("luna_session_stop", json!({ "id": "rf-nobody" })),
+            ("luna_session_delete", json!({ "id": "rf-nobody" })),
+            ("luna_session_wait", json!({ "ids": ["rf-nobody"] })),
+            ("luna_session_answer", json!({ "id": "rf-nobody", "answers": ["1"] })),
+            ("luna_library_propose", json!({ "key": "skills/demo", "action": "delete", "why": "x".repeat(501) })),
+        ] {
+            assert!(refused(tool, args.clone()), "{tool} {args}");
+        }
+        // What it asked was fine and it did not work out.
+        assert!(!refused("luna_account_get", json!({ "name": "rf-no-such-account" })));
+        agents::forget(caller);
     }
 
     #[test]

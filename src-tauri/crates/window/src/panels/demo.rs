@@ -490,6 +490,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-copy-ask", vec!["panel accounts", "account-shared claude", "accounts-copy claude"]),
         ("accounts-shared-gone", vec!["panel accounts", "account-shared claude"]),
         ("accounts-signed-out", vec!["panel accounts", "account 1"]),
+        ("accounts-usage-refused", vec!["panel accounts", "account 1"]),
         ("accounts-late", vec!["panel accounts", "accounts-root own", "yes"]),
         ("accounts-add-elsewhere", vec!["panel accounts", "accounts-target staging", "adding claude lab"]),
         ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),

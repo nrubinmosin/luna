@@ -75,7 +75,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   only, an OpenAI account runs Codex only. `provider` and `account` in `luna_session_spawn` must
   match; an `account` alone brings its own provider. `luna_account_list` names those the user
   lets agents use, with their usage (% per window, when it resets) for the windows the
-  provider reports: a window missing there was not sent, it is not at 0%.
+  provider reports: a window missing there was not sent, it is not at 0%. `old: true`: read
+  before usage was refused.
 - `luna_account_get` gives one: `defaults` (what a helper gets there unless the spawn says
   otherwise, from the account's and the project's settings, in `folder`, default yours; Claude
   Code's effort is per model, `effortByModel`; null or left out, as for an alias: the CLI

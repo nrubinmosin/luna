@@ -200,6 +200,19 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
         (crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"])),
     ]);
 
+    // Usage refused: one account with figures from before, one with none.
+    let mut refused = base("status-accounts-refused", theme);
+    let mut old = claude();
+    old["usageRefused"] = json!(true);
+    old["fetchedAtMs"] = json!((NOW_MS - 3 * 3_600_000) as f64);
+    refused.answers.extend([
+        (cmd::ACCOUNT_LIMITS, old),
+        (cmd::CODEX_LIMITS, json!({ "signedIn": true, "haveUsage": false, "windows": [], "usageRefused": true })),
+    ]);
+    // Enough of them to overflow at any width, and the list opened.
+    refused.answers.push((host_cmd::LIST_ACCOUNTS, many()));
+    refused.window_act = Some(|w, _, cx| w.status_bar.update(cx, |s, cx| s.open_more_accounts(cx)));
+
     // Library Review waits beside the activity; with many accounts their
     // pills move into the overflow to make room.
     let mut review = base("status-review", theme);
@@ -244,6 +257,7 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
         crowded,
         overflow,
         variants,
+        refused,
         review,
         review_crowded,
         helpers,

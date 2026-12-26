@@ -3161,3 +3161,13 @@ fn open_review_leaves_a_running_sign_in_in_place(cx: &mut TestAppContext) {
     f.cx.run_until_parked();
     assert!(matches!(f.open(), Some(Open::Accounts(_))), "the sign-in's panel stays");
 }
+
+#[test]
+fn only_a_whole_refusal_is_one() {
+    let refused = crate::environments::ENVIRONMENT_CHANGED;
+    assert!(super::refusal(refused));
+    assert!(super::refusal(crate::status::vitals::SESSIONS_CHANGED));
+    assert!(!super::refusal(&format!("Could not save the list: {refused}")));
+    assert!(!super::refusal("could not read the note: Luna protects its data folder because it holds private settings and session data."));
+    assert!(!super::refusal("ssh: A process outside Luna's sessions is still running: sleep"));
+}

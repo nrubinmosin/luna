@@ -931,7 +931,8 @@ pub(super) fn turn_over_with(id: &str, code: Option<i32>, start: impl FnOnce(&st
     // busy from the claim above until this has moved the retried requests.
     crate::agents::retry_deliveries(id, &retried, count);
     reg().1.notify_all();
-    crate::log::info("background", &format!("{} turn over, code {code:?}", crate::agents::label(id)));
+    let of = code.map_or_else(|| "unknown".into(), |code| code.to_string());
+    crate::log::info("background", &format!("{} turn over, code {of}", crate::agents::label(id)));
     // A Codex server names no model but a reroute's, which stands for its turn;
     // otherwise its rollout says what the turn ran on, read with the lock let go.
     // Not of a turn the model never got to: the rollout names the model it was

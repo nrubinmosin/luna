@@ -1009,8 +1009,26 @@ fn is_teardown_noise(message: &str) -> bool {
         && (message.starts_with("handling resize for window ") || message.starts_with("handling move for window "))
 }
 
-/// gpui's and the window's own warnings and errors, into Luna's log.
+/// gpui's and the window's own warnings and errors, into Luna's log, and the
+/// window's information too: its refusals are that. The information of gpui and
+/// the crates under it stays out.
 struct ToLunaLog;
+
+fn bridged(level: log_facade::Level, target: &str) -> bool {
+    level <= log_facade::Level::Warn
+        || (level == log_facade::Level::Info && (target == "luna_window" || target.starts_with("luna_window::")))
+}
+
+#[test]
+fn only_the_windows_own_information_is_bridged() {
+    use log_facade::Level::{Debug, Info, Warn};
+    assert!(bridged(Warn, "gpui"));
+    assert!(bridged(Info, "luna_window::panels"));
+    assert!(!bridged(Info, "gpui_windows::events"));
+    assert!(!bridged(Info, ""));
+    assert!(!bridged(Info, "luna_window_other"));
+    assert!(!bridged(Debug, "luna_window::term::parser"));
+}
 
 // GPUI's Windows GetCursorPos call requires the input desktop. A locked
 // workstation or secure desktop may deny access until input returns.
@@ -1031,7 +1049,7 @@ fn cursor_filter_only_matches_access_denied_from_gpui() {
 
 impl log_facade::Log for ToLunaLog {
     fn enabled(&self, metadata: &log_facade::Metadata) -> bool {
-        metadata.level() <= log_facade::Level::Warn
+        bridged(metadata.level(), metadata.target())
     }
 
     fn log(&self, record: &log_facade::Record) {
@@ -1052,7 +1070,8 @@ impl log_facade::Log for ToLunaLog {
         };
         match record.level() {
             log_facade::Level::Error => crate::log::error("window", &message),
-            _ => crate::log::warn("window", &message),
+            log_facade::Level::Warn => crate::log::warn("window", &message),
+            _ => crate::log::info("window", &message),
         }
     }
 
@@ -1069,7 +1088,7 @@ pub(crate) fn run() -> Result<(), String> {
     crate::log::start_queue();
     crate::diagnostics::start(true);
     if log_facade::set_boxed_logger(Box::new(ToLunaLog)).is_ok() {
-        log_facade::set_max_level(log_facade::LevelFilter::Warn);
+        log_facade::set_max_level(log_facade::LevelFilter::Info);
     }
     let (mailbox, inbox) = luna_window::mailbox();
     // The build stamp as well as the version: test builds between two

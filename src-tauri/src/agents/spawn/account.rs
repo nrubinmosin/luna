@@ -82,6 +82,15 @@ fn usage_windows(usage: Option<&serde_json::Value>, now_ms: u64) -> Option<Vec<(
     )
 }
 
+/// What follows a figure of an account whose usage was refused since it was
+/// read (the row's `old`).
+fn old_mark(row: Option<&serde_json::Value>) -> &'static str {
+    match row {
+        Some(row) if row["old"] == true => " (old)",
+        _ => "",
+    }
+}
+
 /// The provider a list of accounts runs on: one that has every name agents may
 /// use at all, the caller's first. An account name can exist under both.
 pub(in crate::agents) fn list_provider(
@@ -115,7 +124,7 @@ pub(in crate::agents) fn pick_from_list(
 ) -> Result<(crate::accounts::AccountInfo, AccountChoice), String> {
     let mut skipped: Vec<SkippedAccount> = Vec::new();
     // Signed in, over the line: what is left if nothing qualifies.
-    let mut spent: Vec<(&crate::accounts::AccountInfo, f64)> = Vec::new();
+    let mut spent: Vec<(&crate::accounts::AccountInfo, f64, &str)> = Vec::new();
     for name in names {
         let mut skip = |why: String| skipped.push(SkippedAccount { account: name.clone(), why });
         let Some(a) = allowed.iter().find(|a| a.provider == provider && a.name == *name) else {
@@ -130,29 +139,31 @@ pub(in crate::agents) fn pick_from_list(
             skip("not signed in".into());
             continue;
         }
-        let windows = usage_windows(usage.get(&format!("{}/{}", provider.as_str(), a.name)), now_ms);
+        let row = usage.get(&format!("{}/{}", provider.as_str(), a.name));
+        let windows = usage_windows(row, now_ms);
+        let old = old_mark(row);
         let fullest = windows.iter().flatten().max_by(|x, y| x.1.total_cmp(&y.1));
         match fullest {
             Some((label, pct)) if *pct >= ACCOUNT_SPENT_PCT => {
-                skip(format!("{label} at {pct:.0}%"));
-                spent.push((a, *pct));
+                skip(format!("{label} at {pct:.0}%{old}"));
+                spent.push((a, *pct, old));
             }
             _ => {
                 let why = match (&windows, fullest) {
                     (None, _) => "the first in the list signed in; its usage is not known yet".to_string(),
                     (Some(_), None) => "the first in the list with room: its windows have reset since Luna last read them".to_string(),
                     (Some(_), Some((label, pct))) => {
-                        format!("the first in the list with room in every window (under {ACCOUNT_SPENT_PCT:.0}%); the fullest, {label}, is at {pct:.0}%")
+                        format!("the first in the list with room in every window (under {ACCOUNT_SPENT_PCT:.0}%); the fullest, {label}, is at {pct:.0}%{old}")
                     }
                 };
                 return Ok((a.clone(), AccountChoice { account: a.name.clone(), skipped, why }));
             }
         }
     }
-    if let Some((a, pct)) = spent.iter().min_by(|x, y| x.1.total_cmp(&y.1)) {
+    if let Some((a, pct, old)) = spent.iter().min_by(|x, y| x.1.total_cmp(&y.1)) {
         skipped.retain(|s| s.account != a.name);
         let why = format!(
-            "every signed-in account in the list is at {ACCOUNT_SPENT_PCT:.0}% or more of a window; this one has the most room, at {pct:.0}%"
+            "every signed-in account in the list is at {ACCOUNT_SPENT_PCT:.0}% or more of a window; this one has the most room, at {pct:.0}%{old}"
         );
         return Ok(((*a).clone(), AccountChoice { account: a.name.clone(), skipped, why }));
     }
@@ -207,8 +218,9 @@ fn take_usage(
 /// (`takenAt`) stands. An account the send has with no time (no numbers yet:
 /// a window just started) or leaves out keeps a dated reading held, unless it
 /// was just made (`made`: an account made again at a name keeps nothing of
-/// the last one's). What is no longer an account (`listed`) is dropped, sent
-/// or held; where the accounts cannot be read, the sent ones alone stand.
+/// the last one's). A reading held over one that says usage was refused
+/// (`old`) is old too. What is no longer an account (`listed`) is dropped,
+/// sent or held; where the accounts cannot be read, the sent ones alone stand.
 fn merged(
     held: &HashMap<String, serde_json::Value>,
     sent: HashMap<String, serde_json::Value>,
@@ -223,7 +235,17 @@ fn merged(
             (Some(_), None) => !made,
             _ => false,
         });
-        out.insert(key, keep.cloned().unwrap_or(new));
+        let row = match keep {
+            Some(held) => {
+                let mut held = held.clone();
+                if new["old"] == true {
+                    held["old"] = true.into();
+                }
+                held
+            }
+            None => new,
+        };
+        out.insert(key, row);
     }
     for (key, old) in held {
         if !out.contains_key(key) && taken(old).is_some() && listed.is_some_and(|l| l.contains(key)) {
@@ -361,6 +383,12 @@ mod tests {
         assert_eq!(got["claude/fresh"]["limits"][0]["usedPct"], 70, "a window just started, nothing yet: kept");
         assert_eq!(got["claude/new"]["limits"][0]["usedPct"], 5);
 
+        // A window that was refused and has no reading marks the one held.
+        let mut refused = sent.clone();
+        refused.insert("claude/fresh".into(), serde_json::json!({ "signedIn": true, "limits": [], "takenAt": null, "old": true }));
+        let got = merged(&held, refused, Some(&listed));
+        assert_eq!((got["claude/fresh"]["limits"][0]["usedPct"].clone(), got["claude/fresh"]["old"].clone()), (70.into(), true.into()));
+
         // An account made again at its name keeps nothing of the last one's.
         let mut made = sent.clone();
         made.insert("claude/fresh".into(), serde_json::json!({ "signedIn": false, "limits": [], "takenAt": null, "made": true }));
@@ -443,6 +471,24 @@ mod tests {
         assert_eq!(choice.account, "b");
         assert_eq!(choice.skipped, [SkippedAccount { account: "a".into(), why: "5 hours at 97%".into() }]);
         assert_eq!(choice.why, "the first in the list with room in every window (under 95%); the fullest, 5 hours, is at 94%");
+    }
+
+    /// Figures usage was refused after are said to be old wherever the choice
+    /// says them.
+    #[test]
+    fn a_choice_says_which_figures_are_old() {
+        let allowed = [account(Provider::Claude, "a"), account(Provider::Claude, "b")];
+        let old = |windows: &[(&str, &[(&str, f64)])]| {
+            let mut usage = used(windows);
+            usage.values_mut().for_each(|row| row["old"] = true.into());
+            usage
+        };
+        let pick = |usage| pick_from_list(&names(&["a", "b"]), Provider::Claude, &allowed, &usage, |_| true, 0).unwrap().1;
+        let choice = pick(old(&[("a", &[("week", 97.0)]), ("b", &[("week", 20.0)])]));
+        assert_eq!(choice.skipped[0].why, "week at 97% (old)");
+        assert!(choice.why.ends_with("the fullest, week, is at 20% (old)"), "{}", choice.why);
+        let choice = pick(old(&[("a", &[("week", 99.0)]), ("b", &[("week", 96.0)])]));
+        assert!(choice.why.ends_with("the most room, at 96% (old)"), "{}", choice.why);
     }
 
     #[test]
