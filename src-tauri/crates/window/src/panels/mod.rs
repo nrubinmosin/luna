@@ -431,13 +431,14 @@ pub fn refusal(why: &str) -> bool {
     // The core's: `environments/update.rs` (`BUSY`, `UNNAMED`, `MOMENTARY`, which
     // a test of its `environments/control.rs` holds these to), `environments/host_read.rs`
     // (the folders it will not give a guest), `pty/control.rs` (`UNCONFIRMED`).
-    const REFUSALS: [&str; 9] = [
+    const REFUSALS: [&str; 10] = [
         "This environment is in use. An open chat counts, even an idle one: end it with /exit. Let sign-ins, helpers, and removals \
          finish. If Luna cannot open its chats, stop its container in Docker Desktop instead.",
         "This environment is in use. Try again in a moment. If it still is, a program left running in it, such as an ssh-agent, may hold \
          it: end that program, or stop the environment's container in Docker Desktop, which ends everything in it. Its ~/.luna/luna.log \
          says why if its core is newer than 0.32.0.",
         "This environment is in use. Try again in a moment.",
+        "This environment is in use. Luna is still writing the Library there. Try again in a moment.",
         "Luna protects the Windows user profile because it can contain personal files and credentials.",
         "Luna protects its data folder because it holds private settings and session data.",
         "Luna protects CLI account folders because they can contain sign-in credentials.",

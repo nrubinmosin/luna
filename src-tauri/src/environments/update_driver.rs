@@ -1,4 +1,5 @@
 use super::*;
+use crate::environments::said::in_words;
 use crate::environments::store::{Removed, ReplacedImage};
 use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::environments::{control, seed};
@@ -271,13 +272,13 @@ impl Driver {
         match replace(&engine, &mut store, image, bytes, &progress) {
             Ok(record) => Ok(record),
             Err(error) if store.entry.update.as_ref().is_some_and(|j| j.phase.verified()) => {
-                Err(format!("{} Choose Finish the update in Environments.", sentence(&error)))
+                Err(format!("{} Choose Finish the update in Environments.", sentence(&in_words(error))))
             }
             Err(error) => {
                 progress(Progress::Restoring);
                 match reconcile(&engine, &mut store) {
                     Ok(_) => Err(error),
-                    Err(restore) => Err(format!("{} Recovery is required: {restore}", sentence(&error))),
+                    Err(restore) => Err(format!("{} Recovery is required: {}", sentence(&in_words(error)), in_words(restore))),
                 }
             }
         }

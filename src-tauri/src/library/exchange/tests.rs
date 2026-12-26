@@ -1038,6 +1038,37 @@ fn removal_exports_even_unscanned_edits_and_retries_the_same_operation() {
     assert!(q.pending.contains_key(&id));
 }
 
+/// A stop breaks a slow delivery off between two items. A removal after it
+/// still tells what came from This PC from what was edited there.
+#[cfg(target_os = "linux")]
+#[test]
+fn removal_saves_the_edits_of_an_environment_whose_delivery_was_broken_off() {
+    let pc = fixture("broken-pc");
+    let mut g = fixture("broken-guest");
+    g.dirs.data = g.base.join(".luna");
+    fs::create_dir(&g.dirs.data).unwrap();
+    for name in ["one", "three", "two"] {
+        pc.instructions(name, "base");
+    }
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "edited there");
+    for name in ["three", "two"] {
+        pc.instructions(name, "newer");
+    }
+    let offer = Offer { manifest: Some(snapshot(&pc)), ..Default::default() };
+    guest::BEFORE_SEAL.set(Some(1));
+    assert!(guest::offered(&g.dirs, &offer, true).is_err());
+    guest::BEFORE_SEAL.set(None);
+    let there = |name: &str| fs::read_to_string(g.dirs.instructions_file(name)).unwrap();
+    assert_eq!((there("three").as_str(), there("two").as_str()), ("newer", "base"), "broken off after the first");
+    let pages: Vec<ExportPage> = serde_json::from_slice(&export(&g.dirs.data).unwrap()).unwrap();
+    let edits: Vec<_> = pages.iter().flat_map(|page| &page.edits).map(|edit| edit.op.key.as_str()).collect();
+    assert_eq!(edits, ["instructions/one.md"]);
+    // The next delivery brings the rest.
+    let receipt = guest::offered(&g.dirs, &offer, true).unwrap();
+    assert_eq!((receipt.edits.len(), there("two").as_str(), there("one").as_str()), (1, "newer", "edited there"));
+}
+
 #[test]
 fn layout_review_is_scoped_to_the_exact_target_inventory() {
     let pc = fixture("guest-layout");

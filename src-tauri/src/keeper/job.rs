@@ -484,6 +484,45 @@ mod tests {
         assert!(os::read(left[0]).is_none());
     }
 
+    /// Its first thread's end takes neither it nor its mark out of the job.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_whose_first_thread_is_over_goes_with_its_job() {
+        let start = |mark: &str| {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "environments::update::tests::program_without_its_first_thread", "--ignored"])
+                .env("LUNA_PROGRAM_TEST", "half-gone")
+                .env(MARK, mark)
+                .process_group(0)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            let over = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| os::parse_stat(pid, &stat).unwrap().1);
+            assert!(within(10_000, over), "its first thread goes on");
+            (child, pid)
+        };
+        let mark = format!("test-{}-half", std::process::id());
+        let (mut by_mark, pid) = start(&mark);
+        let found = os::read(pid);
+        // By its mark alone: nothing else ties it to the job.
+        let job = Record { leaders: Vec::new(), ..record_of(&by_mark, &mark) };
+        let ended = end_job(&job, &HashSet::new(), Duration::from_secs(3));
+        let gone = all_gone_within(&mut by_mark, &[pid], 3000);
+        clean_up(&mut by_mark, &[]);
+        let found = found.expect("others of its threads work");
+        assert!(gone && ended == (true, vec!["half-gone".to_string()]), "{ended:?}");
+        assert!(os::gone(pid, found.started));
+
+        let (mut root, pid) = start("");
+        let started = os::read(pid).map(|p| p.started);
+        let lives = started.is_some_and(|started| !os::gone(pid, started));
+        end_tree(root.id(), started);
+        let gone = all_gone_within(&mut root, &[pid], 3000);
+        clean_up(&mut root, &[]);
+        assert!(lives && gone);
+    }
+
     #[test]
     fn a_keeper_under_a_tree_is_left_to_do_its_work() {
         let mut core = script(&format!("{MARK}={KEEPER} sleep 60 & echo keeper $!; sleep 60 & echo other $!; wait"));

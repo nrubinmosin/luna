@@ -343,7 +343,9 @@ reaches one child, and macOS has none. A job there is what carries its mark
 (`LUNA_JOB`; for Codex also `CODEX_THREAD_ID`, set after its environment
 filter), the turns' processes by pid and start time with their groups, and all
 below by parent link. Stops go top down; on Linux each signal through a pidfd,
-never to a group by number. Each tied job is a file in `<data>/tied-jobs/`, so letting go is one unlink a
+never to a group by number. A process whose first thread is over is a zombie in
+`/proc` while its others work: its pidfd tells the two apart (`procs/pidfd.rs`),
+and another thread shows its mark. Each tied job is a file in `<data>/tied-jobs/`, so letting go is one unlink a
 full disk does not refuse; the next core ends what is left before it takes
 helpers up (`end_last_ties`). A pid whose start time differs is another's and
 left alone, a file of another boot names nothing, and a job not seen out stays

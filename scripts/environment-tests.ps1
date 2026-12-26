@@ -507,7 +507,7 @@ function Invoke-Switch {
             }
             $hidden = Start-HiddenProgram 'fixture-hidden' @('/bin/sh', '-ec',
                 'cp /usr/bin/sleep /tmp/fixture-hidden; chmod 0111 /tmp/fixture-hidden; exec /tmp/fixture-hidden 600')
-            Invoke-IdleUpdate 'failed, held by a process: .*: fixture-hidden, whose program Luna cannot read'
+            Invoke-IdleUpdate 'failed, held by a process: .*: the environment calls it "fixture-hidden", whose program Luna cannot read'
             if ((Checkpoint).record.containerId -cne $id) { throw 'A refused update replaced the container' }
             if (!$hidden -or (Get-HiddenProgram 'fixture-hidden') -cne $hidden) { throw 'The program that held the update is not the one started' }
             Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/grep', '-E',

@@ -162,6 +162,8 @@ impl Guest {
 fn keep_script(desks: Desks<'_>, list: &HookList, digest: &str, header: &str, text: String, until: Instant) -> Result<(), String> {
     let version = checked(list, digest, header, text)?;
     let _editing = crate::account_settings::editing_within(left(until))?;
+    // None is saved in an environment that a stop or an update has sealed.
+    let _admission = crate::environments::update::guest_command()?;
     desks(false)?.store.put(&version).map(drop)
 }
 

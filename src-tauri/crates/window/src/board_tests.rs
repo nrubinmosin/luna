@@ -3215,6 +3215,54 @@ mod clicks {
         assert_eq!(asked(&w), 2, "an offer that arrived ends the asking");
     }
 
+    /// The registry entry of an environment can change just after a rollback,
+    /// with no event of its own: the offer made for the old one goes, and the
+    /// person is not left without Update.
+    #[gpui::test]
+    fn the_panel_asks_again_for_an_offer_that_went_with_its_registry_entry(cx: &mut TestAppContext) {
+        let offered = |fingerprint: &str| guest_rows(json!({"fingerprint":fingerprint,"offeredDigest":"new"}));
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, offered("fp"));
+        });
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+        let target = guest.host.binding().target;
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+        w.cx.run_until_parked();
+        let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
+        assert_eq!(asked(&w), 1);
+        assert!(w.cx.debug_bounds("environment-update").is_some());
+        w.host.answer(panels_cmd::ENVIRONMENT_LIST, offered("after"));
+        w.mailbox.local(target.clone(), event::CORE_STATE, replaced(2));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "the entry is another, so the offer is asked for again");
+        assert!(w.cx.debug_bounds("environment-update").is_some());
+        w.mailbox.local(target, event::CORE_STATE, replaced(3));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "once per entry, never a loop");
+    }
+
+    #[gpui::test]
+    fn an_offer_for_a_newer_registry_entry_has_the_row_read_again(cx: &mut TestAppContext) {
+        let offered = |fingerprint: &str| guest_rows(json!({"fingerprint":fingerprint,"offeredDigest":"new"}));
+        let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, offered("fp"));
+            host.defer(panels_cmd::ENVIRONMENT_LIST);
+        });
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
+        w.cx.run_until_parked();
+        let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
+        while asked(&w) == 0 {
+            assert!(w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(guest_rows(json!({})))));
+            w.cx.run_until_parked();
+        }
+        // The entry changed between the row's status and the offer.
+        while w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(offered("after"))) {
+            w.cx.run_until_parked();
+        }
+        assert_eq!(asked(&w), 2);
+        assert!(w.cx.debug_bounds("environment-update").is_some());
+    }
+
     #[gpui::test]
     fn a_replacement_shows_a_calm_label_until_its_reply(cx: &mut TestAppContext) {
         let rows = guest_rows(json!({"recovery":{"nonce":"n","candidateDigest":"new"},"controlError":"Unable to verify guest control."}));

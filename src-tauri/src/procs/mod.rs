@@ -38,12 +38,15 @@
 //!   reads, ends and windows on Windows (win.rs), the keeper's tie off it
 //!   (unix.rs).
 //! - `leftovers`: what a session's turns left running past their end.
+//! - `pidfd`: a process held whatever becomes of its number (Linux).
 //! - `testkit`: real processes for tests across the crate (Windows).
 
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(not(windows), path = "unix.rs")]
 mod imp;
 mod leftovers;
+#[cfg(target_os = "linux")]
+pub(crate) mod pidfd;
 mod work;
 pub(crate) use work::{Desktop, Work};
 #[cfg(all(test, windows))]

@@ -96,7 +96,10 @@ survives a UI disconnect and never starts a guest core. The worker polls
 status every four seconds and backs off independently on failure, from
 two seconds up to a minute. Spawn failures and terminated workers use
 the same bounded backoff. The log and the row's `controlError` give the
-current reason for an unknown state without echoing guest output. A new
+current reason for an unknown state without echoing guest output. The row
+has it at once. For a link that had been up the log notes the first miss and
+warns when the retry fails too, and both name the kind of failure
+(`monitor.rs` `kind`) in words of Luna's own. A new
 connection failure or loss takes precedence over an earlier settings
 failure. The delivery query retains the settings result separately.
 
@@ -151,7 +154,8 @@ The observer retires the sidecar after a clean guest exit. Native core
 shutdown also retires sidecars, including on explicit Quit. Closing a
 window alone does not do this.
 V2 peers advertising Library support exchange bounded offers and
-receipts. The in-band Seed verb remains reserved. A launch envelope travels
+receipts, on a control link of their own
+([below](#the-librarys-own-link)). The in-band Seed verb remains reserved. A launch envelope travels
 on the starting exec before a control connection exists.
 
 A guest still needs a Refresh (an update on the same image; the window has one
@@ -160,6 +164,60 @@ before control support can use only its recorded maintenance contract's
 fixed stop verb during migration. A failed control handshake never
 selects that path. Unknown state holds the native core open
 ([lifetime rules](power-and-lifecycle.md)).
+
+### The Library's own link
+
+The Library's exchange and its hooks do not take the observer's link
+(`environments/monitor/library.rs`). A guest may take long over an offer: it
+waits for its own pass, writes each item through to the disk with several
+flushes per file, and lays all of it out in every account. On the observer's
+link that held up the heartbeat, a wind-down and a seal, and an offer over the
+limit cut the link itself. So the observer of a connected guest keeps a `Lane`:
+one thread with a second `relay-control`, which costs one more `docker exec` per
+connected environment.
+
+- **Turns**: the observer nudges the lane after each settings delivery, so the
+  Library is laid out by the settings that came before it. A turn that is due
+  while one is on its way is the next one, and further ones are the same.
+- **Time**: 120 s for an offer (`control.rs` `LIBRARY_ANSWER`), while each other
+  message keeps its short limit. The guest gives the offer and the receipt 45 s
+  each to cross and does not count its work between. A core of 0.32.0 there does
+  count it, 12 s in all, and hangs up past them: that costs the lane its link and
+  one retry, 30 s later. One of 0.32.0 on This PC goes on as before, on one link.
+- **End**: the lane goes with the observer's link and its receipt, and never
+  starts a guest. Whatever needs the guest still shuts it first (`Gate`) and
+  gives an exchange 2 s to end. An exchange lasts until what came back is on This
+  PC's disk, the notes on the hooks included, so one that waits for This PC's own
+  Library is not over either. Past a shut gate nothing is sent, and what still
+  comes back is not saved: the guest keeps its edits until This PC has said that
+  it has them. Of an exchange that has not ended after the 2 s:
+  - a closure, an idle check and a wind-down are refused, as the guest may still
+    be writing;
+  - **Remove** is refused too (`LIBRARY`) and leaves the exchange its link, so
+    that it ends whole: a removal saves the environment's edits, for which no
+    delivery may be cut in two;
+  - **Stop**, **Update** and Quit cut its link and go on. The guest's seal
+    decides, and Quit ends the core whatever it does. A refusal without a cause
+    then names the Library, and no chat or program (`said.rs`
+    `over_the_library`).
+
+  A lifecycle operation shuts the gate itself (`settle_for_maintenance`), as the
+  observer may be in a Docker call. No turn begins until the operation is over.
+- **In the guest** an offer holds the guest's command admission from the time it
+  has the Library lock, so no seal is given while it writes, and once a seal asks
+  for that admission no further item is begun. The guest then settles which items
+  came (`offered`), so that a removal can still tell This PC's from those edited
+  there, and the next offer brings the rest. Scripts of the hooks are saved under
+  the same admission. One offer is at work at a time: another link's
+  is refused, not queued.
+- **A failure** of the lane says so in the row's Library line and leaves the
+  observer's link alone. The next try waits 30 s and then up to 60 s, and only a
+  link that stood for 20 s clears the delay: a guest that answers and hangs up,
+  or that has another core for the lane than for the observer, costs no more.
+- **Locks**: ending a relay kills it and waits for nothing, and a thread of its
+  own reaps it (`corelink/transport.rs`). Links are dropped outside the
+  observation's lock, and what an environment said of its hooks is saved under a
+  lock of that environment alone.
 
 ### Session environment facts
 
@@ -367,7 +425,7 @@ The editable Library is `/home/agent/library`. The guest verifies the
 seed and reconciles this copy before automatic work. Control v2 peers
 advertise Library support at hello. One numbered exchange streams an
 offer and receipt in direction-specific frames of up to 4,096 bytes
-under a twelve-second deadline. A receipt carries up to 128 pending
+on [the Library's own link](#the-librarys-own-link). A receipt carries up to 128 pending
 items. [Library](library.md#environment-working-copies) describes review,
 hashes and recovery.
 
@@ -576,7 +634,15 @@ was looked at. The arguments would not do, as the agent keeps the command in its
 own. Where `pidfd_open` fails, a process is gone only if the kernel or `/proc`
 says that it is not there; else the refusal gives the call's error and names no
 program (`UNCHECKED`). It crosses as `OutsideProcess`, so a host from before it
-puts its words of a running process in front. A process that would
+puts its words of a running process in front.
+The guest writes what it answers and what its commands print, so the host shows
+none of it as Luna's (`said.rs` `in_words`): a refusal it knows is said in its
+own words, and a program's name, the reason of a failed look and any other text
+are a short quote, named as the environment's, with the characters spelled out
+that do not show. A refusal is known only where the relay's mark opens the
+output; one inside it is quoted with the rest. That comes before Luna adds words
+of its own, and a second time changes nothing. Cores of 0.32.0
+use the same forms, and one that has another is only quoted. A process that would
 refuse the stop gets 200 ms to finish ending, and the scan goes on to the next
 only within its two seconds.
 The host confirms that the same container stopped even if namespace exit
@@ -699,9 +765,9 @@ The core tries for two seconds with `registry.lock` held (`store.rs`
 fails leaves the original running, its receipt as it was and the journal in
 `RollingBack`: **Finish the update** then only drops the journal.
 
-A refusal because work runs (`BUSY`, `UNNAMED`, `MOMENTARY`, `OUTSIDE_WORK`) is not recorded there:
+A refusal because work runs (`BUSY`, `UNNAMED`, `MOMENTARY`, `LIBRARY`, `OUTSIDE_WORK`) is not recorded there:
 it changed nothing and holds no longer than that work. The window says it
-without the relay's mark (`control.rs` `in_words`) and lets go of it for good
+without the relay's mark (`said.rs` `in_words`) and lets go of it for good
 (`environments/work.rs` `weigh_refusal`) once the environment is stopped,
 Docker stops answering, something else is asked of it, or the sessions seen
 in it since the refusal have ended. A sign-in or a process outside Luna's
@@ -776,7 +842,10 @@ The window shows the operation's label through the guest's
 `expected_shutdown`, and the environment's page shows no alerts while its
 update runs. The panel's `Store` watches each guest link while it holds the rows and asks for
 offers again, once per link revision, for a row that is a mismatch without
-an offer.
+an offer. An offer belongs to one registry entry, by its fingerprint, and goes
+as the entry changes, which it can do with no event of its own (a proxy made
+again just after a rollback). The `Store` asks once more for each entry that it
+has not asked for, and reads a row again whose offer came for a newer entry.
 Per-target native busy entries and the coordinator's
 target lock exclude competing maintenance. Quit still uses the coordinator's
 existing shutdown admission and recovery journals.

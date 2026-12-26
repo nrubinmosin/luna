@@ -1,6 +1,8 @@
 //! Host update requests and the guest admission that precedes replacement.
 
 use super::{digest, hex, EnvironmentId, EnvironmentRecord, ImageDescriptor};
+#[cfg(target_os = "linux")]
+use crate::procs::pidfd::{self, ended};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -357,10 +359,18 @@ pub(super) const UNNAMED: &str =
      Its ~/.luna/luna.log says why if its core is newer than 0.32.0.";
 /// The same for a seal alone, which looks at no program and knows no cause.
 pub(super) const MOMENTARY: &str = "This environment is in use. Try again in a moment.";
+/// Where This PC knows that its own Library delivery is the cause.
+pub(super) const LIBRARY: &str = "This environment is in use. Luna is still writing the Library there. Try again in a moment.";
 pub(super) const OUTSIDE_WORK: &str = "A process outside Luna's sessions is still running: ";
 /// Opens a refusal where the kernel would not let the scan look, so nothing is
 /// known to run.
 pub(super) const UNCHECKED: &str = "Luna could not look at the programs in this environment: ";
+/// How such a refusal ends, and one over a program. The host takes them apart by
+/// these (`said.rs`), so other words are another kind to it.
+pub(super) const NOT_STOPPED: &str = "Nothing was stopped. Stopping its container in Docker Desktop ends everything in it.";
+pub(super) const CLOSE_IT: &str = ". Close it and retry.";
+/// Behind the name of a program that the kernel would not show.
+pub(super) const UNREAD: &str = ", whose program Luna cannot read";
 
 #[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
@@ -476,25 +486,6 @@ fn ssh_agent(path: &std::path::Path) -> bool {
 #[cfg(target_os = "linux")]
 const ENDING_TAKES: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Whether all of a process has ended, waited for up to `within`. Its pidfd
-/// turns readable with its last thread (pidfd_open(2)), where /proc shows it a
-/// zombie as soon as the first one is over, whatever the others still do.
-/// Anything the kernel does not say is no end.
-#[cfg(target_os = "linux")]
-fn ended(process: &std::os::fd::OwnedFd, within: std::time::Duration) -> bool {
-    use std::os::fd::AsRawFd;
-    let until = std::time::Instant::now() + within;
-    loop {
-        let left = until.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
-        let mut poll = libc::pollfd { fd: process.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: poll is one initialized pollfd over a descriptor borrowed for the call.
-        match unsafe { libc::poll(&mut poll, 1, left) } {
-            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            ready => return ready > 0 && poll.revents & libc::POLLIN != 0,
-        }
-    }
-}
-
 /// The refusal over a process by the name the kernel has for it.
 #[cfg(target_os = "linux")]
 fn process_by_name(pid: u32, path: &std::path::Path, more: &str) -> String {
@@ -507,7 +498,7 @@ fn process_by_name(pid: u32, path: &std::path::Path, more: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn unread_process(pid: u32, path: &std::path::Path) -> String {
-    process_by_name(pid, path, ", whose program Luna cannot read")
+    process_by_name(pid, path, UNREAD)
 }
 
 /// A process that gave no pidfd: gone where the kernel or /proc says that it is
@@ -519,16 +510,13 @@ fn without_pidfd(error: std::io::Error, path: &std::path::Path) -> Result<Passed
     if gone {
         return Ok(Passed::Known);
     }
-    Err(format!(
-        "{UNCHECKED}the system call pidfd_open failed: {error}. Nothing was stopped. \
-         Stopping its container in Docker Desktop ends everything in it."
-    ))
+    Err(format!("{UNCHECKED}the system call pidfd_open failed: {error}. {NOT_STOPPED}"))
 }
 
 #[cfg(target_os = "linux")]
 fn outside_process(name: &str, more: &str) -> String {
     let name: String = name.chars().take(24).flat_map(char::escape_default).collect();
-    format!("{OUTSIDE_WORK}{name}{more}. Close it and retry.")
+    format!("{OUTSIDE_WORK}{name}{more}{CLOSE_IT}")
 }
 
 #[cfg(target_os = "linux")]
@@ -539,14 +527,10 @@ pub(crate) fn inspect_guest_process(
     init_children: &str,
     anchor: &mut Option<std::os::fd::OwnedFd>,
 ) -> Result<Passed, String> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: pid names a procfs entry in this PID namespace.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return without_pidfd(std::io::Error::last_os_error(), path);
-    }
-    // SAFETY: pidfd_open returned a new descriptor.
-    let process = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+    let process = match pidfd::open(pid) {
+        Ok(process) => process,
+        Err(error) => return without_pidfd(error, path),
+    };
     // Held from before the first read: a process that has not ended after the
     // last one had this pid all along, so nothing read was another's.
     let found = look_at_process(pid, path, core, init_children, anchor.is_none());
@@ -732,14 +716,7 @@ mod tests {
         }
 
         fn pidfd(&self) -> std::os::fd::OwnedFd {
-            use std::os::fd::FromRawFd;
-            // SAFETY: the child is not reaped, so the pid is its own, and the call
-            // returns a new descriptor.
-            unsafe {
-                let fd = libc::syscall(libc::SYS_pidfd_open, self.0.id(), 0);
-                assert!(fd >= 0);
-                std::os::fd::OwnedFd::from_raw_fd(fd as i32)
-            }
+            pidfd::open(self.0.id()).unwrap()
         }
     }
 

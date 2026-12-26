@@ -1233,7 +1233,8 @@ pub(crate) fn outbound(target: &str, cursor: &mut Cursor, environment_text: bool
     })
 }
 
-pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u8]) -> Result<String> {
+/// `wanted`: asked under the Library's lock, for which this may have waited.
+pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u8], wanted: impl FnOnce() -> bool) -> Result<String> {
     if bytes.len() > MAX_WIRE {
         return Err(INVALID.into());
     }
@@ -1250,6 +1251,9 @@ pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u
     }
 
     update(|_, vault, q| {
+        if !wanted() {
+            return Err(CHANGED.into());
+        }
         q.acknowledged(target, &cursor.sent);
         let edits = q.withdraw_first(vault, target, name, response.edits)?;
         let before = q.target_bytes(target)?;

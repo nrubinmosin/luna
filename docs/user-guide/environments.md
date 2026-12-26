@@ -101,7 +101,9 @@ On Windows x64, **Open terminal** opens a login shell as `agent` in
 again when you click. It uses Windows Terminal when available and opens a
 console window otherwise. **Stop**, **Remove** and **Update** close open
 environment terminals and the work launched from them. End any unrelated process
-named in a refusal before trying the action again. Outside processes can block
+named in a refusal before trying the action again. What stands in quotes in such
+a message, a program's name or a reason, is what the environment says, not Luna.
+Outside processes can block
 these actions, except an `ssh-agent`: it ends with the container, and the keys
 loaded in it are gone. Luna's idle status, power checks, and **Quit** follow Luna's
 sessions, helpers, removals, and pending starts.
@@ -166,8 +168,9 @@ and volumes with its accounts, projects and Luna data, and its chat list and
 unsaved editor text on this PC. It names the Docker volume and cannot be undone. The shared image
 stays. Luna first saves the environment's pending Library edits on This PC for
 your review. If that fails, the removal stops: repair it and try again, or tick
-**Remove it without saving its Library edits**. A removal that broke off says
-so, and **Finish removing…** goes on with it; where Luna can no longer tell
+**Remove it without saving its Library edits**. While Luna is still writing the
+Library there, it says so and removes nothing: try again in a moment. A removal
+that broke off says so, and **Finish removing…** goes on with it; where Luna can no longer tell
 that what is left is its own, the page has **Forget…** instead. If the
 container was deleted in Docker Desktop, **Remove…** is still there when Luna
 verifies the remaining volume and confirms the container is gone.

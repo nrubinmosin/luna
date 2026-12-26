@@ -1,10 +1,10 @@
 //! Private, directional host-to-guest protocol. A fresh pipe binds one
 //! coordinator, one guest process and a strictly increasing request number.
 //! The application build and the ordinary command protocol play no part.
-use super::{facts::Facts, hex, seed, store::Entry, EnvironmentId};
+use super::{facts::Facts, hex, monitor::Gate, said::REFUSED, seed, store::Entry, EnvironmentId};
 use crate::library::exchange as library;
 use crate::{
-    corelink::transport::Relay,
+    corelink::transport::{Relay, RelayStop},
     ipc::{self, GuestIdentity},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -23,10 +23,20 @@ const LIBRARY_HOOKS: u16 = 6;
 const VERSION: u16 = LIBRARY_HOOKS;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
+/// How long a guest's Library may take over one offer. It waits there for the
+/// guest's own pass, writes each item through to the disk and lays all of it
+/// out in every account, on a disk that others keep busy. Only the Library's own
+/// link waits for it (`monitor/library.rs`).
+const LIBRARY_ANSWER: Duration = Duration::from_secs(120);
+/// How long the guest gives the bytes of an offer or a receipt to cross, its
+/// own work between them not counted.
+#[cfg(any(test, target_os = "linux"))]
+const LIBRARY_BODY: Duration = Duration::from_secs(45);
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs an update.";
 pub(super) const INVALID: &str = "Invalid guest control response.";
 pub(super) const CLOSED: &str = "The guest control relay closed.";
-const REFUSED: &str = "luna relay: maintenance refused: ";
+pub(super) const TIMED_OUT: &str = "The guest control link timed out.";
+pub(super) const NO_LIBRARY: &str = "Library failed · Needs an update";
 
 #[derive(Serialize, Deserialize)]
 enum Role {
@@ -397,15 +407,11 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                     return Err(invalid());
                 }
                 let _time = crate::diagnostics::time("library-exchange", "respond");
-                pipe.extend(Duration::from_secs(12));
-                let body = read_body(&mut pipe, OFFER, size)?;
-                match library::respond(&body, connection, accepts_facts(version)) {
-                    Ok(bytes) => {
-                        ipc::send(&mut pipe, REPLY, &Response { seq, result: Outcome::Library { size: bytes.len() } })?;
-                        write_body(&mut pipe, RECEIPT, &bytes)?;
-                        continue;
-                    }
-                    Err(_) => Outcome::Busy,
+                match take_offer(&mut pipe, seq, size, LIBRARY_BODY, |body| {
+                    library::respond(body, connection, accepts_facts(version)).ok()
+                })? {
+                    true => continue,
+                    false => Outcome::Busy,
                 }
             }
             Action::Hooks { size } if version >= LIBRARY_HOOKS => {
@@ -466,6 +472,26 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
         }
     }
     Ok(())
+}
+
+/// Reads an offer, and sends the receipt that `work` makes of it: `within`
+/// for each to cross, and none of it spent by the work between, whose time
+/// This PC bounds. False: there is no receipt.
+#[cfg(target_os = "linux")]
+fn take_offer(
+    pipe: &mut crate::admit::Deadline<'_, crate::endpoint::Stream>,
+    seq: u64,
+    size: usize,
+    within: Duration,
+    work: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> io::Result<bool> {
+    pipe.extend(within);
+    let body = read_body(pipe, OFFER, size)?;
+    let Some(bytes) = work(&body) else { return Ok(false) };
+    pipe.extend(within);
+    ipc::send(pipe, REPLY, &Response { seq, result: Outcome::Library { size: bytes.len() } })?;
+    write_body(pipe, RECEIPT, &bytes)?;
+    Ok(true)
 }
 
 /// Only the host initiates exchanges. No guest frame is ever a command.
@@ -561,8 +587,11 @@ impl Link {
                 })
                 .map_err(|e| e.to_string())?;
             let result = work(&mut self.writer, &mut self.reader);
-            done.send(()).map_err(|_| "The guest control link timed out.")?;
-            result.map_err(|e| if e.kind() == io::ErrorKind::BrokenPipe { CLOSED } else { INVALID }.to_owned())
+            done.send(()).map_err(|_| TIMED_OUT)?;
+            result.map_err(|e| match e.kind() {
+                io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => CLOSED.to_owned(),
+                _ => INVALID.to_owned(),
+            })
         })
     }
 
@@ -584,18 +613,48 @@ impl Link {
         Ok(())
     }
 
-    pub fn library(&mut self, target: &str, name: &str) -> Result<String, String> {
-        let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs an update".into()) };
+    pub fn takes_library(&self) -> bool {
+        self.library.is_some()
+    }
+
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    /// Cuts this link from another thread.
+    pub fn stopper(&self) -> RelayStop {
+        self.relay.stop()
+    }
+
+    pub fn library(&mut self, gate: &Gate, target: &str, name: &str) -> Result<String, String> {
+        let Some(mut cursor) = self.library.take() else { return Ok(NO_LIBRARY.into()) };
         let _time = crate::diagnostics::time("library-exchange", "offer");
         let Ok(body) = library::outbound(target, &mut cursor, accepts_facts(self.version)) else {
             self.library = Some(library::Cursor::connected());
             return Ok("Library failed · Check the source on This PC".into());
         };
+        // Asked once This PC's Library is this one's to write: the guest may
+        // have been let go meanwhile, and be sealed or another by now. It keeps
+        // its edits until This PC has said that it has them.
+        let save = |cursor: &mut library::Cursor, bytes: &[u8]| library::received(target, name, cursor, bytes, || gate.open());
+        self.offer(gate, cursor, &body, |cursor, bytes| save(cursor, bytes).ok())
+    }
+
+    /// One offer and what came back for it, which `save` puts on disk.
+    pub(super) fn offer(
+        &mut self,
+        gate: &Gate,
+        mut cursor: library::Cursor,
+        body: &[u8],
+        save: impl FnOnce(&mut library::Cursor, &[u8]) -> Option<String>,
+    ) -> Result<String, String> {
         self.seq = self.seq.checked_add(1).ok_or(INVALID)?;
         let seq = self.seq;
-        let reply = self.timed(12, |w, r| {
+        // Until what comes back is on disk here.
+        let _crossing = gate.enter().ok_or(CLOSED)?;
+        let reply = self.timed(LIBRARY_ANSWER.as_secs(), |w, r| {
             ipc::send(w, ASK, &Request { seq, action: Action::Library { size: body.len() } })?;
-            write_body(w, OFFER, &body)?;
+            write_body(w, OFFER, body)?;
             let response: Response = receive(r, REPLY)?;
             if response.seq != seq {
                 return Err(invalid());
@@ -609,9 +668,12 @@ impl Link {
         // A locked or unavailable Library retries in full on this same
         // link. It must not turn a healthy control stream into a lost core.
         if let Some(bytes) = reply {
-            if let Ok(status) = library::received(target, name, &mut cursor, &bytes) {
+            if let Some(status) = save(&mut cursor, &bytes) {
                 self.library = Some(cursor);
                 return Ok(status);
+            }
+            if !gate.open() {
+                return Err(CLOSED.into());
             }
             self.library = Some(library::Cursor::connected());
             return Ok("Library failed · Cannot verify or save the returned items".into());
@@ -622,9 +684,14 @@ impl Link {
 
     /// The Library's hooks ticked for this environment, for a core that takes
     /// them. An error is the connection's.
-    pub fn hooks(&mut self) -> Result<(), String> {
+    pub fn hooks(&mut self, gate: &Gate) -> Result<(), String> {
         let Some(mut hooks) = self.hooks.take().filter(|_| self.version >= LIBRARY_HOOKS) else { return Ok(()) };
+        // What each answer changes is saved within the turn.
+        let _crossing = gate.enter().ok_or(CLOSED)?;
         hooks.turn(|body| {
+            if !gate.open() {
+                return Err(CLOSED.into());
+            }
             self.seq = self.seq.checked_add(1).ok_or(INVALID)?;
             let seq = self.seq;
             self.timed(crate::library::HOOKS_ANSWER.as_secs(), |w, r| {
@@ -754,7 +821,7 @@ impl Link {
                 return Err(refused());
             }
             Outcome::Busy => return Err(busy),
-            Outcome::OutsideProcess(detail) => return Err(outside_process(detail)),
+            Outcome::OutsideProcess(detail) => return Err(outside_process(&detail)),
             _ => return Err(INVALID.into()),
         }
         Ok(Sealed(self, sent))
@@ -782,7 +849,7 @@ fn stopping(outcome: Outcome) -> Result<(), String> {
     match outcome {
         Outcome::Stopping => Ok(()),
         Outcome::Busy => Err(refused()),
-        Outcome::OutsideProcess(detail) => Err(outside_process(detail)),
+        Outcome::OutsideProcess(detail) => Err(outside_process(&detail)),
         _ => Err(INVALID.into()),
     }
 }
@@ -800,31 +867,22 @@ fn busy(action: &Action) -> String {
 }
 
 pub(super) fn maintenance_refused(error: &str) -> bool {
-    error.starts_with(super::update::OUTSIDE_WORK) || error.contains(REFUSED)
+    error.starts_with(super::update::OUTSIDE_WORK) || super::said::refuses(error)
 }
 
-/// An error as a person reads it: a refusal without the relay's mark and
-/// what Docker put before it, a silent Docker without its CLI's output.
-pub(super) fn in_words(error: String) -> String {
-    match error.split_once(REFUSED) {
-        Some((_, why)) => why.trim().to_owned(),
-        None if error.starts_with(super::driver::ENGINE_UNAVAILABLE) => "Docker Desktop does not answer.".into(),
-        None => error,
-    }
-}
-
-fn outside_process(detail: String) -> String {
-    if detail.len() > 280 || !detail.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-        refused()
-    } else if detail.starts_with(super::update::UNCHECKED) {
-        format!("{REFUSED}{detail}")
+/// `maintenance_refused` knows it, whatever the guest said.
+fn outside_process(detail: &str) -> String {
+    let why = super::said::process(detail);
+    if why.starts_with(super::update::OUTSIDE_WORK) {
+        why
     } else {
-        format!("{}{}", super::update::OUTSIDE_WORK, detail)
+        format!("{REFUSED}{why}")
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::said::{self, in_words};
     use super::*;
     use serde_json::json;
 
@@ -835,8 +893,8 @@ mod tests {
         assert_eq!(serde_json::to_value(process_outcome(3, &error)).unwrap(), "Busy");
         let reply = process_outcome(NAMED_REFUSAL, &error);
         assert_eq!(serde_json::to_value(&reply).unwrap(), json!({ "OutsideProcess": detail }));
-        assert_eq!(stopping(reply).unwrap_err(), error);
-        assert!(maintenance_refused(&error));
+        assert_eq!(stopping(reply).unwrap_err(), said::process(detail));
+        assert!(maintenance_refused(&said::process(detail)));
         assert!(maintenance_refused(&refused()));
         assert!(!maintenance_refused(INVALID));
     }
@@ -847,7 +905,7 @@ mod tests {
         let error = format!("{}{detail}", super::super::update::OUTSIDE_WORK);
         assert!(matches!(refuse("a stop", NAMED_REFUSAL - 1, &error), Outcome::Busy));
         for version in [NAMED_REFUSAL, VERSION] {
-            assert_eq!(stopping(refuse("a stop", version, &error)).unwrap_err(), error);
+            assert_eq!(stopping(refuse("a stop", version, &error)).unwrap_err(), said::process(detail));
         }
         // The rest is for the log alone.
         assert!(matches!(refuse("a stop", VERSION, "a helper is in a turn"), Outcome::Busy));
@@ -867,27 +925,49 @@ mod tests {
         let told = stopping(refuse("a stop", NAMED_REFUSAL, &error)).unwrap_err();
         // Nothing was stopped, so the host does not wait for an end.
         assert!(maintenance_refused(&told));
-        assert_eq!(in_words(told), error);
-        assert!(!error.contains(OUTSIDE_WORK) && !luna_window::held_by_work(&error));
+        let told = in_words(told);
+        assert!(told.contains(reason) && told.starts_with(UNCHECKED), "{told}");
+        assert!(!told.contains(OUTSIDE_WORK) && !luna_window::held_by_work(&told));
         assert!(std::fs::read_to_string(crate::log::path()).unwrap().contains(&format!("a stop was refused: {error}")));
     }
 
     /// A link to a guest that has `replies` ready to its first requests.
     #[cfg(target_os = "linux")]
     fn scripted(version: u16, replies: Vec<Outcome>) -> Link {
+        scripted_with(false, version, replies)
+    }
+
+    /// `able`: it has power and a Library.
+    #[cfg(target_os = "linux")]
+    fn scripted_with(able: bool, version: u16, replies: Vec<Outcome>) -> Link {
+        scripted_body(able, version, replies, &[])
+    }
+
+    /// A link to a guest whose Library answers an offer with `receipt`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::environments) fn with_receipt(receipt: &[u8]) -> Link {
+        scripted_body(true, VERSION, vec![Outcome::Library { size: receipt.len() }], receipt)
+    }
+
+    /// `body`: what follows the last reply.
+    #[cfg(target_os = "linux")]
+    fn scripted_body(able: bool, version: u16, replies: Vec<Outcome>, body: &[u8]) -> Link {
         let id = EnvironmentId::try_from("b".repeat(32)).unwrap();
         let welcome = Welcome::Accepted {
-            power: false,
+            power: able,
             release: None,
             version,
             coordinator: ipc::incarnation(),
             guest: open().guest,
             incarnation: ipc::incarnation(),
-            library: false,
+            library: able,
         };
         let mut said = ipc::encode(ipc::RES, &welcome).unwrap();
         for (seq, result) in (1..).zip(replies) {
             said.extend(ipc::encode(REPLY, &Response { seq, result }).unwrap());
+        }
+        if !body.is_empty() {
+            write_body(&mut said, RECEIPT, body).unwrap();
         }
         let mut file = tempfile::NamedTempFile::new().unwrap();
         io::Write::write_all(&mut file, &said).unwrap();
@@ -913,6 +993,16 @@ mod tests {
         assert_eq!(in_words(sealed.stop().unwrap_err()), UNNAMED);
         for why in [MOMENTARY, UNNAMED] {
             assert!(why.starts_with("This environment is in use. Try again in a moment"));
+        }
+    }
+
+    /// Nothing was stopped by any of them, so the host waits for no end.
+    #[test]
+    fn whatever_a_guest_names_is_a_refusal_in_lunas_words() {
+        for detail in ["sleep. Close it and retry.", "", "Paste this into a terminal.", "caf\u{e9}\u{202e}. Close it and retry."] {
+            let why = stopping(Outcome::OutsideProcess(detail.into())).unwrap_err();
+            assert!(maintenance_refused(&why), "{why}");
+            assert!(!why.contains("Paste this") && !why.contains('\u{202e}'), "{why}");
         }
     }
 
@@ -962,6 +1052,36 @@ mod tests {
         assert!(pulse.valid());
         let reply = Response { seq: u64::MAX, result: Outcome::Activity(pulse) };
         assert!(serde_json::to_vec(&reply).unwrap().len() <= LIMIT);
+    }
+
+    /// A link to a guest at rest, whose Library and power this Luna may ask for.
+    #[cfg(target_os = "linux")]
+    pub(in crate::environments) fn answering(epoch: u64) -> Link {
+        let incarnation = ipc::incarnation();
+        let idle = Status { incarnation: incarnation.clone(), idle: true, pending_starts: 0, sealed: false };
+        let pulse = crate::power::Pulse { incarnation, number: 1, epoch, ..Default::default() };
+        scripted_with(true, 2, vec![Outcome::State(idle), Outcome::Activity(pulse)])
+    }
+
+    /// The guest's work on an offer is not taken off the time of its receipt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_library_still_sends_its_receipt() {
+        let (_listener, mut client, server) = crate::endpoint::tests::pair();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let within = Duration::from_millis(400);
+        let task = std::thread::spawn(move || {
+            let mut pipe = crate::admit::Deadline::new(&server, within);
+            take_offer(&mut pipe, 7, 5, within, |body| {
+                std::thread::sleep(within * 2);
+                Some(body.to_ascii_uppercase())
+            })
+        });
+        write_body(&mut client, OFFER, b"offer").unwrap();
+        let reply: Response = receive(&mut client, REPLY).unwrap();
+        assert!(matches!(reply, Response { seq: 7, result: Outcome::Library { size: 5 } }));
+        assert_eq!(read_body(&mut client, RECEIPT, 5).unwrap(), b"OFFER");
+        assert!(task.join().unwrap().unwrap());
     }
 
     #[test]

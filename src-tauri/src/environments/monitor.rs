@@ -115,6 +115,8 @@ struct Observation {
     idle_until: Option<Instant>,
     reason: Option<&'static str>,
     first_unverified: Option<Instant>,
+    /// A link that had been up was lost, and the retry has not ended.
+    missed: bool,
     warned: Option<&'static str>,
     expected_running: bool,
     delivery: Delivery,
@@ -172,6 +174,12 @@ impl Observation {
         } else if engine_unverified {
             self.first_unverified = None;
             None
+        } else if self.was_connected && !std::mem::replace(&mut self.missed, true) {
+            // One answer that did not come is made up for within seconds. The
+            // environment's row says at once that its state is not known.
+            self.first_unverified = None;
+            crate::log::info("core", &format!("guest control for {} was lost: {}. Luna tries again.", id.as_str(), kind(error)));
+            None
         } else if starting && !self.was_connected {
             let first = *self.first_unverified.get_or_insert(started);
             (started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE).then_some(reason)
@@ -184,11 +192,12 @@ impl Observation {
                 _ => Some(reason),
             }
         };
-        self.warn(id, warning);
+        self.warn(id, warning, Some(kind(error)));
     }
 
     fn reset_contact(&mut self) {
         self.was_connected = false;
+        self.missed = false;
         self.first_unverified = None;
     }
 
@@ -203,13 +212,15 @@ impl Observation {
         self.idle_until = idle_for.map(|duration| started + duration);
         self.was_connected |= self.connected;
         self.first_unverified = None;
-        self.warn(id, reason);
+        self.missed = false;
+        self.warn(id, reason, None);
         self.reason = reason;
     }
 
-    fn warn(&mut self, id: &EnvironmentId, warning: Option<&'static str>) {
+    fn warn(&mut self, id: &EnvironmentId, warning: Option<&'static str>, kind: Option<&'static str>) {
         if let Some(why) = warning.filter(|why| Some(*why) != self.warned) {
-            crate::log::warn("core", &format!("guest control for {}: {why}", id.as_str()));
+            let kind = kind.map(|kind| format!(" ({kind})")).unwrap_or_default();
+            crate::log::warn("core", &format!("guest control for {}: {why}{kind}", id.as_str()));
         }
         self.warned = warning;
     }
@@ -852,6 +863,7 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
 fn poll(
     entry: &Entry,
     link: &mut Option<Link>,
+    lane: &mut Option<Lane>,
     delivery: &mut Delivery,
     running: &mut bool,
 ) -> Result<(bool, Option<crate::power::Pulse>), ObserveError> {
@@ -860,6 +872,7 @@ fn poll(
     }
     if link.is_none() {
         delivery.disconnect();
+        *lane = None;
         *link = Driver::observe(entry, true, running)?;
     }
     match link {
@@ -870,16 +883,49 @@ fn poll(
             }
             if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
-                delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
-                if super::seed::takes_hooks(entry) {
-                    link.hooks()?;
-                }
+                delivery.library = if link.takes_library() {
+                    let begin = || Lane::to(entry, link.incarnation());
+                    library::carry(lane, &entry.record.id, super::coordinator::target_busy, begin);
+                    lane.as_ref().and_then(Lane::said)
+                } else {
+                    Some(super::control::NO_LIBRARY.into())
+                };
             }
             let pulse = link.activity(crate::power::epoch(), false)?;
             let quiet = (!entry.layout3() || link.build_matches) && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
             Ok((status.free() && delivery.settled() && quiet, pulse))
         }
         None => Ok((true, None)),
+    }
+}
+
+/// Ends the lane for a decision that the guest is idle.
+fn settle_library(lane: &mut Option<Lane>) -> Result<(), String> {
+    if lane.take().is_none_or(Lane::settle) {
+        Ok(())
+    } else {
+        Err(unproved("a guest's Library was still on its way"))
+    }
+}
+
+/// What kind of failure it was, for the log: only words of Luna's own.
+fn kind(error: &ObserveError) -> &'static str {
+    let why = match error {
+        ObserveError::EngineUnavailable => return "Docker's engine did not answer",
+        ObserveError::Launch(why) if Failure::reported(why).is_some() => return "the settings were refused",
+        ObserveError::Launch(why) | ObserveError::Control(why) => why.as_str(),
+    };
+    match why {
+        super::control::TIMED_OUT => "no answer in time",
+        super::control::CLOSED => "the relay closed",
+        super::control::INVALID => "an invalid reply",
+        super::store::BUSY | super::driver::OBSERVATION_CHANGED => "other work had the environment",
+        LOST => "its core is gone",
+        _ if why.starts_with("Docker command did not finish in time") => "a Docker command took too long",
+        _ if why.starts_with("docker exec ") => "docker exec failed",
+        _ if why.starts_with("docker ") => "a Docker command failed",
+        _ if matches!(error, ObserveError::Launch(_)) => "its core did not start",
+        _ => "its state could not be read",
     }
 }
 
@@ -933,10 +979,16 @@ impl Backoff {
     }
 }
 
-fn dispatch_wind_down(until: Instant, send: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    if Instant::now() >= until {
-        return Err(UNKNOWN.into());
-    }
+/// Neither begun nor sent once the caller has stopped waiting for it.
+fn dispatch_wind_down(
+    until: Instant,
+    settle: impl FnOnce() -> Result<(), String>,
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let in_time = || if Instant::now() < until { Ok(()) } else { Err(UNKNOWN.to_owned()) };
+    in_time()?;
+    settle()?;
+    in_time()?;
     send()
 }
 
@@ -944,6 +996,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let id = &entry.record.id;
     let pending_candidate = entry.update.as_ref().is_some_and(|journal| journal.candidate.is_none());
     let mut link: Option<Link> = None;
+    let mut lane: Option<Lane> = None;
     let mut retry = Backoff::default();
     let mut inactive = Duration::ZERO;
     let mut wait = Duration::ZERO;
@@ -975,8 +1028,9 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Ok(Command::Closing(epoch, before, until, reply)) => {
                 report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                let quiet = settle_library(&mut lane).is_ok();
                 if let Some(mut live) = link.take() {
-                    if Instant::now() < until && delivery.settled() {
+                    if quiet && Instant::now() < until && delivery.settled() {
                         let sent = Instant::now();
                         if let Ok(Some(now)) = live.activity(epoch, true) {
                             if accepts(&before, &now, epoch, until) {
@@ -990,6 +1044,9 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
             }
             Ok(Command::Quit(until, reply)) => {
                 report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                // Quit ends the core whatever it does. A delivery that takes
+                // longer is broken off, and finished by the next one.
+                let _ = settle_library(&mut lane);
                 let result = quit_target(
                     until,
                     link.take(),
@@ -1004,7 +1061,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 // Do not reconnect a lost live link under the last idle
                 // heartbeat. Stopped and coreless receipts need a new probe.
                 let decision = match (expected_live, link.take()) {
-                    (true, Some(mut live)) => {
+                    (true, Some(mut live)) => settle_library(&mut lane).and_then(|()| {
                         // A local edit can race the last heartbeat. Offer
                         // it before sealing and veto if the writer is busy.
                         if entry.layout3() {
@@ -1012,7 +1069,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                         } else {
                             live.seal().map(Some)
                         }
-                    }
+                    }),
                     (false, None) => Driver::observe(&entry, false, &mut false)
                         .map_err(|_| unproved("a stopped guest could not be looked at"))
                         .and_then(|found| match found {
@@ -1029,9 +1086,8 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 continue;
             }
             Ok(Command::WindDown(until, reply)) => {
-                let _ = reply.send(dispatch_wind_down(until, || {
-                    link.take().ok_or_else(|| UNKNOWN.to_owned()).and_then(|mut live| live.wind_down())
-                }));
+                let send = || link.take().ok_or_else(|| UNKNOWN.to_owned()).and_then(|mut live| live.wind_down());
+                let _ = reply.send(dispatch_wind_down(until, || settle_library(&mut lane), send));
                 wait = RETRY;
                 report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
                 continue;
@@ -1048,7 +1104,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 started = Instant::now();
                 let previous = link.is_some();
                 inspected_engine = !previous && (entry.record.container_id.is_some() || entry.update.is_some());
-                let result = poll(&entry, &mut link, &mut delivery, &mut running);
+                let result = poll(&entry, &mut link, &mut lane, &mut delivery, &mut running);
                 if result.is_ok() && !previous && link.is_some() {
                     crate::log::info("core", &format!("guest control connected for {}", id.as_str()));
                 }
@@ -1067,8 +1123,10 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
         let maintenance = result.is_err() && (hushed(id) || super::coordinator::target_busy(id));
         let mut record = report.lock().unwrap_or_else(|e| e.into_inner());
         if record.valid_after.is_some_and(|at| at >= started) {
+            // A link takes other locks as it goes, so never under this one.
+            drop(record);
             if result.is_err() {
-                link = None;
+                (link, lane) = (None, None);
             }
             wait = RETRY;
             continue;
@@ -1107,7 +1165,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 if engine_absent || matches!(error, ObserveError::EngineUnavailable) {
                     engine_unavailable(started, expected_running);
                 }
-                link = None;
+                (link, lane) = (None, None);
                 wait = retry.failure(&error);
                 crate::activity::touch();
             }
@@ -1115,6 +1173,9 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     }
 }
 
+mod library;
+use library::Lane;
+pub(super) use library::{settle_for_maintenance, Gate};
 mod power;
 use power::{accepts, quit_target, Closed, QuitResult};
 pub(crate) use power::{add_activity, quit_all, wake_links, Barrier};
@@ -1140,6 +1201,8 @@ mod tests {
         report.connected = true;
         report.set(&id, now, None, None);
         report.disconnected();
+        report.failed(&id, now, &busy, false, false);
+        assert_eq!((report.warned, report.reason), (None, Some(NO_CONTACT)));
         report.failed(&id, now, &busy, false, false);
         assert_eq!(report.warned, Some(NO_CONTACT));
         let mut report = Observation::default();
@@ -1183,8 +1246,81 @@ mod tests {
         assert_eq!(report.warned, None);
         report.failed(&id, now + FIRST_CONTACT_GRACE, &ObserveError::EngineUnavailable, false, false);
         assert_eq!(report.warned, None);
-        report.failed(&id, now, &closed, false, false);
-        assert_eq!(report.warned, Some(NO_CONTACT));
+        for warned in [None, Some(NO_CONTACT)] {
+            report.failed(&id, now, &closed, false, false);
+            assert_eq!(report.warned, warned);
+        }
+    }
+
+    /// The row says it at once. The log warns once the retry has failed too, and
+    /// again of the next loss.
+    #[test]
+    fn one_missed_answer_of_a_link_that_was_up_is_no_warning() {
+        let id = super::super::fresh_id();
+        let now = Instant::now();
+        let slow = ObserveError::Control(super::super::control::TIMED_OUT.into());
+        let mut report = Observation { connected: true, ..Default::default() };
+        for _ in 0..2 {
+            report.connected = true;
+            report.set(&id, now, Some(FRESH), None);
+            assert_eq!((report.warned, report.reason), (None, None));
+            report.failed(&id, now, &slow, false, false);
+            assert_eq!((report.warned, report.reason), (None, Some(UNVERIFIED)));
+            assert!(!report.connected && !report.fresh_idle() && report.row_status(false).1.is_some());
+            report.connected = true;
+            report.set(&id, now, Some(FRESH), None);
+            assert_eq!(report.warned, None, "the retry was answered");
+        }
+        report.failed(&id, now, &slow, false, false);
+        report.failed(&id, now, &slow, false, false);
+        assert_eq!(report.warned, Some(UNVERIFIED));
+        let log = std::fs::read_to_string(crate::log::path()).unwrap();
+        let mine: Vec<_> = log.lines().filter(|line| line.contains(id.as_str())).collect();
+        assert_eq!(mine.iter().filter(|line| line.contains(" WARN ")).count(), 1, "{mine:?}");
+        assert!(mine.iter().all(|line| line.contains("no answer in time")), "{mine:?}");
+    }
+
+    #[test]
+    fn the_log_names_each_kind_of_failure_in_words_of_its_own() {
+        use super::super::control::{CLOSED, INVALID, TIMED_OUT};
+        let told = "docker exec failed (exit code: 1): from-the-guest";
+        for (why, said) in [
+            (TIMED_OUT, "no answer in time"),
+            (CLOSED, "the relay closed"),
+            (INVALID, "an invalid reply"),
+            (told, "docker exec failed"),
+            ("from-the-guest", "its state could not be read"),
+        ] {
+            assert_eq!(kind(&ObserveError::Control(why.into())), said);
+        }
+        assert_eq!(kind(&ObserveError::Launch("from-the-guest".into())), "its core did not start");
+        assert_eq!(kind(&ObserveError::EngineUnavailable), "Docker's engine did not answer");
+    }
+
+    /// The heartbeat, and with it every power decision, comes in its time
+    /// whatever the guest's Library is at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_library_that_does_not_end_holds_up_no_heartbeat() {
+        let mut entry = super::super::driver::test_creation_entry("slow");
+        entry.sidecar = Some(super::super::store::Sidecar::new());
+        assert!(entry.layout3());
+        let (begun, turns) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let stuck = Lane::start("slow", move |gate| {
+            let _crossing = gate.enter();
+            begun.send(()).unwrap();
+            let _ = wait.recv();
+            Ok("Library applied".into())
+        });
+        let (mut link, mut lane) = (Some(super::super::control::tests::answering(crate::power::epoch())), Some(stuck.unwrap()));
+        let asked = Instant::now();
+        let (_, pulse) = poll(&entry, &mut link, &mut lane, &mut Delivery::default(), &mut false).unwrap();
+        assert!(pulse.is_some() && link.is_some());
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        turns.recv_timeout(Duration::from_secs(10)).expect("the Library had its turn");
+        assert!(settle_library(&mut lane).is_err() && lane.is_none(), "it may be writing, so the guest is not taken for idle");
+        drop(release);
     }
 
     #[test]
@@ -1535,7 +1671,14 @@ mod tests {
 
     #[test]
     fn expired_wind_down_is_never_sent() {
-        assert!(dispatch_wind_down(Instant::now(), || panic!("sent after timeout")).is_err());
+        let late = || panic!("sent after timeout");
+        assert!(dispatch_wind_down(Instant::now(), || panic!("settled after timeout"), late).is_err());
+        // Nor where the Library took the rest of the time.
+        let settle = || {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(())
+        };
+        assert!(dispatch_wind_down(Instant::now() + Duration::from_millis(50), settle, late).is_err());
     }
 
     #[test]
