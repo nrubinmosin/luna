@@ -68,7 +68,7 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
         let e = out["content"][0]["text"].as_str().unwrap_or("");
         let why = match misfit {
             Some(what) => what.to_string(),
-            None if there_is => why_failed(name, e),
+            None if there_is => why_failed(name, e, a["requestKey"].as_str()),
             None => "unknown tool".into(),
         };
         // The caller's own mistake is its to read; anything else that failed
@@ -138,12 +138,17 @@ fn misfit<'a>(a: &Value, this: &'a Call) -> Option<&'a str> {
 
 /// A failed call's error as the log has it: its opening, sessions named as the
 /// log names them. Three of `luna_session_answer`'s quote what the session asks
-/// (a command, a question, its options): its caller alone has those words.
-fn why_failed(name: &str, error: &str) -> String {
+/// (a command, a question, its options): its caller alone has those words. So
+/// it has those of its `key`, which an answer about a `requestKey` quotes.
+fn why_failed(name: &str, error: &str, key: Option<&str>) -> String {
     if name == "luna_session_answer" && agents::QUOTING.iter().any(|said| error.contains(said)) {
         return "the answer does not fit what it asks; its caller was told how".into();
     }
-    agents::for_log(error).chars().take(300).collect()
+    let said = match key {
+        Some(key) if !key.is_empty() => error.replace(&format!("requestKey {key:?}"), "its requestKey"),
+        _ => error.into(),
+    };
+    agents::for_log(&said).chars().take(300).collect()
 }
 
 /// The arguments of a call that steer it, as its line in the log has them. A
@@ -869,7 +874,12 @@ mod tests {
         let lines = agents::test_support::logged(&run);
         assert!(lines.iter().any(|l| l.contains("luna_session_answer") && l.contains("its caller was told how")), "{lines:?}");
         assert!(lines.iter().all(|l| !l.contains(&words)), "{lines:?}");
-        assert_eq!(why_failed("luna_session_send", &"e".repeat(400)).len(), 300);
+        assert_eq!(why_failed("luna_session_send", &"e".repeat(400), None).len(), 300);
+        let quoted = format!("requestKey {:?} was given to a luna_session_send with other arguments", "fix \"it\"");
+        assert_eq!(
+            why_failed("luna_session_send", &quoted, Some("fix \"it\"")),
+            "its requestKey was given to a luna_session_send with other arguments"
+        );
         // One that quotes nothing of it is what a fault is found by.
         let gone = json!({ "name": "luna_session_answer", "arguments": { "id": id, "allow": false, "askId": "a-gone" } });
         let out = call(&chat, &gone, &Call::new());
