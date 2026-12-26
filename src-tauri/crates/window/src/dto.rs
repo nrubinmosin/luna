@@ -239,12 +239,15 @@ pub struct CoreState {
     /// a host that does not count.
     #[serde(default)]
     pub revision: u64,
+    /// Down, and the last core met has exited for certain.
+    #[serde(default)]
+    pub gone: bool,
 }
 
 impl CoreState {
     /// The same state for whoever shows it, whatever the revisions.
     pub fn shows_as(&self, other: &CoreState) -> bool {
-        (self.state, &self.core, &self.error) == (other.state, &other.core, &other.error)
+        (self.state, &self.core, &self.error, self.gone) == (other.state, &other.core, &other.error, other.gone)
     }
 }
 

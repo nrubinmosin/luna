@@ -176,7 +176,7 @@ first button is what helps. The list marks such an environment with **!**.
 
 | The page says | What to do |
 | --- | --- |
-| it runs, but Luna has no contact with it | Luna keeps trying by itself. **Connect again** tries now, and starts a missing core in a running container. It never updates one. |
+| it runs, but Luna has no contact with it | Luna keeps trying by itself. **Connect again** tries now, and starts a missing core in a running container. It never updates one. A Luna of this very version that refused the window, or is not the one expected there, is told so under the sentence, and is not tried again by itself. |
 | it runs another version of Luna | **Update…**. If chats are open in it, stop its container in Docker Desktop first ([why](#updating)). |
 | it did not start | **Try again**; the reason is under the sentence |
 | it cannot be used now, and the line over the panel says that Docker Desktop does not answer | Start Docker Desktop. The environments stay listed, and Luna looks again by itself; **Check now** looks at once. |

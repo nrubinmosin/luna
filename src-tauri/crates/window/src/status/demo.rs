@@ -71,7 +71,7 @@ fn orphans() -> Value {
 }
 
 fn base(name: &'static str, theme: ThemePref) -> Scene {
-    let up = CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1 };
+    let up = CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1, ..Default::default() };
     Scene {
         name,
         theme,

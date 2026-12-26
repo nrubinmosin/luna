@@ -723,7 +723,12 @@ restarting container are told as what they are. The page leaves it out at a mism
 which the link explains. A start whose core turns out to be of another build
 has succeeded: its failure is dropped with the link's word. One that reached a
 core of this build that refused, or of another identity, keeps its failure
-(the window's `models.rs` `reached`).
+(the window's `models.rs` `reached`). The link to such a core is no mismatch,
+as no update helps: it is `down` with the core beside its reason
+(corelink/guest.rs `unusable`), so the page says that there is no contact and
+why, and does not promise another try. While a replacement settles, that is
+told at once, as a mismatch is, and not held back as a failed try
+(native/environments.rs `replacement_quiet`).
 The window shows the operation's label through the guest's
 `expected_shutdown`, and the environment's page shows no alerts while its
 update runs. The panel's `Store` watches each guest link while it holds the rows and asks for

@@ -3,7 +3,7 @@
 //! not evidence of ownership or permission to operate on the desktop.
 
 use super::transport::{AttachError, Relay, RelayStop};
-use super::{answer_to, passes, submit, Conn, LinkState, LINK_WAIT};
+use super::{answer_to, passes, same_release, submit, Conn, LinkState, LINK_WAIT};
 use crate::corecmd::Lane;
 use crate::environments::{
     coordinator::Operation,
@@ -65,6 +65,51 @@ fn backoff(previous: Duration) -> Duration {
 
 fn outage_line(cause: &str) -> String {
     format!("guest relay ended ({cause}); Docker Desktop's Linux engine endpoint was also absent")
+}
+
+/// The link to a guest core this window may not use. `mismatch` is one of
+/// another version or build alone, which an update puts right. One of this very
+/// build refused the window or is not the one expected: there is no contact
+/// with it, and the core said with it tells that it was met all the same.
+pub(crate) fn unusable(core: ipc::Welcome) -> LinkState {
+    let same = same_release(&core);
+    let why = match &core.refused {
+        _ if !same => "The environment's Luna core does not match this app.".into(),
+        // The guest's own words: a line of them, and no more.
+        Some(why) => {
+            let why: String = why.chars().take(240).map(|c| if crate::power::safe(c) { c } else { ' ' }).collect();
+            format!("Luna in the environment refused this window: {}.", why.trim().trim_end_matches('.'))
+        }
+        None => "Luna in the environment is not the one this window started or found there before.".into(),
+    };
+    let error = Some(format!("{why} Its sessions were left running."));
+    LinkState { state: if same { "down" } else { "mismatch" }, core: Some(core), error, ..Default::default() }
+}
+
+#[test]
+fn only_a_core_of_another_version_or_build_is_a_mismatch() {
+    let core = |version: &str, fingerprint: &str, refused: Option<&str>| ipc::Welcome {
+        version: version.into(),
+        fingerprint: fingerprint.into(),
+        refused: refused.map(String::from),
+        ..serde_json::from_value(serde_json::json!({
+            "pid": 1, "version": "", "build": "b", "fingerprint": "", "started": 0, "sessions": 1
+        }))
+        .unwrap()
+    };
+    let (version, fingerprint) = (env!("CARGO_PKG_VERSION"), env!("LUNA_CORE_FP"));
+    for other in [core("0.0.0", fingerprint, None), core(version, "other", None), core(version, "other", Some("no"))] {
+        let state = unusable(other);
+        assert_eq!(state.state, "mismatch");
+        assert!(state.error.unwrap().contains("does not match this app"));
+    }
+    let refused = unusable(core(version, fingerprint, Some("it runs as\nadministrator.")));
+    assert_eq!((refused.state, refused.core.is_some()), ("down", true));
+    let said = refused.error.unwrap();
+    assert!(said.contains("refused this window: it runs as administrator. Its sessions"), "{said}");
+    let stranger = unusable(core(version, fingerprint, None));
+    assert_eq!(stranger.state, "down");
+    assert!(!stranger.error.unwrap().contains("does not match"));
 }
 
 fn retried_attach_reason(error: &AttachError) -> Option<&str> {
@@ -243,11 +288,7 @@ impl GuestLink {
                         let grace = retry && !matches!(error, AttachError::StoppedAfterOutage(_));
                         let reason = match &error {
                             AttachError::Changed => Some("the registered environment or container was replaced or removed"),
-                            AttachError::Mismatch(core)
-                                if core.version != env!("CARGO_PKG_VERSION") || core.fingerprint != env!("LUNA_CORE_FP") =>
-                            {
-                                Some("the guest core is on a different build")
-                            }
+                            AttachError::Mismatch(core) if !same_release(core) => Some("the guest core is on a different build"),
                             AttachError::Mismatch(core) if core.refused.is_some() => Some("the guest core refused the attachment"),
                             AttachError::Mismatch(_) => Some("the guest core's identity does not match the recorded environment"),
                             _ => retried_attach_reason(&error),
@@ -260,12 +301,7 @@ impl GuestLink {
                                 error: Some("The environment was replaced. Choose Connect again in Environments.".into()),
                                 ..Default::default()
                             },
-                            AttachError::Mismatch(core) => LinkState {
-                                state: "mismatch",
-                                core: Some(*core),
-                                error: Some("The environment's Luna core does not match this app. Its sessions were left running.".into()),
-                                ..Default::default()
-                            },
+                            AttachError::Mismatch(core) => unusable(*core),
                             AttachError::Unavailable(why) => LinkState { state: "down", error: Some(why), ..Default::default() },
                             AttachError::Hello { message, .. } => LinkState { state: "down", error: Some(message), ..Default::default() },
                             AttachError::StoppedAfterOutage(_) => {

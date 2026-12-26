@@ -353,6 +353,7 @@ impl Scene {
                 | "environments-stop"
                 | "environments-update"
                 | "environments-stopping"
+                | "environments-refused"
         ) {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
@@ -548,6 +549,15 @@ impl Scene {
         host.answer(cmd::SESSIONS_META, looks());
         // The core's power rule, idle, as a core that is up says it.
         host.answer(crate::status::cmd::POWER_STATE, serde_json::to_value(crate::status::dto::PowerState::default()).unwrap());
+        if self.name == "settings-not-restarted" {
+            let why = "Luna is working on the environment work. Let it finish and try again.";
+            let refused = CoreState { revision: 1, ..link(LinkState::Up, Some(core()), Some(why)) };
+            host.answer(cmd::CORE_STATE, serde_json::to_value(refused).unwrap());
+        }
+        if self.name == "settings-restart-armed" {
+            let armed = json!({ "keepAwake": true, "holding": true, "armed": { "action": "shutdown", "quietS": 300 } });
+            host.answer(crate::status::cmd::POWER_STATE, armed);
+        }
         for (command, answer) in &self.answers {
             host.answer(command, answer.clone());
         }
@@ -589,6 +599,7 @@ impl Scene {
                     | "environments-stop"
                     | "environments-update"
                     | "environments-stopping"
+                    | "environments-refused"
                     | "settings-trust"
                     | "settings-trust-browser"
                     | "settings-updates-environments"
@@ -599,6 +610,10 @@ impl Scene {
             guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
             *guest.target.lock().unwrap() = work_target();
             guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
+            if self.name == "environments-refused" {
+                let why = "Luna in the environment refused this window: it runs as administrator. Its sessions were left running.";
+                guest.answer(cmd::CORE_STATE, json!({"state":"down","core":core(),"error":why,"revision":1}));
+            }
             let mut catalog = guest_catalog(1);
             let parser = catalog.find_mut("c-parser").unwrap();
             parser.worktree_path = None;
@@ -1042,7 +1057,7 @@ pub fn core() -> Core {
 }
 
 fn link(state: LinkState, core: Option<Core>, error: Option<&str>) -> CoreState {
-    CoreState { state, core, error: error.map(String::from), revision: 0 }
+    CoreState { state, core, error: error.map(String::from), revision: 0, ..Default::default() }
 }
 
 /// Every scene, in both themes: the title bar over an empty board, the core
@@ -1053,8 +1068,8 @@ fn link(state: LinkState, core: Option<Core>, error: Option<&str>) -> CoreState 
 pub fn scenes() -> Vec<Scene> {
     let up = link(LinkState::Up, Some(core()), None);
     let older = Core { version: "0.19.0".into(), build: "a1b2c3d".into(), sessions: 3, ..core() };
-    let elevated = "The sessions are running in a Luna core started as administrator (2 running). Restart it to run them normally: \
-                    they quit and resume in the new one.";
+    let elevated = Core { sessions: 2, refused: Some("elevated".into()), ..core() };
+    let busy = "Luna is working on the environment work. Let it finish and try again.";
     let mut out = Vec::new();
     for theme in [ThemePref::Light, ThemePref::Dark] {
         // The answer first, then each event a revision newer.
@@ -1212,11 +1227,21 @@ pub fn scenes() -> Vec<Scene> {
                     vec![],
                 )
             },
-            one(
-                "core-elevated",
-                link(LinkState::Elevated, Some(Core { refused: Some("elevated".into()), ..core() }), Some(elevated)),
-                vec![],
-            ),
+            one("core-elevated", link(LinkState::Elevated, Some(elevated.clone()), None), vec![]),
+            one("core-elevated-refused", link(LinkState::Elevated, Some(elevated.clone()), Some(busy)), vec![]),
+            Scene {
+                drive: vec!["panel settings", "page updates"],
+                ..one("settings-elevated-refused", link(LinkState::Elevated, Some(elevated.clone()), Some(busy)), vec![])
+            },
+            // No word from that core on a power rule: the restart asks first.
+            Scene {
+                drive: vec!["dialog restart"],
+                ..one("core-restart-asks", link(LinkState::Mismatch, Some(older.clone()), None), vec![])
+            },
+            Scene {
+                drive: vec!["panel settings", "page updates", "settings-ask restart"],
+                ..one("settings-start-asks", link(LinkState::Down, None, Some("the core is not reachable: pipe closed")), vec![])
+            },
             term("term-colors", TermDemo::Colors),
             term("term-boxes", TermDemo::Boxes),
             term("term-selection", TermDemo::Selection),

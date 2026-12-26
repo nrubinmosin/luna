@@ -94,7 +94,12 @@ minutes) and the **Drain** switch (below), then **Arm: shutdown when done**
 sessions **Counted as done** (stopped on a usage limit or an error), and
 offers **Disarm**.
 
-Armed for the run, not saved. From the moment you arm it until it fires or you
+Armed for the run, not saved: when Luna's core stops, the rule ends with it,
+whoever armed it. **Restart…** in Settings → Updates and **Restart the core…** in
+the bar at the top say so before they do anything. Where Luna cannot tell
+whether a rule is armed, as with the core of another version, they say that one
+may be. If the core crashed, its rule is gone already and they start a new core
+at once. Arm it again after the restart. From the moment you arm it until it fires or you
 cancel it, Luna holds the PC awake with the same Windows power request, so
 Windows' own sleep timer cannot put the PC to sleep inside the quiet window
 (`luna.log` says "armed: holding the PC awake until it fires or is canceled").

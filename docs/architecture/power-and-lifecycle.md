@@ -567,7 +567,11 @@ first. Only on consent does Luna ask guests to wind down in parallel
   **Restart core** and `--stop-core` skip guest confirmation. They still
   exclude in-flight operations but can end the native core even if Docker
   is unavailable. An armed or closing power rule prevents automatic exit
-  and replacement. Control pipes never count as guest windows.
+  and replacement. It is in the core's memory alone, so a restart the person
+  asks for ends it, and the window says so before
+  ([native window](native-window.md)). A rule armed in the instant between the
+  last state the window got and the stop ends without a word; at worst the PC
+  stays on. Control pipes never count as guest windows.
   A window-only update can keep an older native core with the same
   fingerprint. Docker operations require the exact release too. On
   Windows the executable copy key for Docker-enabled builds hashes the
@@ -612,8 +616,8 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   window starts writes its own `core.json` over it. A stale `core.json` alone
   (its pid gone) blocks nothing; an old core still running holds `core.lock`,
   so the new one leaves at once and no core comes up for the window. A
-  core of another build with no sessions is replaced at once; with sessions only
-  on a button. So is one with `Welcome.environment_work` (`coordinator::busy`):
+  core of another build with no sessions is replaced at once as the window
+  starts; with sessions, or met after a restart (`meet`), only on a button. So is one with `Welcome.environment_work` (`coordinator::busy`):
   work on an environment goes on, a power rule is armed, or an environment is
   not known to be idle, as with a chat open in it. An update through the
   updater or by Setup meets it the same way: it stops the sessions of This PC

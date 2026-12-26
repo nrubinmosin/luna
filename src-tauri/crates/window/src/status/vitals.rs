@@ -540,6 +540,26 @@ impl Vitals {
         self.power_known
     }
 
+    /// What a restart of the core does to the power rule armed in it, whoever
+    /// armed it: said before the restart, at every place that offers one. The
+    /// rule is in that core's memory alone. None where none is armed; where
+    /// that is not known, as with a core this window is not connected to, that
+    /// one may be.
+    pub(crate) fn rule_canceled(&self) -> Option<String> {
+        if !self.power_known {
+            let says =
+                "Luna cannot tell whether a shutdown or sleep of the PC is armed. If one is, this cancels it: arm it again afterwards.";
+            return Some(says.into());
+        }
+        let what = match self.power.armed.as_ref()?.action {
+            PowerAction::Restart => "restart of the PC",
+            PowerAction::Hibernate => "hibernation",
+            PowerAction::Log => "power rule",
+            action => action.name(),
+        };
+        Some(format!("The armed {what} is canceled by this. Arm it again afterwards."))
+    }
+
     pub(super) fn desktop_actions(&self) -> bool {
         !self.host.session_paths().is_guest()
     }

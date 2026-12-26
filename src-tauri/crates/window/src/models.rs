@@ -416,6 +416,25 @@ impl Models {
         self.restart_core_at(self.core.read(cx).link.revision, cx);
     }
 
+    /// What a restart does to the power rule (`Vitals::rule_canceled`). None
+    /// too once the last core has exited for certain: a rule in it went with
+    /// it, and the host stops no other in its place.
+    pub(crate) fn rule_canceled(&self, cx: &App) -> Option<String> {
+        let link = self.core.read(cx).link();
+        if link.state == LinkState::Down && link.gone { None } else { self.status.read(cx).rule_canceled() }
+    }
+
+    /// Why a restart asked about the core at `revision` does nothing now.
+    pub(crate) fn no_restart(&self, revision: u64, cx: &App) -> Option<&'static str> {
+        if self.status.read(cx).core_held() {
+            Some("Luna is being updated. The update stops what runs your sessions itself, and nothing is restarted here.")
+        } else if self.core.read(cx).link().revision != revision {
+            Some("What runs your sessions has changed since you were asked, so nothing is restarted. Look at it again.")
+        } else {
+            None
+        }
+    }
+
     /// The same for the state at `revision`, which a question named: the
     /// host leaves the core alone where that is not the state any more.
     pub fn restart_core_at(&self, revision: u64, cx: &mut App) {

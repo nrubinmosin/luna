@@ -115,20 +115,23 @@ fn expected_shutdown(all: &Links, id: &EnvironmentId) -> bool {
 }
 
 /// A replacement or a Start hides every state but `up` while it runs. After it
-/// succeeded only a failed connection is hidden: a core of another build
-/// found then is news.
-fn replacement_quiet(all: &Links, id: &EnvironmentId, state: &str) -> bool {
+/// succeeded only a failed connection is hidden, which is tried again: a core
+/// found then that this window may not use (`met`) is news, whether of another
+/// build or of this one, which is `down` with the core beside its reason
+/// (corelink/guest.rs `unusable`).
+fn replacement_quiet(all: &Links, id: &EnvironmentId, state: &str, met: bool) -> bool {
     state != "up"
         && match all.busy.get(id) {
             Some(Maintenance::Running(effect)) if effect.returns() || *effect == Effect::Attaching => true,
             _ if all.checking.contains_key(id) => true,
-            _ => state == "down" && all.settling.get(id).is_some_and(|end| Instant::now() < *end),
+            _ => state == "down" && !met && all.settling.get(id).is_some_and(|end| Instant::now() < *end),
         }
 }
 
 fn publish_guest_state(all: &Links, target: &Target, payload: &Value) -> bool {
     let state = payload["state"].as_str().unwrap_or_default();
-    state == "up" || !matches!(target, Target::Docker(id) if expected_shutdown(all, id) || replacement_quiet(all, id, state))
+    state == "up"
+        || !matches!(target, Target::Docker(id) if expected_shutdown(all, id) || replacement_quiet(all, id, state, !payload["core"].is_null()))
 }
 
 /// How long after a successful replacement a guest that is not up yet
@@ -187,7 +190,7 @@ fn settle_later(id: EnvironmentId, end: Instant) {
 
 /// What a window that asks may be told: a hidden state shows as connecting.
 fn shown_state(all: &Links, id: &EnvironmentId, state: LinkState) -> LinkState {
-    if replacement_quiet(all, id, state.state) {
+    if replacement_quiet(all, id, state.state, state.core.is_some()) {
         LinkState { state: "starting", revision: state.revision, ..Default::default() }
     } else {
         state
@@ -250,8 +253,22 @@ fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_ove
     assert!(all.workspaces[&id].link.is_none());
     assert!(!publish_guest_state(&all, &target, &state("down")));
     assert!(publish_guest_state(&all, &other, &state("down")));
-    // Only failed attempts are hidden: a mismatch found now is news.
+    // Only failed attempts are hidden: a mismatch found now is news, and so
+    // is a core of this build that refused, which is not tried again.
     assert!(publish_guest_state(&all, &target, &state("mismatch")));
+    let core: crate::ipc::Welcome = serde_json::from_value(json!({
+        "pid": 1, "version": env!("CARGO_PKG_VERSION"), "build": "b", "fingerprint": env!("LUNA_CORE_FP"),
+        "started": 0, "sessions": 1, "refused": "no"
+    }))
+    .unwrap();
+    let refused = corelink::unusable(core);
+    assert_eq!(refused.state, "down");
+    assert!(publish_guest_state(&all, &target, &json!(refused)));
+    let shown = shown_state(&all, &id, refused.clone());
+    assert_eq!((shown.state, shown.error), ("down", refused.error.clone()));
+    all.busy.insert(id.clone(), Maintenance::Running(Effect::Replaced));
+    assert!(!publish_guest_state(&all, &target, &json!(refused)), "not while the replacement runs");
+    all.busy.remove(&id);
     assert!(publish_guest_state(&all, &target, &state("up")));
     // Once the time is over, the real state is told again, unless it is up.
     all.workspaces.get_mut(&id).unwrap().offline =

@@ -1701,7 +1701,8 @@ mod tests {
             ("elevated", Seen::Elevated),
         ] {
             for (core, error) in [(None, None), (Some(core.clone()), Some("why".to_string()))] {
-                let sent = crate::corelink::LinkState { state, core: core.clone(), error: error.clone(), revision: 9 };
+                let sent =
+                    crate::corelink::LinkState { state, core: core.clone(), error: error.clone(), revision: 9, ..Default::default() };
                 let got: CoreState = serde_json::from_value(serde_json::to_value(&sent).unwrap()).unwrap();
                 assert_eq!(got.state, seen);
                 assert_eq!(got.error, error);

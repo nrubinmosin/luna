@@ -43,7 +43,7 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> D<'_> {
     host.answer(crate::cmd::ENSURE_CLAUDE_SESSION, crate::demo::attached("", 1));
     host.answer(crate::cmd::ENSURE_CODEX_SESSION, crate::demo::attached("", 1));
     first(&host);
-    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1 };
+    let up = CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 1, ..Default::default() };
     host.answer(crate::cmd::CORE_STATE, serde_json::to_value(up).unwrap());
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
@@ -629,7 +629,10 @@ fn a_completed_snapshot_and_the_original_create_reply_share_one_notice(cx: &mut 
             d.host.reconnect(4);
             d.cx.update(|_, cx| {
                 d.models.core.update(cx, |core, cx| {
-                    core.take(CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 2 }, cx);
+                    core.take(
+                        CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 2, ..Default::default() },
+                        cx,
+                    );
                 });
             });
         }
@@ -3806,7 +3809,7 @@ fn new_core(d: &mut D, revision: u64) {
 }
 
 fn core_up_as(d: &mut D, core: crate::dto::Core, revision: u64) {
-    let up = CoreState { state: LinkState::Up, core: Some(core), error: None, revision };
+    let up = CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(up).unwrap()));
     d.settle();
 }
@@ -4099,7 +4102,7 @@ fn an_unanswered_first_list_of_helpers_is_asked_for_again(cx: &mut TestAppContex
 #[gpui::test]
 fn delete_says_when_the_core_is_down(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |_| {});
-    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2, ..Default::default() };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(down).unwrap()));
     d.settle();
     let seam = d.models.workspace.read_with(d.cx, |w, _| w.seams.delete_chat.clone()).expect("the dialog plugs in");
@@ -4813,7 +4816,7 @@ fn a_request_shows_over_new_chat_with_its_time_and_gives_the_draft_back(cx: &mut
 fn a_target_that_comes_back_reaches_new_chat_under_a_request(cx: &mut TestAppContext) {
     let mut d = open(cx);
     d.new_chat();
-    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2, ..Default::default() };
     assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(down).unwrap()));
     d.settle();
     d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));

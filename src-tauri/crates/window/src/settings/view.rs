@@ -958,17 +958,6 @@ impl SettingsPanel {
         self.question_up(Ask::Restart { revision }, window, cx);
     }
 
-    /// Why Restart, asked about the core at `revision`, does nothing now.
-    fn no_restart(&self, revision: u64, cx: &App) -> Option<&'static str> {
-        if self.models.status.read(cx).core_held() {
-            Some("Luna is being updated. The update stops what runs your sessions itself, and nothing is restarted here.")
-        } else if self.models.core.read(cx).link().revision != revision {
-            Some("What runs your sessions has changed since you were asked, so nothing is restarted. Look at it again.")
-        } else {
-            None
-        }
-    }
-
     /// `settings-ask <question>`: the question its button asks. Of a CLI,
     /// `claude <environment>` asks there; of an environment that is not up,
     /// as it was asked before.
@@ -1166,7 +1155,7 @@ impl SettingsPanel {
             // It says why instead, where it came to that as it was clicked.
             Some(Ask::RollBack(back)) if self.no_way_back(&back, cx).is_some() => self.ask = Some(Ask::RollBack(back)),
             Some(Ask::RollBack(back)) => self.roll_back(back.scope, back.place, back.provider, back.from, cx),
-            Some(Ask::Restart { revision }) if self.no_restart(revision, cx).is_some() => self.ask = Some(Ask::Restart { revision }),
+            Some(Ask::Restart { revision }) if self.models.no_restart(revision, cx).is_some() => self.ask = Some(Ask::Restart { revision }),
             Some(Ask::Restart { revision }) => self.models.restart_core_at(revision, cx),
             Some(Ask::AccountsRoot { own: true }) => self.set_accounts_root(String::new(), cx),
             Some(Ask::AccountsRoot { own: false }) => self.pick_accounts_root(window, cx),
@@ -1190,11 +1179,12 @@ impl SettingsPanel {
                 (title, body, "Go back", false)
             }
             Ask::Restart { revision } => {
-                let title = "Restart what runs your sessions?".into();
-                if let Some(why) = self.no_restart(*revision, cx) {
+                let there = self.core_there(cx);
+                let title = if there { "Restart what runs your sessions?" } else { "Start what runs your sessions?" }.into();
+                if let Some(why) = self.models.no_restart(*revision, cx) {
                     return self.notice(title, why, cx);
                 }
-                (title, self.restart_text(cx), "Restart", true)
+                (title, self.restart_text(cx), if there { "Restart" } else { "Start" }, there)
             }
             Ask::AccountsRoot { own } => {
                 let (title, body, yes) = root_question(*own, self.accounts_root.as_ref());

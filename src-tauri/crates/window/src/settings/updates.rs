@@ -234,30 +234,28 @@ impl SettingsPanel {
         ui::setting_row("settings-luna-update", d.p, d.tips, name, about, div().children(update))
     }
 
-    fn core_row(&self, d: &Draw<'_>, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let p = d.p;
+    /// What the row of the core says of it, and how it is marked, if at all.
+    pub(crate) fn core_words(&self, cx: &App) -> (Option<Tone>, String) {
         let link = self.models.core.read(cx).link();
         let core = link.core.as_ref();
         let since = core.map(|core| format!("running since {}", local_time(core.started as i64))).unwrap_or_default();
-        let old = self.old_core(cx);
-        let marked = |tone, words: String| ui::marked(p, tone, div().min_w_0().child(words));
         // Why the core here did not stop for a restart.
-        let refused = link.error.as_ref().map(|why| format!(" It did not restart: {why}")).unwrap_or_default();
-        let about = match (link.state, core) {
-            (LinkState::Up, Some(core)) => match (old, &self.version) {
+        let refused = link.error.as_ref().map(|why| format!(" It did not restart: {}.", why.trim_end_matches('.'))).unwrap_or_default();
+        match (link.state, core) {
+            (LinkState::Up, Some(core)) => match (self.old_core(cx), &self.version) {
                 (Some(old), Some(new)) => {
-                    marked(Tone::Attention, format!("Still Luna {old}, {since}. Restart it to use {new} everywhere."))
+                    (Some(Tone::Attention), format!("Still Luna {old}, {since}. Restart it to use {new} everywhere.{refused}"))
                 }
-                _ => div().child(format!("Luna's core {}, {since}.", core.version)),
+                _ => ((!refused.is_empty()).then_some(Tone::Attention), format!("Luna's core {}, {since}.{refused}", core.version)),
             },
-            (LinkState::Up, None) => div().child("Running."),
-            (LinkState::Starting, _) => div().child("Starting…"),
-            (LinkState::Mismatch, Some(core)) if core.sessions == 0 => marked(
-                Tone::Attention,
+            (LinkState::Up, None) => (None, "Running.".into()),
+            (LinkState::Starting, _) => (None, "Starting…".into()),
+            (LinkState::Mismatch, Some(core)) if core.sessions == 0 => (
+                Some(Tone::Attention),
                 format!("Luna's core {}, of another build, with no session in it. Restart it to go on.{refused}", core.version),
             ),
-            (LinkState::Mismatch, Some(core)) => marked(
-                Tone::Attention,
+            (LinkState::Mismatch, Some(core)) => (
+                Some(Tone::Attention),
                 format!(
                     "Luna's core {}, of another build, with {} in it. Restart it to work with {} here.{refused}",
                     core.version,
@@ -265,32 +263,50 @@ impl SettingsPanel {
                     if core.sessions == 1 { "it" } else { "them" }
                 ),
             ),
-            (LinkState::Elevated, Some(core)) => marked(
-                Tone::Attention,
+            (LinkState::Elevated, Some(core)) => (
+                Some(Tone::Attention),
                 format!(
-                    "Luna's core {}, started as administrator, with {} in it. Restart it to run them as usual.",
+                    "Luna's core {}, started as administrator, with {} in it. Restart it to run them as usual.{refused}",
                     core.version,
                     plural(core.sessions, "session")
                 ),
             ),
             _ => {
                 let why = link.error.as_ref().map(|why| format!(" {}.", why.trim_end_matches('.'))).unwrap_or_default();
-                marked(Tone::Trouble, format!("Not running, so no session can work.{why}"))
+                (Some(Tone::Trouble), format!("Not running, so no session can work.{why}"))
             }
+        }
+    }
+
+    fn core_row(&self, d: &Draw<'_>, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let p = d.p;
+        let link = self.models.core.read(cx).link();
+        let core = link.core.as_ref();
+        let old = self.old_core(cx);
+        let about = match self.core_words(cx) {
+            (Some(tone), says) => ui::marked(p, tone, div().min_w_0().child(says)),
+            (None, says) => div().child(says),
         };
         // A core that is there is asked about first: what works in it stops.
-        let there = core.is_some() && link.state != LinkState::Down;
+        // So is one that may be, for the power rule it may hold.
+        let there = self.core_there(cx);
+        let asks = there || self.models.rule_canceled(cx).is_some();
         let held = self.models.status.read(cx).core_held();
         let ready = link.state != LinkState::Starting && !held;
         let click = self.act(cx, move |v, window, cx| {
-            if there {
+            if asks {
                 v.ask_restart(window, cx);
             } else {
                 v.models.restart_core(cx);
             }
         });
         let why = held.then(|| SharedString::from("Luna is being updated."));
-        let button = ui::Button::new("settings-core-restart", if there { "Restart…" } else { "Start" });
+        let label = match (there, asks) {
+            (true, _) => "Restart…",
+            (false, true) => "Start…",
+            (false, false) => "Start",
+        };
+        let button = ui::Button::new("settings-core-restart", label);
         let button = if there && old.is_none() { button } else { button.gel() };
         let button = self.stop(button.enabled(ready).on_click_rc(click).render(p), ready);
         let button = button.tip(d.tips && held, p, why.into_iter().collect());
@@ -299,14 +315,25 @@ impl SettingsPanel {
         ui::next_setting_row("settings-core-update", p, d.tips, "What runs your sessions", about, button)
     }
 
-    /// What Restart stops, as the core's board counts it now.
+    /// Whether there is a core to restart, not one to start.
+    pub(super) fn core_there(&self, cx: &App) -> bool {
+        let link = self.models.core.read(cx).link();
+        link.core.is_some() && link.state != LinkState::Down
+    }
+
+    /// What Restart stops, as the core's board counts it now, and the power
+    /// rule it ends.
     pub(super) fn restart_text(&self, cx: &App) -> String {
         const BACK: &str = "Chats come back with their history once it runs again.";
         let status = self.models.status.read(cx);
+        let rule = self.models.rule_canceled(cx).map(|says| format!(" {says}")).unwrap_or_default();
+        if !self.core_there(cx) {
+            return format!("{BACK}{rule}");
+        }
         // The chats' states and the helpers come by two ways: nothing is said
         // to be idle before both are in.
         if !status.power_known() || !self.models.workspace.read(cx).helpers_known() {
-            return format!("Luna does not know what works in it now. What does stops, and loses the answer it is on. {BACK}");
+            return format!("Luna does not know what works in it now. What does stops, and loses the answer it is on.{rule} {BACK}");
         }
         let (chats, helpers) = (status.counts(), status.helpers());
         let some = |chats: usize, helpers: usize| {
@@ -332,7 +359,7 @@ impl SettingsPanel {
                 if chats.background == 1 { "1 chat runs".into() } else { format!("{} chats run", chats.background) }
             ));
         }
-        format!("{text} {BACK}")
+        format!("{text}{rule} {BACK}")
     }
 
     /// A CLI in every place: This PC, then each environment.

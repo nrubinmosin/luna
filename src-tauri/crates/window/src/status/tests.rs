@@ -38,7 +38,8 @@ struct S<'a> {
 }
 
 fn up() -> Value {
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1 }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(demo::core()), error: None, revision: 1, ..Default::default() })
+        .unwrap()
 }
 
 fn claude_limits() -> Value {
@@ -222,7 +223,7 @@ fn the_counts_follow_the_chats_and_go_with_the_core(cx: &mut TestAppContext) {
     // The session metadata includes a chat running a background job.
     assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // Where no core is up, nothing is known to work.
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert_eq!(s.v(Vitals::counts), Counts::default());
 }
@@ -267,7 +268,7 @@ fn the_counts_go_by_the_cores_lifecycle_record_where_it_has_one(cx: &mut TestApp
     assert_eq!(s.v(Vitals::counts), Counts { working: 2, waiting: 1, idle: 3, background: 1 });
     // And nothing is known to work where no core is up.
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "unknown" })));
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert_eq!(s.v(Vitals::counts), Counts::default());
 }
@@ -302,7 +303,7 @@ fn a_row_and_a_title_say_what_the_counts_do(cx: &mut TestAppContext) {
     assert_eq!(shown(&mut s, "c-old"), Status::Resting);
     // And with no core up, no word at all.
     s.tell(event::POWER_STATE, recorded(json!({ "phase": "unknown" })));
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert_eq!(shown(&mut s, "c-old"), Status::NoCore);
 }
@@ -1136,7 +1137,7 @@ fn an_adopted_chat_is_no_orphan_and_no_core_means_none(cx: &mut TestAppContext) 
     s.cx.run_until_parked();
     assert_eq!(s.v(|v| v.orphans().iter().map(|o| o.id.clone()).collect::<Vec<_>>()), ["s-9"]);
     // The core going takes the line with it.
-    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2 };
+    let down = CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision: 2, ..Default::default() };
     s.tell(host_event::CORE_STATE, serde_json::to_value(down).unwrap());
     assert!(!s.drawn("orphan-line"));
 }
@@ -1503,19 +1504,20 @@ fn counting(ends: u64, revision: u64) -> Value {
 }
 
 fn down(revision: u64) -> Value {
-    serde_json::to_value(CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Down, core: None, error: Some("gone".into()), revision, ..Default::default() })
+        .unwrap()
 }
 
 /// The core up at `revision`, the demo's but for its pid: another process
 /// unless `pid` is the demo's.
 fn up_as(revision: u64, pid: u32) -> Value {
     let core = crate::dto::Core { pid, ..demo::core() };
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() }).unwrap()
 }
 
 fn up_again(revision: u64, fingerprint: &str) -> Value {
     let core = crate::dto::Core { fingerprint: fingerprint.into(), ..demo::core() };
-    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision }).unwrap()
+    serde_json::to_value(CoreState { state: LinkState::Up, core: Some(core), error: None, revision, ..Default::default() }).unwrap()
 }
 
 #[gpui::test]

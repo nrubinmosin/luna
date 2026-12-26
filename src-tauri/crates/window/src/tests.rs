@@ -36,7 +36,7 @@ fn open(cx: &mut TestAppContext, theme: ThemePref, first: CoreState) -> Fixture<
 }
 
 fn state(state: LinkState) -> CoreState {
-    CoreState { state, core: (state != LinkState::Starting).then(demo::core), error: None, revision: 0 }
+    CoreState { state, core: (state != LinkState::Starting).then(demo::core), error: None, revision: 0, ..Default::default() }
 }
 
 fn at(link: LinkState, revision: u64) -> CoreState {
@@ -143,7 +143,7 @@ fn work_handed_to_the_window_runs_on_its_thread_in_order(cx: &mut TestAppContext
 
 #[gpui::test]
 fn a_core_state_redraws_the_banner_and_nothing_else(cx: &mut TestAppContext) {
-    let down = |why: &str| CoreState { state: LinkState::Down, core: None, error: Some(why.into()), revision: 0 };
+    let down = |why: &str| CoreState { state: LinkState::Down, core: None, error: Some(why.into()), revision: 0, ..Default::default() };
     let mut f = open(cx, ThemePref::Light, down("pipe closed: a"));
     let (bar, banner, board) = f.renders();
     assert!(bar >= 1 && banner >= 1 && board >= 1, "drawn once at least");
@@ -173,7 +173,7 @@ fn a_core_state_redraws_the_banner_and_nothing_else(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_window_controls_stay_control_areas_in_a_frame_that_reuses_the_bar(cx: &mut TestAppContext) {
     use gpui::WindowControlArea::{Close, Drag, Max, Min};
-    let down = |why: &str| CoreState { state: LinkState::Down, core: None, error: Some(why.into()), revision: 0 };
+    let down = |why: &str| CoreState { state: LinkState::Down, core: None, error: Some(why.into()), revision: 0, ..Default::default() };
     let mut f = open(cx, ThemePref::Light, down("pipe closed: a"));
     let controls = f.view.read_with(f.cx, |v, cx| v.title_bar.read(cx).controls.clone());
     let laid = controls.laid();
@@ -425,8 +425,81 @@ mod clicks {
 
     #[gpui::test]
     fn the_banners_restart_button_restarts_the_core(cx: &mut TestAppContext) {
-        let mut f = open(cx, ThemePref::Light, state(LinkState::Down));
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Starting));
+        f.tell(state(LinkState::Down));
         click(&mut f, "core-restart");
+        click(&mut f, "restart-yes");
+        assert_eq!(f.host.calls_of(cmd::CORE_RESTART), [json!({ "revision": 1 })]);
+        assert!(f.cx.debug_bounds("restart-ask").is_none());
+    }
+
+    /// The banner is up where this window has no word from a core: a rule may
+    /// be armed in it, and the person is told before anything is restarted.
+    #[gpui::test]
+    fn the_banners_restart_says_first_that_it_ends_a_rule(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Starting));
+        let says = |f: &mut Fixture<'_>| f.cx.update(|_, cx| crate::dialogs::restart_says(cx));
+        for link in [LinkState::Mismatch, LinkState::Elevated, LinkState::Down] {
+            f.tell(state(link));
+            click(&mut f, "core-restart");
+            let text = says(&mut f).unwrap();
+            assert!(text.contains("cannot tell whether a shutdown or sleep of the PC is armed. If one is, this cancels it"), "{text}");
+            f.cx.simulate_keystrokes("enter");
+            assert!(says(&mut f).is_some(), "Enter does not answer it");
+            click(&mut f, "restart-no");
+            assert!(says(&mut f).is_none());
+        }
+        // Its core came back meanwhile: nothing left to say yes to.
+        click(&mut f, "core-restart");
+        f.tell(state(LinkState::Up));
+        assert!(says(&mut f).unwrap().contains("has changed since you were asked"));
+        assert!(f.cx.debug_bounds("restart-yes").is_none());
+        click(&mut f, "restart-no");
+        assert!(f.host.calls_of(cmd::CORE_RESTART).is_empty());
+    }
+
+    /// The last core has exited for certain, and a rule in it with it: the
+    /// button acts at once, and says so by its label.
+    #[gpui::test]
+    fn the_banners_restart_asks_nothing_once_the_core_is_gone(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Starting));
+        let asks = |f: &mut Fixture<'_>| f.view.read_with(f.cx, |v, cx| v.banner.read(cx).asks());
+        f.tell(state(LinkState::Down));
+        assert!(asks(&mut f), "not known to be gone");
+        f.tell(CoreState { gone: true, ..state(LinkState::Down) });
+        assert!(!asks(&mut f));
+        click(&mut f, "core-restart");
+        assert!(f.cx.debug_bounds("restart-ask").is_none());
+        assert_eq!(f.host.calls_of(cmd::CORE_RESTART), [json!({ "revision": 2 })]);
+    }
+
+    /// Where the rule is known, it is named, whoever armed it; where none is
+    /// armed, nothing is asked.
+    #[gpui::test]
+    fn a_restart_asks_only_where_a_rule_is_or_may_be_armed(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+        let restart = |f: &mut Fixture<'_>| {
+            let banner = f.view.read_with(f.cx, |v, _| v.banner.clone());
+            banner.update_in(f.cx, |b, window, cx| b.restart(window, cx));
+            f.cx.run_until_parked();
+        };
+        let tell = |f: &mut Fixture<'_>, armed: serde_json::Value, revision: u64| {
+            let power = json!({ "keepAwake": true, "armed": armed, "revision": revision });
+            assert!(f.mailbox.event(crate::status::event::POWER_STATE, power));
+            f.cx.run_until_parked();
+        };
+        for (revision, action, named) in [(1, "shutdown", "shutdown"), (2, "restart", "restart of the PC"), (3, "hibernate", "hibernation")]
+        {
+            tell(&mut f, json!({ "action": action, "quietS": 300 }), revision);
+            restart(&mut f);
+            let text = f.cx.update(|_, cx| crate::dialogs::restart_says(cx)).unwrap();
+            assert_eq!(text, format!("The armed {named} is canceled by this. Arm it again afterwards."));
+            click(&mut f, "restart-no");
+        }
+        assert!(f.host.calls_of(cmd::CORE_RESTART).is_empty());
+        tell(&mut f, json!(null), 4);
+        restart(&mut f);
+        assert!(f.cx.debug_bounds("restart-ask").is_none());
         assert_eq!(f.host.calls_of(cmd::CORE_RESTART).len(), 1);
     }
 

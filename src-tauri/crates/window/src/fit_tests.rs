@@ -274,6 +274,7 @@ const OPENS: &[Opens] = &[
     popup("environments-remove", "environment-confirm", "environment-ask"),
     popup("environments-stop", "environment-confirm", "environment-ask"),
     popup("environments-update", "environment-confirm", "environment-ask"),
+    popup("environments-refused", "environment-say", "environments"),
     popup("environments-forget", "environment-confirm", "environment-ask"),
     popup("environments-other-engine", "environment-confirm", "environment-ask"),
     popup("environments-stopping", "environment-say", "environments"),
@@ -292,6 +293,11 @@ const OPENS: &[Opens] = &[
     popup("settings-accounts-root", "settings-ask-yes", "settings-ask"),
     popup("settings-updates", "settings-update-install", "settings"),
     popup("settings-restart", "settings-ask-yes", "settings-ask"),
+    popup("settings-restart-armed", "settings-ask-yes", "settings-ask"),
+    popup("settings-not-restarted", "settings-core-restart", "settings"),
+    popup("settings-elevated-refused", "settings-core-restart", "settings"),
+    popup("settings-start-asks", "settings-ask-yes", "settings-ask"),
+    popup("core-restart-asks", "restart-yes", "restart-ask"),
     popup("settings-back", "settings-ask-yes", "settings-ask"),
     popup("settings-back-stopped", "settings-ask-no", "settings-ask"),
     popup("settings-updates-environments", "settings-open-environments", "settings"),
@@ -1298,6 +1304,9 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
     match frame {
         Some("settings-trusted-browser") => selector != "settings-trusted-browser-close" && selector.starts_with("settings-"),
         Some("settings-ask") => selector.starts_with("settings-") && !selector.starts_with("settings-ask"),
+        // The panel covers the sidebar, whose chats may need scrolling under a
+        // banner: the scenes without it check them.
+        Some("environments") => selector.starts_with("env-"),
         // The questions about an environment, and its page's own menu.
         Some("environment-ask" | "environment-new") => {
             selector.starts_with("environments")

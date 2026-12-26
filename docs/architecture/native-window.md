@@ -604,8 +604,23 @@ helps (`core_restart`). At a mismatch it counts the sessions of This PC, and
 where the core reports environment work, which need not be a chat, it adds that
 the restart ends no chat in an environment. A core that refused the restart, as
 while an operation on an environment runs, is back in the banner with its
-reason. Environments, with no list to show then, points to that button. While the core is being found, started or replaced
-(`starting`) it says the window is waiting for it, in a color of its own: that
+reason, one started as administrator too: with a core, the link's `error` is
+always why that core did not restart. One of this build is `up` again, which
+has no banner: its row in Settings says the reason (`core_words`), as it does
+in the other states. A restart ends the power rule armed in the core, so what
+offers one says so first (`Vitals::rule_canceled`): the question Settings asks
+before **Restart…**, and before **Start…** with the link down, and one of the
+banner's own (`dialogs/restart.rs`). A core that is not `up` has told this
+window nothing of a rule, so there they say that one may be armed; where none
+is, nothing is said. Nor is it once the process of the last core this window
+met has exited for certain (`gone` of a link that is `down`: `Known::gone`, on
+the system's word about the pid and its creation time): both buttons then act
+at once. The restart stops only the core it was asked about, by the pid, start
+and build that core gives in its hello (`stop_found`). Another there by then is
+attached to if it is of this build, else shown as it is, never stopped, and a
+refusal is said of the core that refused alone. Environments, with no list to show then, points to the
+banner's button. While the core is being found, started or replaced (`starting`)
+the banner says the window is waiting for it, in a color of its own: that
 is never told as a failure. `up` has no banner, unless the core has never been
 able to read Luna's settings and so starts nothing
 ([overview](overview.md#settings-never-read)): the banner names the file and the
